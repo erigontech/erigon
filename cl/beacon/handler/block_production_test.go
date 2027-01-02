@@ -3904,50 +3904,32 @@ func TestPublishBlocksPreDeneb(t *testing.T) {
 
 func TestPublishPlainBlocksRequiresMessage(t *testing.T) {
 	h := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
-	for _, version := range []clparams.StateVersion{clparams.CapellaVersion, clparams.GloasVersion} {
-		for body, wantErr := range map[string]string{
-			`{}`:                              "message is missing or null",
-			`{"message":null}`:                "message is missing or null",
-			`{"signed_block":{"message":{}}}`: `unknown field "signed_block"`,
-		} {
-			t.Run(version.String()+"/"+body, func(t *testing.T) {
-				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("Eth-Consensus-Version", version.String())
+	post := func(t *testing.T, version clparams.StateVersion, body, wantErr string) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Eth-Consensus-Version", version.String())
 
-				_, err := h.postBeaconBlocks(req, 2)
-				require.ErrorContains(t, err, wantErr)
-				var endpointErr *beaconhttp.EndpointError
-				require.ErrorAs(t, err, &endpointErr)
-				require.Equal(t, http.StatusBadRequest, endpointErr.Code)
-			})
+		_, err := h.postBeaconBlocks(req, 2)
+		require.ErrorContains(t, err, wantErr)
+		var endpointErr *beaconhttp.EndpointError
+		require.ErrorAs(t, err, &endpointErr)
+		require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+	}
+	for _, version := range []clparams.StateVersion{clparams.CapellaVersion, clparams.GloasVersion} {
+		// A message without a body must not decode to an empty block and reach gossip validation.
+		for body, wantErr := range map[string]string{
+			`{}`:                       "message is missing or null",
+			`{"message":null}`:         "message is missing or null",
+			`{"message":{}}`:           "body is missing or null",
+			`{"message":{"slot":"7"}}`: "body is missing or null",
+		} {
+			t.Run(version.String()+"/"+body, func(t *testing.T) { post(t, version, body, wantErr) })
 		}
 	}
-}
-
-func TestPublishBlocksPreDenebRejectsUnknownBodyField(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	h := &ApiHandler{beaconChainCfg: cfg}
-	for version := clparams.Phase0Version; version < clparams.DenebVersion; version++ {
-		t.Run(version.String(), func(t *testing.T) {
-			encoded, err := json.Marshal(cltypes.NewSignedBeaconBlock(cfg, version))
-			require.NoError(t, err)
-			var block map[string]any
-			require.NoError(t, json.Unmarshal(encoded, &block))
-			block["message"].(map[string]any)["body"].(map[string]any)["no_such_field"] = 1
-			body, err := json.Marshal(block)
-			require.NoError(t, err)
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Eth-Consensus-Version", version.String())
-
-			_, err = h.postBeaconBlocks(req, 2)
-			require.ErrorContains(t, err, `unknown field "no_such_field"`)
-			var endpointErr *beaconhttp.EndpointError
-			require.ErrorAs(t, err, &endpointErr)
-			require.Equal(t, http.StatusBadRequest, endpointErr.Code)
-		})
-	}
+	// The wrapped block is covered for Gloas by TestParseGloasPublishedBlockRejectsWrapperAndOversizeBodies.
+	t.Run("Capella/signed_block wrapper", func(t *testing.T) {
+		post(t, clparams.CapellaVersion, `{"signed_block":{"message":{}}}`, `unknown field "signed_block"`)
+	})
 }
 
 func TestPublishBlocksPreDenebRejectsSSZOfOtherFork(t *testing.T) {
@@ -3965,6 +3947,9 @@ func TestPublishBlocksPreDenebRejectsSSZOfOtherFork(t *testing.T) {
 			req.Header.Set("Eth-Consensus-Version", header.String())
 
 			_, err = h.postBeaconBlocks(req, 2)
+			// The strict SSZ decoder rejects the wrong length; the error names ssz, not the
+			// generic "failed to create block" the old code returned for every pre-Deneb block.
+			require.ErrorContains(t, err, "ssz")
 			var endpointErr *beaconhttp.EndpointError
 			require.ErrorAs(t, err, &endpointErr)
 			require.Equal(t, http.StatusBadRequest, endpointErr.Code)
@@ -4036,6 +4021,34 @@ func TestStoreBlockAndBlobsSendsOnlyRealPayloadsToTheEngine(t *testing.T) {
 			require.Equal(t, []bool{tc.want, tc.want}, store.newPayload)
 		})
 	}
+}
+
+// A Gloas head whose execution hash is still zero must send the fork choice update anyway,
+// so the zero hash it records as the execution head matches what was sent.
+func TestStoreBlockAndBlobsUpdatesForkchoiceForGloasHeadWithoutExecution(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	cfg := handler.beaconChainCfg
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0, 0, 0
+	cfg.InitializeForkSchedule()
+	block := blocks[1]
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	fcu.Blocks[root] = block
+	fcu.StateAtBlockRootVal[root] = postState
+	fcu.HeadVal = root
+	fcu.HeadSlotVal = block.Block.Slot
+	fcu.OnTickFn = func(uint64) {}
+	fcu.Eth1Hashes = map[common.Hash]common.Hash{root: {}}
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), common.Hash{}, nil, clparams.GloasVersion).Return(nil, nil)
+	handler.engine = engine
+	handler.attestationProducer = attestation_producer.New(handler.beaconChainCfg)
+
+	require.NoError(t, handler.storeBlockAndBlobs(t.Context(), block, nil, nil, BlockPublishingValidationConsensus, func() {}))
+
+	require.Equal(t, common.Hash{}, fcu.LastExecutionHead(), "the zero execution head is recorded because the update was sent")
 }
 
 func TestPublishBlindedBlocksPreDeneb(t *testing.T) {
@@ -4283,6 +4296,11 @@ func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 	var unknownField map[string]any
 	require.NoError(t, json.Unmarshal(encoded, &unknownField))
 	unknownField["message"].(map[string]any)["body"].(map[string]any)["no_such_field"] = 1
+	capellaEncoded, err := json.Marshal(cltypes.NewSignedBeaconBlock(cfg, clparams.CapellaVersion))
+	require.NoError(t, err)
+	var capellaUnknownField map[string]any
+	require.NoError(t, json.Unmarshal(capellaEncoded, &capellaUnknownField))
+	capellaUnknownField["message"].(map[string]any)["body"].(map[string]any)["no_such_field"] = 1
 	var hezeList map[string]any
 	require.NoError(t, json.Unmarshal(encoded, &hezeList))
 	hezeList["message"].(map[string]any)["body"].(map[string]any)["parent_execution_requests"].(map[string]any)["validator_pq_registrations"] = []any{}
@@ -4367,6 +4385,13 @@ func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 			name:    "unknown field in a Gloas body",
 			block:   unknownField,
 			header:  clparams.GloasVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: `unknown field "no_such_field"`,
+		},
+		{
+			name:    "unknown field in a Capella body",
+			block:   capellaUnknownField,
+			header:  clparams.CapellaVersion,
 			publish: h.postBeaconBlocks,
 			wantErr: `unknown field "no_such_field"`,
 		},

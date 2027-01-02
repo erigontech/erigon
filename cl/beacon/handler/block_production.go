@@ -3058,15 +3058,22 @@ func requireSignedBlock(body []byte) error {
 }
 
 // requireMessage is requireSignedBlock for a block without the signed_block wrapper.
+// A message without a body would decode to a block with an empty body and reach gossip
+// validation, so the body is required here too.
 func requireMessage(body []byte) error {
 	var request struct {
-		Message *struct{} `json:"message"`
+		Message *struct {
+			Body *struct{} `json:"body"`
+		} `json:"message"`
 	}
 	if err := json.Unmarshal(body, &request); err != nil {
 		return err
 	}
 	if request.Message == nil {
 		return errors.New("message is missing or null")
+	}
+	if request.Message.Body == nil {
+		return errors.New("body is missing or null")
 	}
 	return nil
 }
@@ -3131,9 +3138,7 @@ func (a *ApiHandler) parsePlainRequestBeaconBlock(
 		if err := decoder.Decode(signedBlock); err != nil {
 			return nil, fmt.Errorf("json: %w", err)
 		}
-		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			return nil, errors.New("request body contains trailing data")
-		}
+		// requireMessage unmarshals the whole body, which also rejects trailing data.
 		if err := requireMessage(body); err != nil {
 			return nil, err
 		}
