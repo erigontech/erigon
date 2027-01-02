@@ -1,6 +1,8 @@
 package eth
 
 import (
+	"bytes"
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"maps"
@@ -10,7 +12,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
@@ -19,6 +23,7 @@ import (
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
@@ -303,6 +308,40 @@ func TestNewErrorClosesDatabases(t *testing.T) {
 		cfg.TxPool.MdbxDBSizeLimit = datasize.GB
 		_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
 		require.ErrorContains(t, err, "private api")
+	}
+}
+
+// kzgLog is a log handler closed by the record that ends the KZG warmup.
+type kzgLog chan struct{}
+
+func (c kzgLog) Enabled(context.Context, log.Lvl) bool { return true }
+
+func (c kzgLog) Log(r *log.Record) error {
+	if strings.HasPrefix(r.Msg, "KZG crypto context ready") {
+		close(c)
+	}
+	return nil
+}
+
+func TestNewDoesNotLogAfterChaindataError(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Chaindata, "mdbx.dat"), bytes.Repeat([]byte{1}, 1<<20), 0o644))
+	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs, MdbxDBSizeLimit: datasize.GB}, log.New())
+	require.NoError(t, err)
+	defer stack.Close()
+	warmed := make(kzgLog)
+	logger := log.New()
+	logger.SetHandler(warmed)
+	cfg := ethconfig.Defaults
+	cfg.Dirs = dirs
+	cfg.WarmupKzgCtxOnInit = true
+	_, err = New(t.Context(), stack, &cfg, nil, logger, nil)
+	require.ErrorContains(t, err, "chaindata")
+	kzg.InitKZGCtx()
+	select {
+	case <-warmed:
+		t.Fatal("the KZG warmup outlived New")
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
