@@ -544,12 +544,12 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 }
 
 func TestSeedPQRegistrationsWithAMissingWord(t *testing.T) {
-	fixture := tests.GetGloasFixture("empty_epoch_transition", false, 0)
-	fixture.Config.HezeForkEpoch = 0
-	genesisState := state.New(fixture.Config)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.HezeForkEpoch = 0
+	genesisState := state.New(&cfg)
 	genesisState.SetVersion(clparams.HezeVersion)
 	a := &Antiquary{
-		cfg: fixture.Config, genesisState: genesisState, currentState: genesisState,
+		cfg: &cfg, genesisState: genesisState, currentState: genesisState,
 		stateSn: snapshotsynctest.OpenShortStateSegment(t, kv.PQRegistrations, 0, func(uint64) []byte { return nil }),
 	}
 	collector := newBeaconStatesCollector(a.cfg, t.TempDir(), log.New())

@@ -327,25 +327,7 @@ func TestStateReadsWithAMissingWordAtEachSlotWithoutARow(t *testing.T) {
 	}
 }
 
-func TestReadParticipationsDoesNotNeedTheEpochData(t *testing.T) {
-	db, blocks, expected, hr, _ := setupGloasReplay(t, "finality_no_updates_at_genesis", true)
-	tx, err := db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	stored := state_accessors.GetValFnTxAndSnapshot(tx, nil)
-	slot := blocks[len(blocks)-1].Block.Slot
-	current, previous, err := hr.ReadParticipations(tx, func(table string, key []byte) ([]byte, error) {
-		if table == kv.EpochData {
-			return nil, snapshotsync.ErrMissingWord
-		}
-		return stored(table, key)
-	}, slot)
-	require.NoError(t, err)
-	require.Equal(t, expected[slot].CurrentEpochParticipation().Bytes(), current.Bytes())
-	require.Equal(t, expected[slot].PreviousEpochParticipation().Bytes(), previous.Bytes())
-}
-
-func TestReadParticipationsInAGenesisEpochAfterZero(t *testing.T) {
+func TestReadParticipationsWithoutUnusedRows(t *testing.T) {
 	gloas := tests.GetGloasFixture("finality_no_updates_at_genesis", false, 0)
 	db, blocks, expected, newReader, reader := replayGloasFixture(t, gloas, true, true)
 	hr, cfg := newReader(reader), gloas.Config
@@ -353,17 +335,40 @@ func TestReadParticipationsInAGenesisEpochAfterZero(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 	stored := state_accessors.GetValFnTxAndSnapshot(tx, nil)
-	slot := blocks[len(blocks)-1].Block.Slot
-	cfg.GenesisEpoch = slot / cfg.SlotsPerEpoch
-	require.NotZero(t, cfg.GenesisEpoch)
-	current, _, err := hr.ReadParticipations(tx, func(table string, key []byte) ([]byte, error) {
-		if table == kv.ActiveValidatorIndicies && base_encoding.Decode64FromBytes4(key) < cfg.GenesisEpoch*cfg.SlotsPerEpoch {
-			return nil, errors.New("read before the genesis epoch")
+	lastSlot := blocks[len(blocks)-1].Block.Slot
+
+	t.Run("epoch data", func(t *testing.T) {
+		current, previous, err := hr.ReadParticipations(tx, func(table string, key []byte) ([]byte, error) {
+			if table == kv.EpochData {
+				return nil, snapshotsync.ErrMissingWord
+			}
+			return stored(table, key)
+		}, lastSlot)
+		require.NoError(t, err)
+		require.Equal(t, expected[lastSlot].CurrentEpochParticipation().Bytes(), current.Bytes())
+		require.Equal(t, expected[lastSlot].PreviousEpochParticipation().Bytes(), previous.Bytes())
+	})
+	t.Run("before a genesis epoch after zero", func(t *testing.T) {
+		slot := lastSlot - lastSlot%cfg.SlotsPerEpoch - 1 // the last slot of an epoch, so that it has flags
+		cfg.GenesisEpoch = slot / cfg.SlotsPerEpoch
+		require.NotZero(t, cfg.GenesisEpoch)
+		want := expected[slot].CurrentEpochParticipation().Bytes()
+		require.NotEqual(t, make([]byte, len(want)), want)
+		getter := func(table string, key []byte) ([]byte, error) {
+			if table == kv.ActiveValidatorIndicies && base_encoding.Decode64FromBytes4(key) < cfg.GenesisEpoch*cfg.SlotsPerEpoch {
+				return nil, errors.New("read before the genesis epoch")
+			}
+			return stored(table, key)
 		}
-		return stored(table, key)
-	}, slot)
-	require.NoError(t, err)
-	require.Equal(t, expected[slot].CurrentEpochParticipation().Bytes(), current.Bytes())
+		current, _, err := hr.ReadParticipations(tx, getter, slot)
+		require.NoError(t, err)
+		require.NotNil(t, current)
+		require.Equal(t, want, current.Bytes())
+		current, err = hr.ReadCurrentParticipation(tx, getter, slot)
+		require.NoError(t, err)
+		require.NotNil(t, current)
+		require.Equal(t, want, current.Bytes())
+	})
 }
 
 func TestReadValidatorsForHistoricalStateUsesGloasLayout(t *testing.T) {

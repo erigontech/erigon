@@ -410,14 +410,13 @@ func TestMissingParticipationRandaoMix(t *testing.T) {
 	data := epochEnd.Body.Attestations.Get(0).Data
 	data.Slot, data.Target.Epoch = 126, 3
 	h.beaconChainCfg.MinSeedLookahead = h.beaconChainCfg.EpochsPerHistoricalVector - 1
-	deleteMix := func(slot uint64) {
+	deleteMixes := func(from, to uint64) {
 		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			return tx.Delete(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(slot))
+			_, err := tx.DeleteRange(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(from), base_encoding.Encode64ToBytes4(to), 0)
+			return err
 		}))
 	}
-	for slot := uint64(64); slot < 96; slot++ {
-		deleteMix(slot)
-	}
+	deleteMixes(64, 96)
 	const livenessPath = "/eth/v1/validator/liveness/3"
 	status, body := dutiesSpecStatusRequest(t, h, http.MethodPost, livenessPath, `["0"]`)
 	require.Equal(t, http.StatusOK, status, "the liveness needs only the mixes of its epoch: %.200s", body)
@@ -427,7 +426,7 @@ func TestMissingParticipationRandaoMix(t *testing.T) {
 		require.Contains(t, body, "randao mix unavailable")
 	}
 
-	deleteMix(data.Slot)
+	deleteMixes(data.Slot, data.Slot+1)
 	status, body = dutiesSpecStatusRequest(t, h, http.MethodPost, livenessPath, `["0"]`)
 	require.Equal(t, http.StatusInternalServerError, status, "%.200s", body)
 	require.Contains(t, body, "randao mix unavailable")
