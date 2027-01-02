@@ -156,6 +156,23 @@ func TestRemoteServicesErrorClosesDB(t *testing.T) {
 	}
 }
 
+func TestRemoteServicesErrorWaitsForSnapshotReopen(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{1, 2, 3, 4}, 0o644))
+	}
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteChainConfig(tx, common.Hash{}, &chain.Config{ChainName: "test"})
+	}))
+	db.Close()
+	cfg := &httpcfg.HttpCfg{WithDatadir: true, Dirs: dirs, DBReadConcurrency: 2, PrivateApiAddr: "127.0.0.1:0"}
+	for range 2 {
+		_, _, _, _, _, _, _, _, err := RemoteServices(t.Context(), cfg, log.New(), func() {})
+		require.ErrorContains(t, err, "could not connect to txpool api")
+	}
+}
+
 func TestReopenSnapshotsKeepsRunningOnReadError(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	blocks := blocksnapshots.NewRoSnapshots(ethconfig.Defaults.Snapshot, dirs.Snap, log.New())
