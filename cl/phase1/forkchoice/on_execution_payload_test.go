@@ -902,6 +902,64 @@ func TestExecutionPayloadFirstArrivalSurvivesUnrelatedRoots(t *testing.T) {
 	require.True(t, f.ExecutionPayloadReceivedBefore(timelyRoot, timelyArrival.Add(time.Nanosecond)))
 }
 
+func TestGossipEnvelopesKeepTheNewestRoots(t *testing.T) {
+	f := newGloasPayloadTestStore(t)
+	record := func(i int) {
+		f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{BeaconBlockRoot: common.Hash{byte(i)}, Payload: &cltypes.Eth1Block{}}})
+	}
+	for i := range gossipEnvelopeCacheSize {
+		record(i)
+	}
+	_, ok := f.GetGossipEnvelope(common.Hash{})
+	require.True(t, ok)
+	record(gossipEnvelopeCacheSize)
+
+	_, ok = f.GetGossipEnvelope(common.Hash{})
+	require.False(t, ok, "a read must not keep an old root")
+	for i := 1; i <= gossipEnvelopeCacheSize; i++ {
+		envelope, ok := f.GetGossipEnvelope(common.Hash{byte(i)})
+		require.True(t, ok)
+		require.Equal(t, common.Hash{byte(i)}, envelope.Message.BeaconBlockRoot)
+	}
+}
+
+func TestInvalidPayloadHidesGossipEnvelope(t *testing.T) {
+	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusInvalidated, &execution_client.InvalidPayloadError{LatestValidHash: common.Hash{0x99}})
+	f.engine = engine
+	f.RecordGossipEnvelope(envelope)
+
+	badSignature := *envelope
+	signAdmissionEnvelopeWithKey(t, cfg, blockState, &badSignature, otherSigningKey)
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), &badSignature, false, true), ErrInvalidExecutionPayloadEnvelope)
+	held, ok := f.GetGossipEnvelope(root)
+	require.True(t, ok, "a bad signature on another copy says nothing about the payload")
+	require.Same(t, envelope, held)
+
+	otherCopy := *envelope
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), &otherCopy, false, true), ErrInvalidExecutionPayloadEnvelope)
+	require.False(t, f.IsEnvelopeRejected(root))
+	_, ok = f.GetGossipEnvelope(root)
+	require.False(t, ok)
+}
+
+func TestInvalidParentPayloadHidesGossipEnvelope(t *testing.T) {
+	f := newGloasPayloadTestStore(t)
+	payload := &cltypes.Eth1Block{ParentHash: common.Hash{1}, BlockHash: common.Hash{2}}
+	f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}})
+	_, ok := f.GetGossipEnvelope(common.Hash{})
+	require.True(t, ok)
+
+	f.invalidatedExecutionPayloads.Store(payload.ParentHash, (*optimisticPayload)(nil))
+
+	_, ok = f.GetGossipEnvelope(common.Hash{})
+	require.False(t, ok)
+}
+
 func TestRecordExecutionPayloadArrivalKeepsFirstArrival(t *testing.T) {
 	f := &ForkChoiceStore{}
 	root := common.Hash{1}
