@@ -102,7 +102,7 @@ func opSelfBalance(pc uint64, evm *EVM, callContext *CallContext) (uint64, []byt
 		callContext.Contract.selfBalance = balance
 		callContext.Contract.selfBalanceCached = true
 	}
-	callContext.Stack.push(callContext.Contract.selfBalance)
+	callContext.Stack.push(&callContext.Contract.selfBalance)
 	return pc, nil, nil
 }
 
@@ -225,8 +225,7 @@ func opTstore(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 
 // opBaseFee implements BASEFEE opcode
 func opBaseFee(pc uint64, evm *EVM, callContext *CallContext) (uint64, []byte, error) {
-	baseFee := evm.Context.BaseFee
-	callContext.Stack.push(baseFee)
+	callContext.Stack.push(&evm.Context.BaseFee)
 	return pc, nil, nil
 }
 
@@ -304,8 +303,7 @@ func enable6780(jt *JumpTable) {
 
 // opBlobBaseFee implements the BLOBBASEFEE opcode
 func opBlobBaseFee(pc uint64, evm *EVM, callContext *CallContext) (uint64, []byte, error) {
-	blobBaseFee := evm.Context.BlobBaseFee
-	callContext.Stack.push(blobBaseFee)
+	callContext.Stack.push(&evm.Context.BlobBaseFee)
 	return pc, nil, nil
 }
 

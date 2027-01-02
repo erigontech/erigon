@@ -259,7 +259,7 @@ frames:
 				case CALLVALUE:
 					if sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
-						stack.push(callContext.Contract.value)
+						stack.push(&callContext.Contract.value)
 						pc++
 						continue run
 					}
@@ -647,7 +647,7 @@ frames:
 				case 17: // GASPRICE
 					if jt[GASPRICE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
-						stack.push(evm.GasPrice)
+						stack.push(&evm.GasPrice)
 						pc++
 						continue run
 					}
@@ -715,16 +715,14 @@ frames:
 				case 25: // BASEFEE
 					if jt[BASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
-						baseFee := evm.Context.BaseFee
-						stack.push(baseFee)
+						stack.push(&evm.Context.BaseFee)
 						pc++
 						continue run
 					}
 				case 26: // BLOBBASEFEE
 					if jt[BLOBBASEFEE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
-						blobBaseFee := evm.Context.BlobBaseFee
-						stack.push(blobBaseFee)
+						stack.push(&evm.Context.BlobBaseFee)
 						pc++
 						continue run
 					}
