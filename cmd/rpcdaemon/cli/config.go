@@ -388,6 +388,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, ff, fmt.Errorf("could not connect to remoteKv: %w", err)
 	}
+	opened = append(opened, remoteKv.Close)
 
 	// Configure DB first
 	var allSnapshots *blocksnapshots.RoSnapshots
