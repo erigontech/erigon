@@ -88,7 +88,7 @@ func newPoolWithBlobTxn(t *testing.T, fork string) (context.Context, *TxPool, *T
 }
 
 func TestValidationCellsServedByGetBlobs(t *testing.T) {
-	ctx, pool, slot, txns := newPoolWithBlobTxn(t, "Amsterdam")
+	ctx, pool, slot, txns := newPoolWithBlobTxn(t, "Osaka")
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
@@ -97,7 +97,7 @@ func TestValidationCellsServedByGetBlobs(t *testing.T) {
 	require.Len(t, bundles, 2)
 	for i, bundle := range bundles {
 		require.Nil(t, slot.BlobBundles[i].Cells, "pooled txn still holds the cells of blob %d", i)
-		require.Nil(t, pool.blobs.bundles[slot.GetBlobHashes()[i]].bundle.Cells, "blob store entry holds the cells of blob %d", i)
+		require.Nil(t, pool.blobs.bundles[slot.GetBlobHashes()[i]][0].bundle.Cells, "blob store entry holds the cells of blob %d", i)
 		require.NotNil(t, bundle.Cells, "cells served for blob %d", i)
 		want, err := kzg.Ctx().ComputeCells((*goethkzg.Blob)(bundle.Blob), 2)
 		require.NoError(t, err)
@@ -117,7 +117,7 @@ func TestValidationCachesNoCellsOnBlobHashMismatch(t *testing.T) {
 }
 
 func TestPooledBlobSidecarReuse(t *testing.T) {
-	ctx, pool, poolDB, _ := newTestPool(t, testforks.Forks["Amsterdam"])
+	ctx, pool, poolDB, _ := newTestPool(t, testforks.Forks["Osaka"])
 	key, keyErr := crypto.GenerateKey()
 	require.NoError(t, keyErr)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
@@ -210,14 +210,6 @@ func TestPooledLegacySidecarReuseStopsAtOsaka(t *testing.T) {
 	reasons, err := pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
-}
-
-func TestValidationCachesNoCellsBeforeAmsterdam(t *testing.T) {
-	ctx, pool, _, txns := newPoolWithBlobTxn(t, "Osaka")
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	require.Zero(t, pool.blobs.cells.Len(), "cells cached before Amsterdam, where no getBlobs version serves them")
 }
 
 func TestValidationCachesNoCellsForRejectedTxn(t *testing.T) {

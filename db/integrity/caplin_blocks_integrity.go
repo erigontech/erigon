@@ -46,7 +46,7 @@ type caplinBlockSegmentResult struct {
 	failure         error
 }
 
-func CheckCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot *common.Hash, failFast bool, logger log.Logger) error {
+func CheckCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapshots, beaconCfg *clparams.BeaconChainConfig, genesisBlockRoot *common.Hash, blocksFromZero, failFast bool, logger log.Logger) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -85,7 +85,7 @@ func CheckCaplinBlocks(ctx context.Context, snapshots *freezeblocks.CaplinSnapsh
 	if genesisBlockRoot == nil {
 		logger.Warn("[integrity] CaplinBlocks: genesis block root unavailable, skipping genesis anchor")
 	}
-	if from := beaconSegments[0].From(); from != 0 {
+	if from := beaconSegments[0].From(); blocksFromZero && from != 0 {
 		if reportErr := report(fmt.Errorf("beacon snapshot segments start at slot %d, expected slot 0", from)); reportErr != nil {
 			return reportErr
 		}

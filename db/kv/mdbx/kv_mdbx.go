@@ -22,11 +22,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -97,6 +99,8 @@ type MdbxOpts struct {
 	roTxsLimiter *concurrent.Semaphore
 
 	metrics bool
+
+	readaheadIfFits bool // Open sets NoReadahead unless readaheadFits; libmdbx then applies its own RAM check
 }
 
 const (
@@ -137,9 +141,13 @@ func New(label kv.Label, log log.Logger) MdbxOpts {
 		opts = opts.SafeNoSync()
 	}
 	if label == dbcfg.ChainDB {
-		if dbg.EnvBool("CHAINDATA_READAHEAD", true) {
-			// enable readahead for chaindata by default. Erigon3 require fast updates and prune. Also it's chaindata is small (dosen GB)
+		switch strings.ToLower(dbg.EnvString("CHAINDATA_READAHEAD", "")) {
+		case "true":
 			opts = opts.RemoveFlags(mdbx.NoReadahead)
+		case "false":
+		default:
+			opts = opts.RemoveFlags(mdbx.NoReadahead)
+			opts.readaheadIfFits = true
 		}
 		if dbg.MdbxNoSync {
 			opts = opts.SafeNoSync()
@@ -150,6 +158,16 @@ func New(label kv.Label, log log.Logger) MdbxOpts {
 	}
 
 	return opts
+}
+
+var pageCacheMemory = estimate.PageCacheMemory
+
+// readaheadFits reports whether readahead pays off for a database of dbSize bytes. Readahead reads about 4 MB
+// around each page fault, so it helps only while the database stays in the page cache. Once the database takes
+// more than half of the memory, the database and the snapshot files evict each other's pages, and most of
+// what readahead reads is thrown away before it is used.
+func readaheadFits(dbSize, totalMemory uint64) bool {
+	return totalMemory == 0 || 2*dbSize <= totalMemory
 }
 
 func (opts MdbxOpts) GetLabel() kv.Label             { return opts.label }
@@ -334,10 +352,11 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		return nil, err
 	}
 
-	exists, err := dir.FileExist(filepath.Join(opts.path, "mdbx.dat"))
-	if err != nil {
-		return nil, err
+	dat, statErr := os.Stat(filepath.Join(opts.path, "mdbx.dat"))
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return nil, statErr
 	}
+	exists := statErr == nil && dat.Mode().IsRegular()
 
 	if !opts.HasFlag(mdbx.Accede) && !exists {
 		if err := env.SetGeometry(-1, -1, int(opts.mapSize), int(opts.growthStep), opts.shrinkThreshold, int(opts.pageSize)); err != nil {
@@ -414,6 +433,10 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		}
 	}
 
+	if opts.readaheadIfFits && exists && !readaheadFits(uint64(dat.Size()), pageCacheMemory()) {
+		opts.flags |= mdbx.NoReadahead
+	}
+
 	err = env.Open(opts.path, opts.flags, 0o664)
 	if err != nil {
 		return nil, fmt.Errorf("%w, label: %s, trace: %s", err, opts.label, stack2.Trace().String())
@@ -437,7 +460,11 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		}
 	}
 	if opts.label == dbcfg.ChainDB {
-		opts.log.Info("[db] open", "label", opts.label, "sizeLimit", opts.mapSize, "pageSize", opts.pageSize)
+		envFlags, err := env.Flags()
+		if err != nil {
+			return nil, fmt.Errorf("%w, label: %s", err, opts.label)
+		}
+		opts.log.Info("[db] open", "label", opts.label, "sizeLimit", opts.mapSize, "pageSize", opts.pageSize, "readaheadAllowed", envFlags&mdbx.NoReadahead == 0)
 	} else {
 		opts.log.Debug("[db] open", "label", opts.label, "sizeLimit", opts.mapSize, "pageSize", opts.pageSize)
 	}

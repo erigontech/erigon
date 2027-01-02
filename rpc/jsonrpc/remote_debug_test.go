@@ -154,7 +154,7 @@ func TestIndexedStateReadUsesPinnedCanonicalBlock(t *testing.T) {
 					case "accountInfo":
 						return api.AccountInfoAt(ctx, rpc.BlockNumberOrHashWithHash(hash, true), 0, m.Address)
 					case "storage":
-						return api.StorageRangeAt(ctx, hash, 0, m.Address, nil, 10)
+						return api.StorageRangeAt(ctx, rpc.BlockNumberOrHashWithHash(hash, true), 0, m.Address, nil, 10)
 					}
 					block := rpc.BlockNumberOrHashWithHash(hash, true)
 					args := ethapi.CallArgs{From: &m.Address, To: &common.Address{1}, Gas: new(hexutil.Uint64(21000))}

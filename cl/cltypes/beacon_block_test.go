@@ -699,6 +699,27 @@ func TestBeaconBodyJSONRejectsNullRequiredFields(t *testing.T) {
 	}
 }
 
+func TestSignedBeaconBlockJSONRejectsObjectAfterNull(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	// The body made after the null has version Phase0, so only a complete Phase0 body gets past checkBodyFields.
+	phase0Body, err := json.Marshal(NewBeaconBody(cfg, clparams.Phase0Version))
+	require.NoError(t, err)
+	for version := clparams.Phase0Version; version <= clparams.HighestStateVersion; version++ {
+		for _, input := range []string{
+			`{"message":{"body":null,"body":{}}}`,
+			`{"message":null,"message":{"body":{}}}`,
+		} {
+			t.Run(version.String()+"/"+input, func(t *testing.T) {
+				encoded := strings.Replace(input, `{}`, string(phase0Body), 1)
+				block := NewSignedBeaconBlock(cfg, version)
+				var err error
+				require.NotPanics(t, func() { err = json.Unmarshal([]byte(encoded), block) })
+				require.ErrorContains(t, err, "beacon body has no beacon config")
+			})
+		}
+	}
+}
+
 func TestBeaconBodyJSONRequiresFieldsOfItsFork(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	phase0 := []string{"randao_reveal", "eth1_data", "graffiti", "proposer_slashings", "attester_slashings", "attestations", "deposits", "voluntary_exits"}

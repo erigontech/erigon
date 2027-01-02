@@ -247,7 +247,6 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 	//     DB endTxNum    = 16, because db has step 2, and first txNum of step 2 is 16.
 	//     RAM endTxNum   = 17, because current tcurrent txNum is 17
 	heap.Init(hi.h)
-	var key, value []byte
 
 	// Initialize DB cursors (skip if filesOnly mode)
 	if !hi.filesOnly {
@@ -269,7 +268,7 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 				continue
 			}
 
-			key = btCursor.Key()
+			key := btCursor.Key()
 			if key != nil && (hi.to == nil || bytes.Compare(key, hi.to) < 0) {
 				val := btCursor.Value()
 				heap.Push(hi.h, &CursorItem{t: FILE_CURSOR, key: key, val: val, btCursor: btCursor, endTxNum: txNum, reverse: true})
@@ -285,16 +284,19 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 
 			// Linear scan to find first key >= hi.from
 			for reader.HasNext() {
-				key, _ = reader.Next(nil)
-				if hi.from == nil || bytes.Compare(key, hi.from) >= 0 {
-					value, _ = reader.Next(nil)
-					break
+				key, _ := reader.Next(nil)
+				if !reader.HasNext() {
+					return fmt.Errorf("val not found for key %x in %s", key, reader.FileName())
 				}
-				reader.Skip() // skip value
-			}
-
-			if key != nil && (hi.to == nil || bytes.Compare(key, hi.to) < 0) {
-				heap.Push(hi.h, &CursorItem{t: FILE_CURSOR, key: bytes.Clone(key), val: bytes.Clone(value), kvReader: reader, endTxNum: txNum, reverse: true})
+				if hi.from != nil && bytes.Compare(key, hi.from) < 0 {
+					reader.Skip() // skip value
+					continue
+				}
+				if hi.beforeTo(key) {
+					value, _ := reader.Next(nil)
+					heap.Push(hi.h, &CursorItem{t: FILE_CURSOR, key: bytes.Clone(key), val: bytes.Clone(value), kvReader: reader, endTxNum: txNum, reverse: true})
+				}
+				break
 			}
 		}
 	}
@@ -329,6 +331,9 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 				} else { // Direct .kv file iteration
 					if ci1.kvReader.HasNext() {
 						k, _ := ci1.kvReader.Next(nil)
+						if !ci1.kvReader.HasNext() {
+							return fmt.Errorf("val not found for key %x in %s", k, ci1.kvReader.FileName())
+						}
 						v, _ := ci1.kvReader.Next(nil)
 						ci1.key = bytes.Clone(k)
 						ci1.val = bytes.Clone(v)

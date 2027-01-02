@@ -67,7 +67,7 @@ func TestBlockHashSelectorContracts(t *testing.T) {
 			return debugAPI.AccountInfoAt(m.Ctx, rpc.BlockNumberOrHashWithHash(hash, false), 0, m.Address)
 		}, blockNotFound, nonCanonical},
 		{"debug_storageRangeAt", func(hash common.Hash) (any, error) {
-			return debugAPI.StorageRangeAt(m.Ctx, hash, 0, m.Address, nil, 1)
+			return debugAPI.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(hash, true), 0, m.Address, nil, 1)
 		}, emptyResult, nonCanonical},
 		{"debug_accountRange", func(hash common.Hash) (any, error) {
 			return debugAPI.AccountRange(m.Ctx, rpc.BlockNumberOrHashWithHash(hash, false), m.Address[:], 1, true, true, nil)

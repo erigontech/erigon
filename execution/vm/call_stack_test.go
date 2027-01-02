@@ -33,13 +33,13 @@ func TestCallStackKeepsCallerItems(t *testing.T) {
 		for d, top := range tc.tops {
 			f.push(&callers[d])
 			for i := range top {
-				callers[d].push(*uint256.NewInt(uint64(d<<16 | i)))
+				callers[d].push(uint256.NewInt(uint64(d<<16 | i)))
 			}
 		}
 		var callee Stack
 		f.push(&callee)
 		for range stackLimit {
-			callee.push(*uint256.NewInt(0xdead))
+			callee.push(uint256.NewInt(0xdead))
 		}
 		require.Len(t, f.chunks, tc.chunks, "tops %v", tc.tops)
 		require.False(t, f.pop())
