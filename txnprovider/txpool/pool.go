@@ -2750,8 +2750,7 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 }
 
 // sweepDormantQueued evicts all queued transactions from senders that have had no on-chain
-// state change for longer than cfg.QueuedDormancyDuration. It also prunes stale entries from
-// the senderLastActivity map (senders that are no longer in the queued sub-pool).
+// state change for longer than cfg.QueuedDormancyDuration.
 //
 // The dormancy threshold is expressed in blocks, not wall-clock time. It is computed as:
 //
@@ -2790,8 +2789,8 @@ func (p *TxPool) sweepDormantQueued(ctx context.Context, currentBlock uint64, lo
 		p.lock.Lock()
 		defer p.lock.Unlock()
 
-		for senderID, lastBlock := range p.senderLastActivity {
-			// Self-healing: remove map entries for senders no longer in the queued pool.
+		maps.DeleteFunc(p.senderLastActivity, func(senderID, _ uint64) bool { return !p.all.hasTxns(senderID) })
+		for senderID := range p.all.senderIDTxnCount {
 			hasQueued := false
 			p.all.ascend(senderID, func(mt *metaTxn) bool {
 				if mt.currentSubPool == QueuedSubPool {
@@ -2800,8 +2799,9 @@ func (p *TxPool) sweepDormantQueued(ctx context.Context, currentBlock uint64, lo
 				}
 				return true
 			})
-			if !hasQueued {
-				delete(p.senderLastActivity, senderID)
+			lastBlock, ok := p.senderLastActivity[senderID]
+			if !hasQueued || !ok {
+				p.senderLastActivity[senderID] = currentBlock
 				continue
 			}
 

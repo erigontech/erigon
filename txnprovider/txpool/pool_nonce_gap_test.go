@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
@@ -100,4 +101,50 @@ func TestPendingSuccessorIsQueuedAfterSelectionDrop(t *testing.T) {
 
 	announceTestBlock(t, pool, 2, 30_000_000)
 	require.Equal(t, QueuedSubPool, successor.currentSubPool, "nonce 1 follows a nonce gap")
+}
+
+func TestDormantSuccessorIsSweptAfterQueuedOverflow(t *testing.T) {
+	_, pool, _, _ := newTestPool(t)
+	sender := common.Address{1}
+	announceTestBlock(t, pool, 1, 1_000_000, sender)
+	addTestTxn(t, pool, sender, 1, newTestTxnSlot(0, 0, 1, 100, 900_000))
+	successor := addTestTxn(t, pool, sender, 2, newTestTxnSlot(1, 0, 1, 100, 21_000))
+	pool.sweepDormantQueued(t.Context(), 10_000_000, log.New())
+	announceTestBlock(t, pool, 2, 500_000)
+	pool.queued.limit = 0
+	announceTestBlock(t, pool, 3, 500_000)
+	pool.queued.limit = 10
+	announceTestBlock(t, pool, 4, 500_000)
+	require.Equal(t, QueuedSubPool, successor.currentSubPool)
+
+	pool.sweepDormantQueued(t.Context(), 10_000_001, log.New())
+	require.Equal(t, QueuedSubPool, successor.currentSubPool, "the grace period starts in the queued sub-pool")
+	pool.sweepDormantQueued(t.Context(), 20_000_000, log.New())
+	require.Equal(t, txpoolcfg.QueuedDormant, successor.discardReason)
+}
+
+func TestDormantTxnIsSweptAfterItsQueuedSuccessor(t *testing.T) {
+	_, pool, _, _ := newTestPool(t)
+	sender := common.Address{1}
+	announceTestBlock(t, pool, 1, 1_000_000, sender)
+	first := addTestTxn(t, pool, sender, 1, newTestTxnSlot(0, 0, 1, 100, 900_000))
+	gapped := addTestTxn(t, pool, sender, 2, newTestTxnSlot(2, 0, 1, 100, 21_000))
+	pool.sweepDormantQueued(t.Context(), 10_000_000, log.New())
+	require.Equal(t, txpoolcfg.QueuedDormant, gapped.discardReason)
+	require.Equal(t, PendingSubPool, first.currentSubPool)
+
+	announceTestBlock(t, pool, 2, 500_000)
+	announceTestBlock(t, pool, 3, 500_000)
+	require.Equal(t, QueuedSubPool, first.currentSubPool)
+	pool.sweepDormantQueued(t.Context(), 10_000_001, log.New())
+	require.Equal(t, QueuedSubPool, first.currentSubPool, "the grace period starts again")
+	pool.sweepDormantQueued(t.Context(), 20_000_000, log.New())
+	require.Equal(t, txpoolcfg.QueuedDormant, first.discardReason)
+}
+
+func TestSweepForgetsSendersWithoutTxns(t *testing.T) {
+	_, pool, _, _ := newTestPool(t)
+	pool.senderLastActivity[7] = 1
+	pool.sweepDormantQueued(t.Context(), 1, log.New())
+	require.Empty(t, pool.senderLastActivity)
 }
