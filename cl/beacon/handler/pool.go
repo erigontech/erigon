@@ -472,18 +472,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r 
 		SignedVoluntaryExit:   &req,
 		ImmediateVerification: true,
 	})
-	if errors.Is(err, services.ErrIgnore) {
-		// The exit is valid but its validator already has a known exit, so gossip only the pooled copy.
-		pooled, ok := a.operationsPool.VoluntaryExitsPool.Get(req.VoluntaryExit.ValidatorIndex)
-		if !ok {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if encodedSSZ, err = pooled.EncodeSSZ(nil); err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-			return
-		}
-	} else if err != nil {
+	// An API submission is validated before it is ignored, so an ignored one is broadcast too.
+	if err != nil && !errors.Is(err, services.ErrIgnore) {
 		poolSubmissionError(err).WriteTo(w)
 		return
 	}
@@ -631,14 +621,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolBlsToExecutionChanges(w http.ResponseWri
 			SignedBLSToExecutionChange: change,
 			ImmediateVerification:      true,
 		})
-		if errors.Is(err, services.ErrIgnore) {
-			// Gossip only a change the pool holds; a verified change that was not stored stays unpublished.
-			pooled, ok := a.operationsPool.BLSToExecutionChangesPool.Get(change.Signature)
-			if !ok {
-				continue
-			}
-			change = pooled
-		} else if err != nil {
+		// An API submission is validated before it is ignored, so an ignored one is broadcast too.
+		if err != nil && !errors.Is(err, services.ErrIgnore) {
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 			continue
 		}
