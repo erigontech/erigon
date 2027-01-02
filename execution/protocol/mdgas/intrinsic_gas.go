@@ -73,12 +73,16 @@ type FrameIntrinsicGasCalcArgs struct {
 	ValueTransfersLen uint64
 	DataLen           uint64
 	DataNonZeroLen    uint64
+	IntrinsicGas      uint64 // Frame intrinsic base; 0 defaults to params.FrameIntrinsicGas (devnet-1). The tree hash sets the lower devnet-2 value.
 }
 
 // CalcFrameIntrinsicGas charges transaction overhead before any frame executes.
 func CalcFrameIntrinsicGas(args FrameIntrinsicGasCalcArgs) IntrinsicGasCalcResult {
 	const floorGasPerByte = params.TxTotalCostFloorPerTokenEIP7976 * params.TxStandardTokensPerByte
-	intrinsic := params.FrameIntrinsicGas
+	intrinsic := args.IntrinsicGas
+	if intrinsic == 0 {
+		intrinsic = params.FrameIntrinsicGas
+	}
 	base := intrinsic + params.FrameOverheadGas*args.FramesLen
 	base += args.ValueTransfersLen * params.TxValueCostEIP2780
 	dataGas := (args.DataLen-args.DataNonZeroLen)*params.TxDataZeroGas + args.DataNonZeroLen*params.TxDataNonZeroGasEIP2028

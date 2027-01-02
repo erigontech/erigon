@@ -291,6 +291,7 @@ var DefaultFlags = []cli.Flag{
 
 	&utils.ExperimentalParallelCommitmentFlag,
 	&utils.ExperimentalCommitmentV3Flag,
+	&utils.ExperimentalFrame8141SSZFlag,
 
 	&utils.MCPDisableFlag,
 	&utils.MCPAddrFlag,

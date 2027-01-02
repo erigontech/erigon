@@ -63,6 +63,20 @@ func validModeAndFlags(mode, flags uint8) bool {
 // FrameTxPayloadFields is the number of RLP fields in a bare frame transaction.
 const FrameTxPayloadFields = 7
 
+// frameIntrinsicGas is the frame-transaction intrinsic: the devnet-1 value, or
+// the lower value the EIP-8141 tree hash uses.
+func frameIntrinsicGas() uint64 {
+	if frameSSZTreeHashEnabled() {
+		return params.FrameTreeHashIntrinsicGas
+	}
+	return params.FrameIntrinsicGas
+}
+
+// frameFloorFixedBytes is the per-frame floor overhead under the EIP-8141 tree
+// hash: the summed byte sizes of a BasicFrame's non-data fields (mode 1, flags
+// 1, target 20, two limits 8 each, value 32).
+const frameFloorFixedBytes = 70
+
 var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
 
 // Frame is a call with its own caller mode, approval scope and gas budgets.
@@ -303,6 +317,9 @@ func (tx *FrameTransaction) validateStructure() error {
 				return fmt.Errorf("invalid frame %d mode or flags: %w", i, err)
 			}
 		}
+		if frameSSZTreeHashEnabled() && frame.Target == nil {
+			return fmt.Errorf("invalid frame %d mode or flags: target must be present", i)
+		}
 		if frame.Mode != FrameSender && !frame.Value.IsZero() {
 			return fmt.Errorf("frame %d value requires sender mode", i)
 		}
@@ -372,7 +389,7 @@ func (tx *FrameTransaction) GetGasLimit() uint64 {
 // limits separately. The floor on encoded frame bytes raises only the execution
 // limit. Each dimension has its own budget.
 func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.MdGas, err error) {
-	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames))}
+	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames)), IntrinsicGas: frameIntrinsicGas()}
 	var total uint64
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
@@ -385,7 +402,11 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		}
 		limits.Execution += frame.Limits.Execution
 		limits.State += frame.Limits.State
-		args.EncodedFramesLen += uint64(frame.encodingSize())
+		if frameSSZTreeHashEnabled() {
+			args.EncodedFramesLen += frameFloorFixedBytes + uint64(len(frame.Data))
+		} else {
+			args.EncodedFramesLen += uint64(frame.encodingSize())
+		}
 		if !frame.Value.IsZero() && frame.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
 			args.ValueTransfersLen++
 		}
@@ -498,6 +519,10 @@ func (tx *FrameTransaction) ValidateNonce() error {
 }
 
 func (tx *FrameTransaction) MarshalBinary(w io.Writer) error {
+	if frameSSZWireEnabled() {
+		_, err := w.Write(tx.MarshalSSZ())
+		return err
+	}
 	if _, err := w.Write([]byte{FrameTxType}); err != nil {
 		return err
 	}
@@ -634,6 +659,9 @@ func signingPreimage(tx *FrameTransaction) []byte {
 }
 
 func (tx *FrameTransaction) SigHash40() [SigHash40Size]byte {
+	if frameSSZTreeHashEnabled() {
+		return tx.sszSigHash40()
+	}
 	sha := sha3.NewSHAKE256()
 	sha.Write(signingPreimage(tx)) //nolint:errcheck
 	var out [SigHash40Size]byte
