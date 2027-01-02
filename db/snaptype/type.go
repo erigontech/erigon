@@ -77,6 +77,15 @@ var (
 )
 
 func LoadSalt(baseDir string, autoCreate bool, logger log.Logger) (*uint32, error) {
+	return loadSalt(baseDir, autoCreate, false, logger)
+}
+
+// LoadSaltNoFsync is LoadSalt with autoCreate, for tests: a new salt file is not fsynced.
+func LoadSaltNoFsync(baseDir string, logger log.Logger) (*uint32, error) {
+	return loadSalt(baseDir, true, true, logger)
+}
+
+func loadSalt(baseDir string, autoCreate, noFsync bool, logger log.Logger) (*uint32, error) {
 	// issue: https://github.com/erigontech/erigon/issues/14300
 	// NOTE: The salt value from this is read after snapshot stage AND the value is not
 	// cached before snapshot stage (which downloads salt-blocks.txt too), and therefore
@@ -108,7 +117,11 @@ func LoadSalt(baseDir string, autoCreate bool, logger log.Logger) (*uint32, erro
 
 		saltBytes = make([]byte, 4)
 		binary.BigEndian.PutUint32(saltBytes, randUint32())
-		if err := dir.WriteFileWithFsync(fpath, saltBytes, os.ModePerm); err != nil {
+		writeFile := dir.WriteFileWithFsync
+		if noFsync {
+			writeFile = os.WriteFile
+		}
+		if err := writeFile(fpath, saltBytes, os.ModePerm); err != nil {
 			return nil, err
 		}
 	}
@@ -559,7 +572,26 @@ func BuildIndex(ctx context.Context, info FileInfo, indexVersion version.Version
 	}
 }
 
-func BuildIndexWithSnapName(ctx context.Context, info FileInfo, cfg recsplit.RecSplitArgs, lvl log.Lvl, p *background.Progress, walker func(idx *recsplit.RecSplit, i, offset uint64, word []byte) error, logger log.Logger) (err error) {
+func BuildIndexWithSnapName(ctx context.Context, info FileInfo, cfg recsplit.RecSplitArgs, lvl log.Lvl, p *background.Progress, walker func(idx *recsplit.RecSplit, i, offset uint64, word []byte) error, logger log.Logger) error {
+	word := make([]byte, 0, 4096)
+	return buildIndexWithSnapName(ctx, info, cfg, lvl, p, logger, func(idx *recsplit.RecSplit, g *seg.Getter, i, offset uint64) (uint64, error) {
+		var next uint64
+		word, next = g.Next(word[:0])
+		return next, walker(idx, i, offset, word)
+	})
+}
+
+func BuildOffsetIndex(ctx context.Context, info FileInfo, cfg recsplit.RecSplitArgs, lvl log.Lvl, p *background.Progress, walker func(idx *recsplit.RecSplit, i, offset uint64) error, logger log.Logger) error {
+	return buildIndexWithSnapName(ctx, info, cfg, lvl, p, logger, func(idx *recsplit.RecSplit, g *seg.Getter, i, offset uint64) (uint64, error) {
+		next, size := g.Skip()
+		if size < 0 || next <= offset || next > uint64(g.DataLen()) {
+			return 0, fmt.Errorf("%s: invalid word %d, length %d, offsets %d-%d, data size %d", info.Name(), i, size, offset, next, g.DataLen())
+		}
+		return next, walker(idx, i, offset)
+	})
+}
+
+func buildIndexWithSnapName(ctx context.Context, info FileInfo, cfg recsplit.RecSplitArgs, lvl log.Lvl, p *background.Progress, logger log.Logger, walk func(idx *recsplit.RecSplit, g *seg.Getter, i, offset uint64) (uint64, error)) (err error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			err = fmt.Errorf("index panic: at=%s, %v, %s", info.Name(), rec, dbg.Stack())
@@ -586,16 +618,14 @@ func BuildIndexWithSnapName(ctx context.Context, info FileInfo, cfg recsplit.Rec
 	for {
 		rs.SetProgress(p)
 		g := d.MakeGetter()
-		var i, offset, nextPos uint64
-		word := make([]byte, 0, 4096)
+		var i, offset uint64
 
 		for g.HasNext() {
-			word, nextPos = g.Next(word[:0])
-			if err := walker(rs, i, offset, word); err != nil {
+			offset, err = walk(rs, g, i, offset)
+			if err != nil {
 				return err
 			}
 			i++
-			offset = nextPos
 
 			select {
 			case <-ctx.Done():

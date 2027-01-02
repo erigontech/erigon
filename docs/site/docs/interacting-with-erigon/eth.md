@@ -67,7 +67,7 @@ A call object whose `chainId` is not the node's is rejected with `-32602` (`chai
 
 Besides the call object and the block, `eth_call` and `eth_estimateGas` take state overrides as the third parameter and block overrides as the fourth, and `eth_createAccessList` takes state overrides as the third. The overrides use the `eth_simulateV1` formats. The block overrides `beaconRoot`, `withdrawals` and `blockHash` are rejected with `-32602`. The standard defines only the call object and the block for these three methods; the overrides are an extension that geth also has.
 
-`eth_createAccessList` also takes an optional boolean `optimizeGas` as the fourth parameter, default `false`, which only Erigon has. When it is `true`, the block's fee recipient and the contracts the transaction creates are left out of the access list if listing them would not save gas, since these addresses are normally already warm. Before Shanghai the fee recipient is not warm, but it is left out in the same way, so an access to it costs more gas.
+`eth_createAccessList` also takes an optional boolean `optimizeGas` as the fourth parameter, default `false`, which is not in the standard. When it is `true`, the block's fee recipient and the contracts the transaction creates are left out of the access list if listing them would not save gas, since these addresses are normally already warm. Before Shanghai the fee recipient is not warm, so it stays in the list unless it is warm for another reason, for example as the `from` or `to` address or as the contract the transaction creates.
 
 `eth_callMany` is not in the standard set. It runs bundles of calls one after the other, each on the state left by the previous ones. The block number and timestamp grow by one after each bundle. Its parameters are:
 
@@ -211,6 +211,9 @@ Both methods need commitment history for any block above genesis, so sync the no
 ```text
 --prune.include-commitment-history
 ```
+
+On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299,
+because Erigon rebuilds the validator sets from them.
 
 `eth_getWitness requires commitment history` means the node lacks commitment history.
 A node without commitment history that runs the head-capture witness cache

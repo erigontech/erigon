@@ -47,6 +47,22 @@ type GraphQLCallResult struct {
 	Status  uint64
 }
 
+// GraphQLBlock is a block with the source that the GraphQL resolver encodes on request.
+// It marshals as the RPCBlock.
+type GraphQLBlock struct {
+	*ethapi.RPCBlock
+	Header            *types.Header `json:"-"`
+	Block             *types.Block  `json:"-"`
+	NextBaseFeePerGas *hexutil.U256 `json:"-"`
+}
+
+func NewGraphQLOmmer(header *types.Header) *GraphQLBlock {
+	return &GraphQLBlock{
+		RPCBlock: ethapi.RPCMarshalBlock(types.NewBlockWithHeader(header, nil), false, false),
+		Header:   header,
+	}
+}
+
 // GraphQLReceipt is a receipt with the transaction fields the GraphQL resolver reads.
 type GraphQLReceipt struct {
 	*ethutils.RPCReceipt
@@ -61,6 +77,10 @@ type GraphQLReceipt struct {
 	V                    *hexutil.U256    `json:"v"`
 	R                    *hexutil.U256    `json:"r"`
 	S                    *hexutil.U256    `json:"s"`
+
+	Transaction  types.Transaction `json:"-"`
+	Receipt      *types.Receipt    `json:"-"`
+	EffectiveTip *hexutil.U256     `json:"-"`
 }
 
 // MarshalFastJSONTo shadows the promoted RPCReceipt method, which would drop the transaction fields.
@@ -80,9 +100,16 @@ func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfi
 		V:          (*hexutil.U256)(v),
 		R:          (*hexutil.U256)(r),
 		S:          (*hexutil.U256)(s),
+
+		Transaction: txn,
+		Receipt:     receipt,
 	}
 	if receipt.Logs == nil {
 		transaction.Logs = nil
+	}
+	// On an error the tip stays unset; MarshalReceipt derives the gas price from the same tip and logs it.
+	if tip, err := ethutils.ReceiptGasTip(txn, receipt.GasUsed, header.BaseFee, (*uint256.Int)(transaction.BlobGasPrice)); err == nil {
+		transaction.EffectiveTip = (*hexutil.U256)(&tip)
 	}
 	// Exclusion, as in ethapi.NewRPCTransaction: a type registered outside this
 	// package is fee-capped too.
@@ -99,6 +126,12 @@ func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfi
 	return transaction
 }
 
+type GraphQLSyncState struct {
+	StartingBlock hexutil.Uint64 `json:"startingBlock"`
+	CurrentBlock  hexutil.Uint64 `json:"currentBlock"`
+	HighestBlock  hexutil.Uint64 `json:"highestBlock"`
+}
+
 type GraphQLAPI interface {
 	GetBlockDetails(ctx context.Context, number rpc.BlockNumber, withTxs *bool) (map[string]any, error)
 	GetBlockDetailsByHash(ctx context.Context, hash common.Hash, withTxs *bool) (map[string]any, error)
@@ -113,6 +146,7 @@ type GraphQLAPI interface {
 	GasPrice(ctx context.Context) (string, error)
 	MaxPriorityFeePerGas(ctx context.Context) (string, error)
 	GetLogs(ctx context.Context, crit filters.FilterCriteria) (types.Logs, error)
+	Syncing(ctx context.Context) (*GraphQLSyncState, error)
 	GetPendingTransactions(ctx context.Context) ([]types.Transaction, error)
 	GetPoolTransaction(ctx context.Context, hash common.Hash) (txn types.Transaction, ok bool, err error)
 }
@@ -234,12 +268,12 @@ func (api *GraphQLAPIImpl) GetBlockDetailsByHash(ctx context.Context, hash commo
 }
 
 func (api *GraphQLAPIImpl) buildBlockDetailsResponse(ctx context.Context, tx kv.TemporalTx, block *types.Block, getBlockRes *ethapi.RPCBlock, withTxs bool) (map[string]any, error) {
+	chainConfig, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	response := map[string]any{}
 	if withTxs {
-		chainConfig, err := api.chainConfig(ctx, tx)
-		if err != nil {
-			return nil, err
-		}
 		receipts, err := api.getReceipts(ctx, tx, block)
 		if err != nil {
 			return nil, err
@@ -262,11 +296,14 @@ func (api *GraphQLAPIImpl) buildBlockDetailsResponse(ctx context.Context, tx kv.
 		getBlockRes.TotalDifficulty = new(hexutil.U256)
 	}
 
-	response["block"] = getBlockRes
+	response["block"] = &GraphQLBlock{
+		RPCBlock: getBlockRes, Header: block.HeaderNoCopy(), Block: block,
+		NextBaseFeePerGas: nextBaseFee(chainConfig, block.HeaderNoCopy()),
+	}
 
-	ommers := make([]*ethapi.RPCBlock, 0, len(block.Uncles()))
+	ommers := make([]*GraphQLBlock, 0, len(block.Uncles()))
 	for _, header := range block.Uncles() {
-		ommer := ethapi.RPCMarshalBlock(types.NewBlockWithHeader(header, nil), false, false)
+		ommer := NewGraphQLOmmer(header)
 		// The database may not have the ommer itself, but its parent is an ancestor of the block.
 		parentTd, err := rawdb.ReadTd(tx, header.ParentHash, header.Number.Uint64()-1)
 		if err != nil {
@@ -276,6 +313,7 @@ func (api *GraphQLAPIImpl) buildBlockDetailsResponse(ctx context.Context, tx kv.
 		if parentTd != nil {
 			ommer.TotalDifficulty = (*hexutil.U256)(parentTd.Add(parentTd, &header.Difficulty))
 		}
+		ommer.NextBaseFeePerGas = nextBaseFee(chainConfig, header)
 		ommers = append(ommers, ommer)
 	}
 	response["ommers"] = ommers
@@ -490,6 +528,23 @@ func (api *GraphQLAPIImpl) MaxPriorityFeePerGas(ctx context.Context) (string, er
 		return "", err
 	}
 	return tip.String(), nil
+}
+
+// Syncing returns nil when the node is not syncing.
+func (api *GraphQLAPIImpl) Syncing(ctx context.Context) (*GraphQLSyncState, error) {
+	status, err := api.eth.Syncing(ctx)
+	if err != nil {
+		return nil, err
+	}
+	progress, ok := status.(map[string]any)
+	if !ok {
+		return nil, nil
+	}
+	return &GraphQLSyncState{
+		StartingBlock: progress["startingBlock"].(hexutil.Uint64),
+		CurrentBlock:  progress["currentBlock"].(hexutil.Uint64),
+		HighestBlock:  progress["highestBlock"].(hexutil.Uint64),
+	}, nil
 }
 
 func (api *GraphQLAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (types.Logs, error) {

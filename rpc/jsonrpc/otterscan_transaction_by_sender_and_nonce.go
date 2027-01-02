@@ -29,7 +29,8 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context, addr common.Address, nonce uint64) (*common.Hash, error) {
+func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context, addr common.Address, nonce uint64) (_ *common.Hash, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -84,11 +85,9 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 	var nonceTxnID uint64
 	var searchErr error
 
-	if nextTxnID == 0 {
-		nextTxnID = prevTxnID + 1
-	}
-	// Binary search in [prevTxnID, nextTxnID + 1] range; get first block where desired nonce appears
-	// can be replaced by full-scan over ttx.HistoryRange([prevTxnID, nextTxnID + 1])?
+	nextTxnID = max(nextTxnID, prevTxnID)
+	// Binary search in [prevTxnID, nextTxnID] range; get first block where desired nonce appears
+	// can be replaced by full-scan over ttx.HistoryRange([prevTxnID, nextTxnID])?
 	idx := sort.Search(int(nextTxnID-prevTxnID+1), func(i int) bool {
 		txnID := uint64(i) + prevTxnID
 		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txnID)

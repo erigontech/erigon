@@ -3,7 +3,6 @@ package btindex
 import (
 	"encoding/binary"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -72,68 +71,4 @@ func sampleKeysAcrossRange(tb testing.TB, bt *BtIndex, kv *seg.Decompressor, com
 		c.Close()
 	}
 	return out
-}
-
-func benchArms(b *testing.B, bt *BtIndex, g *seg.Reader, probes [][]byte) {
-	t := bt.bplus
-	saveLo := t.prefixLo
-	defer func() { t.prefixLo = saveLo }()
-
-	for _, arm := range []struct {
-		name string
-		seed bool
-	}{{"base", false}, {"seed", true}} {
-		b.Run(arm.name, func(b *testing.B) {
-			t.prefixLo = nil
-			if arm.seed {
-				t.prefixLo = saveLo
-			}
-			b.Run("bs", func(b *testing.B) {
-				b.ReportAllocs()
-				i := 0
-				for b.Loop() {
-					t.bs(probes[i%len(probes)])
-					i++
-				}
-			})
-			b.Run("seek", func(b *testing.B) {
-				b.ReportAllocs()
-				i := 0
-				for b.Loop() {
-					c, err := t.Seek(g, probes[i%len(probes)])
-					if err == nil && c != nil {
-						c.Close()
-					}
-					i++
-				}
-			})
-		})
-	}
-}
-
-func BenchmarkBsArms(b *testing.B) {
-	const keyCount = 1_000_000
-	compress := seg.CompressKeys | seg.CompressVals
-	for _, tc := range []struct {
-		name  string
-		build func() string
-	}{
-		{"uniform", func() string { return generateKV(b, b.TempDir(), 52, 8, keyCount, log.New(), compress) }},
-		{"skewed", func() string { return generateSkewedKV(b, b.TempDir(), keyCount, log.New(), compress) }},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			kvPath := tc.build()
-			indexPath := strings.TrimSuffix(kvPath, ".kv") + ".bt"
-			buildBtreeIndex(b, kvPath, indexPath, compress, 1, log.New(), true)
-			kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, kvPath, compress)
-			require.NoError(b, err)
-			defer bt.Close()
-			defer kv.Close()
-
-			probes := sampleKeysAcrossRange(b, bt, kv, compress, 4096)
-			g := seg.NewReader(kv.MakeGetter(), compress)
-			b.Logf("%s: pivots=%d", tc.name, bt.bplus.numNodes())
-			benchArms(b, bt, g, probes)
-		})
-	}
 }

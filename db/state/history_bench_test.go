@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 )
 
 // BenchmarkHistoryRange benchmarks the hot path: iterating all changed keys
@@ -232,6 +233,45 @@ func BenchmarkHistoryRangePaged(b *testing.B) {
 	}
 }
 
+func BenchmarkRangeAsOf_FileUpperBound(b *testing.B) {
+	ctx := b.Context()
+	db, h, txs := filledHistory(b, true)
+	collateHistory(b, db, h, txs)
+	tx := beginRo(b, db)
+	hc := h.beginForTests()
+	defer hc.Close()
+	require.Greater(b, len(hc.files), 1)
+
+	key := func(n byte) []byte { return []byte{1, 0, 0, 0, 0, 0, 0, n} }
+	for _, tc := range []struct {
+		name     string
+		from, to []byte
+		want     int
+	}{
+		{"empty", key(0), key(1), 0},
+		{"sparse", key(30), key(31), 1},
+		{"dense", key(1), key(31), 30},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				it, err := hc.RangeAsOf(ctx, txs/2, tc.from, tc.to, order.Asc, kv.Unlim, tx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				n, err := stream.CountKV(it)
+				it.Close()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if n != tc.want {
+					b.Fatalf("got %d keys, want %d", n, tc.want)
+				}
+			}
+		})
+	}
+}
+
 // collateHistory collates all steps into separate per-step files without merging them.
 // This leaves many small files in the heap, exercising heap operations during iteration.
 func collateHistory(b *testing.B, db kv.RwDB, h *History, txs uint64) {
@@ -244,4 +284,33 @@ func collateHistory(b *testing.B, db kv.RwDB, h *History, txs uint64) {
 		require.NoError(b, h.collateBuildIntegrate(ctx, step, tx, background.NewProgressSet()))
 	}
 	require.NoError(b, tx.Commit())
+}
+
+func BenchmarkHistoryDump(b *testing.B) {
+	db, h, txs := filledHistory(b, true)
+	collateAndMergeHistory(b, db, h, txs, true)
+	ht := h.beginForTests()
+	defer ht.Close()
+	requirePagedHistoryFiles(b, ht)
+	key := []byte{1, 0, 0, 0, 0, 0, 0, 1}
+	last := []byte{1, 0, 0, 0, 0, 0, 0, 31}
+	absent := []byte{1, 0, 0, 0, 0, 0, 0, 32}
+	for _, tc := range []struct {
+		name string
+		key  *[]byte
+	}{{"all", nil}, {"key", &key}, {"last", &last}, {"absent", &absent}} {
+		b.Run(tc.name, func(b *testing.B) {
+			count := 0
+			visit := func([]byte, uint64, []byte) error {
+				count++
+				return nil
+			}
+			for b.Loop() {
+				if err := ht.HistoryDump(-1, -1, tc.key, visit); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(count)/float64(b.N), "values/op")
+		})
+	}
 }

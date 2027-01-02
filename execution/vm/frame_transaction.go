@@ -419,8 +419,8 @@ func (evm *EVM) frameSstore(account accounts.Address, slot accounts.StorageKey, 
 	defer evm.putCallContext(scope)
 	scope.cacheGen++
 	slotHash := slot.Value()
-	scope.Stack.push(value)
-	scope.Stack.push(*new(uint256.Int).SetBytes32(slotHash[:]))
+	scope.Stack.push(&value)
+	scope.Stack.pushRef().SetBytes32(slotHash[:])
 	cost, err := evm.jt[SSTORE].dynamicGas(evm, scope, scope.Gas(), 0)
 	if err == nil && scope.gas < cost.Execution {
 		err = ErrOutOfGas
@@ -495,8 +495,8 @@ func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, ga
 		}()
 	}
 	previous := evm.jt
-	evm.jt, evm.pure = &proofInstructionSet, true
-	defer func() { evm.jt, evm.pure = previous, false }()
+	evm.jt = &proofInstructionSet
+	defer func() { evm.jt = previous }()
 	output, left, _, err = evm.Run(Contract{caller: FrameEntryPoint, addr: target, Code: code.Bytes, CodeHash: code.Hash}, gas, input, true)
 	return err
 }

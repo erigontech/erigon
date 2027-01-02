@@ -14,30 +14,35 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package txpool
+package bls12381
 
 import (
 	"testing"
 
-	"github.com/holiman/uint256"
+	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 )
 
-func BenchmarkFrameReplacementFee(b *testing.B) {
-	maximum := *new(uint256.Int).SetAllOne()
-	for _, tc := range []struct {
-		name        string
-		previous    uint256.Int
-		replacement uint256.Int
-	}{
-		{"normal", uint256.Int{1_000_000_000}, uint256.Int{1_100_000_000}},
-		{"uint256", uint256.Int{0, 0, 0, 1 << 63}, maximum},
-		{"overflow", *new(uint256.Int).SubUint64(&maximum, 1), maximum},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				frameReplacementFee(&tc.previous, &tc.replacement, 10)
-			}
-		})
+func TestMapToG2MatchesGnark(t *testing.T) {
+	check := func(u bls12381.E2) {
+		t.Helper()
+		want := bls12381.MapToG2(u)
+		if got := MapToG2(u); !got.Equal(&want) {
+			t.Fatalf("MapToG2(%v) = %v, want %v", u, got, want)
+		}
+	}
+	var one, minusOne fp.Element
+	one.SetOne()
+	minusOne.Neg(&one)
+	edges := []fp.Element{{}, one, minusOne}
+	for _, a := range edges {
+		for _, b := range edges {
+			check(bls12381.E2{A0: a, A1: b})
+		}
+	}
+	for range 1000 {
+		var u bls12381.E2
+		u.MustSetRandom()
+		check(u)
 	}
 }

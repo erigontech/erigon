@@ -13,6 +13,7 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/model"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
@@ -41,6 +42,14 @@ func (r *Resolver) resolveAccount(ctx context.Context, address string, blockNum 
 	return res, nil
 }
 
+func encodeRLP(v any) (string, error) {
+	encoded, err := rlp.EncodeToBytes(v)
+	if err != nil {
+		return "", err
+	}
+	return hexutil.Encode(encoded), nil
+}
+
 func ptr[T any](v T) *T { return &v }
 
 func blockTxsRequested(ctx context.Context) bool {
@@ -53,7 +62,10 @@ func (r *queryResolver) block(ctx context.Context, number *string, hash *string,
 	}
 
 	if hash != nil {
-		blockHash := common.HexToHash(*hash)
+		var blockHash common.Hash
+		if err := blockHash.UnmarshalText([]byte(*hash)); err != nil {
+			return nil, fmt.Errorf("invalid block hash %q: %w", *hash, err)
+		}
 		res, err := r.GraphQLAPI.GetBlockDetailsByHash(ctx, blockHash, &withTxs)
 		if err != nil {
 			return nil, err
@@ -86,8 +98,8 @@ func (r *queryResolver) block(ctx context.Context, number *string, hash *string,
 }
 
 // buildBlockHeader fills only the fields that a header has, which is all that is known of an ommer.
-func buildBlockHeader(blk *ethapi.RPCBlock) *model.Block {
-	block := &model.Block{}
+func buildBlockHeader(blk *jsonrpc.GraphQLBlock) *model.Block {
+	block := &model.Block{SourceHeader: blk.Header, SourceBlock: blk.Block}
 	hexU256 := func(v *hexutil.U256) string {
 		if v == nil {
 			return ""
@@ -127,6 +139,9 @@ func buildBlockHeader(blk *ethapi.RPCBlock) *model.Block {
 	if blk.BaseFeePerGas != nil {
 		block.BaseFeePerGas = ptr(blk.BaseFeePerGas.String())
 	}
+	if blk.NextBaseFeePerGas != nil {
+		block.NextBaseFeePerGas = ptr(blk.NextBaseFeePerGas.String())
+	}
 	if blk.WithdrawalsRoot != nil {
 		block.WithdrawalsRoot = ptr(blk.WithdrawalsRoot.Hex())
 	}
@@ -145,7 +160,7 @@ func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Blo
 		return &model.Block{}, nil
 	}
 
-	blk, ok := absBlk.(*ethapi.RPCBlock)
+	blk, ok := absBlk.(*jsonrpc.GraphQLBlock)
 	if !ok {
 		return nil, fmt.Errorf("unexpected block type %T", absBlk)
 	}
@@ -157,7 +172,7 @@ func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Blo
 
 	block.Ommers = make([]*model.Block, 0, len(blk.Uncles))
 	if len(blk.Uncles) > 0 {
-		ommers, ok := res["ommers"].([]*ethapi.RPCBlock)
+		ommers, ok := res["ommers"].([]*jsonrpc.GraphQLBlock)
 		if !ok {
 			return nil, fmt.Errorf("unexpected ommers type %T", res["ommers"])
 		}
@@ -213,10 +228,15 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 		V:                 receipt.V.String(),
 		R:                 receipt.R.String(),
 		S:                 receipt.S.String(),
+		SourceTransaction: receipt.Transaction,
+		SourceReceipt:     receipt.Receipt,
 	}
 	if receipt.EffectiveGasPrice != nil {
 		trans.EffectiveGasPrice = ptr(receipt.EffectiveGasPrice.String())
 		trans.GasPrice = *trans.EffectiveGasPrice
+	}
+	if receipt.EffectiveTip != nil {
+		trans.EffectiveTip = ptr(receipt.EffectiveTip.String())
 	}
 	if receipt.MaxFeePerGas != nil {
 		trans.MaxFeePerGas = ptr(receipt.MaxFeePerGas.Hex())
@@ -293,6 +313,8 @@ func buildPendingTransaction(txn types.Transaction) *model.Transaction {
 		R:         r.Hex(),
 		S:         s.Hex(),
 		Type:      ptr(uint64(rpcTxn.Type)),
+		// The blobs are not part of raw.
+		SourceTransaction: txn.Unwrap(),
 	}
 	if rpcTxn.Accesses != nil {
 		trans.AccessList = accessListToModel(rpcTxn.Accesses)
@@ -345,11 +367,11 @@ func topicsFromModel(topicSets [][]string) ([][]common.Hash, error) {
 	for i, set := range topicSets {
 		result[i] = make([]common.Hash, 0, len(set))
 		for _, t := range set {
-			b, err := hexutil.Decode(t)
-			if err != nil {
-				return nil, fmt.Errorf("invalid topic %s: %w", t, err)
+			var topic common.Hash
+			if err := topic.UnmarshalText([]byte(t)); err != nil {
+				return nil, fmt.Errorf("invalid topic %q: %w", t, err)
 			}
-			result[i] = append(result[i], common.BytesToHash(b))
+			result[i] = append(result[i], topic)
 		}
 	}
 	return result, nil

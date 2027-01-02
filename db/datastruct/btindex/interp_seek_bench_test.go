@@ -33,7 +33,10 @@ func benchSeekArms(b *testing.B, probes [][]byte, bt *BtIndex, g *seg.Reader) {
 }
 
 func BenchmarkSeekInterp(b *testing.B) {
-	const keyCount = 1_000_000
+	keyCount := 1_000_000
+	if testing.Short() {
+		keyCount = 50_000
+	}
 	compress := seg.CompressKeys | seg.CompressVals
 	tmp := b.TempDir()
 	logger := log.New()

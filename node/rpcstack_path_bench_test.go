@@ -97,47 +97,6 @@ func BenchmarkRPCPathInProcess(b *testing.B) {
 	}
 }
 
-// BenchmarkRPCPathLoopback sends keep-alive requests over loopback TCP to an
-// httptest server running the same handler chain: net/http and syscalls
-// included, plus the cost of the Go client.
-func BenchmarkRPCPathLoopback(b *testing.B) {
-	h := newPathBenchHandler(b)
-	ts := httptest.NewServer(h)
-	b.Cleanup(ts.Close)
-	tr := &http.Transport{MaxIdleConnsPerHost: 256}
-	b.Cleanup(tr.CloseIdleConnections)
-	client := &http.Client{Transport: tr}
-	for _, tc := range pathBenchBodies {
-		b.Run(tc.name, func(b *testing.B) {
-			checkPathBenchResponse(b, h, tc.body)
-			b.ReportAllocs()
-			b.ResetTimer()
-			b.RunParallel(func(pb *testing.PB) {
-				for pb.Next() {
-					req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.URL, bytes.NewReader(tc.body))
-					if err != nil {
-						b.Error(err)
-						return
-					}
-					req.Host = "localhost"
-					req.Header.Set("Content-Type", "application/json")
-					resp, err := client.Do(req)
-					if err != nil {
-						b.Error(err)
-						return
-					}
-					_, err = io.Copy(io.Discard, resp.Body)
-					resp.Body.Close()
-					if err != nil || resp.StatusCode != http.StatusOK {
-						b.Errorf("status %d: %v", resp.StatusCode, err)
-						return
-					}
-				}
-			})
-		})
-	}
-}
-
 func checkPathBenchResponse(b *testing.B, h http.Handler, body []byte) {
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "http://localhost:8545/", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

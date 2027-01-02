@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/snappypool"
 	"github.com/erigontech/erigon/db/kv"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -757,7 +758,6 @@ func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeBeforeImport(t *test
 	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
 	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
 	fc.RecordGossipEnvelope(rebuilder.envelopes[roots[1]])
-	delete(rebuilder.envelopes, roots[1])
 
 	require.Equal(t, []uint64{1}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots[1:2]), cfg))
 	require.Empty(t, rebuilder.called)
@@ -766,7 +766,46 @@ func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeBeforeImport(t *test
 	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[1:2]))
 }
 
-func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeBeforeSlotIndex(t *testing.T) {
+func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeWhenReadFails(t *testing.T) {
+	for _, source := range []string{"slot index", "disk"} {
+		t.Run(source, func(t *testing.T) {
+			c, cfg, roots, rebuilder := newRootHistoryHandler(t)
+			fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
+			fc.RecordGossipEnvelope(rebuilder.envelopes[roots[1]])
+			if source == "disk" {
+				fc.SetEnvelope(roots[1], rebuilder.envelopes[roots[1]])
+				fc.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+					return nil, errors.New("disk read failed")
+				}
+			} else {
+				c.indiciesDB = &slotLookupDB{RwDB: c.indiciesDB.(kv.RwDB), failRoot: roots[1], lookups: map[common.Hash]int{}}
+			}
+
+			require.Equal(t, []uint64{1}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots[1:2]), cfg))
+			require.Empty(t, rebuilder.called)
+		})
+	}
+}
+
+func TestExecutionPayloadEnvelopesByRootLogsPeerWithoutEnvelope(t *testing.T) {
+	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
+	clear(rebuilder.envelopes)
+	records := make(chan *log.Record, 2)
+	previous := log.Root().GetHandler()
+	log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		return r.Msg == "[Sentinel] execution payload envelope not served"
+	}, log.ChannelHandler(records)))
+	t.Cleanup(func() { log.Root().SetHandler(previous) })
+
+	for _, c.envelopeRebuilder = range []EnvelopeRebuilder{rebuilder, nil} {
+		require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[:1]))
+
+		require.Len(t, records, 1)
+		require.Equal(t, []any{"blockRoot", roots[0], "peer", peer.ID("history-peer").String()}, (<-records).Ctx)
+	}
+}
+
+func TestExecutionPayloadEnvelopesByRootServesEnvelopeBeforeSlotIndex(t *testing.T) {
 	c, cfg, _, rebuilder := newRootHistoryHandler(t)
 	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
 	envelope.Message.BeaconBlockRoot = common.Hash{0xff}
@@ -775,7 +814,12 @@ func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeBeforeSlotIndex(t *t
 	roots := []common.Hash{envelope.Message.BeaconBlockRoot}
 	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots))
 
-	c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock).RecordGossipEnvelope(envelope)
+	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
+	fc.Envelopes[roots[0]] = envelope
+	require.Equal(t, []uint64{7}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots), cfg))
+	delete(fc.Envelopes, roots[0])
+
+	fc.RecordGossipEnvelope(envelope)
 	require.Equal(t, []uint64{7}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots), cfg))
 	require.Empty(t, rebuilder.called)
 
@@ -1475,6 +1519,7 @@ func populateGloasEnvelopeHistory(t *testing.T, store *tests.MockBlockReader, tx
 		envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
 		envelope.Message.BeaconBlockRoot = root
 		envelope.Message.BuilderIndex = uint64(i)
+		envelope.Message.Payload.SlotNumber = block.Block.Slot
 		envelopes[root] = envelope
 		parentRoot = root
 		parentBlockHash = bid.BlockHash

@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"sync"
@@ -613,6 +612,11 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		if currentContext == nil {
 			return
 		}
+		e.lock.Lock()
+		if e.currentContext == currentContext {
+			e.currentContext = nil
+		}
+		e.lock.Unlock()
 		if dispatcher := e.pipelineExecutor.Dispatcher(); dispatcher != nil {
 			dispatcher.PublishOverlay(nil)
 			if overlayPublished {
@@ -810,21 +814,31 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 	}
 
+	// TODO: rename initialCycle → atTip (inverted polarity) across stage/prune APIs.
+	const smallBlockJumpThreshold = 16
+	headNum := fcuHeader.Number.Uint64()
+	initialCycle := headNum > finishProgressBefore && headNum-finishProgressBefore > smallBlockJumpThreshold
+
 	mergeExtendingFork := blockHash == e.forkValidator.ExtendingForkHeadHash()
 	stateFlushingInParallel := mergeExtendingFork && e.syncCfg.ParallelStateFlushing
+	// unwindIfNeeded has installed the candidate chain. Reject inconsistent hashes
+	// before catch-up can execute or commit any batch, regardless of batch size.
+	checkBeforeRun := initialCycle || stateFlushingInParallel
+	if checkBeforeRun {
+		valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
+		if err != nil {
+			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
+		}
+		if !valid {
+			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
+				Status: ExecutionStatusInvalidForkchoice,
+			}, false)
+			return nil
+		}
+	}
 	if mergeExtendingFork {
 		e.logger.Debug("[updateForkchoice] Fork choice update: flushing in-memory state (built by previous newPayload)")
 		if stateFlushingInParallel {
-			valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
-			if err != nil {
-				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
-			}
-			if !valid {
-				sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-					Status: ExecutionStatusInvalidForkchoice,
-				}, false)
-				return nil
-			}
 			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
 				LatestValidHash: blockHash,
 				Status:          ExecutionStatusSuccess,
@@ -837,12 +851,6 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		}
 		rawdb.WriteHeadBlockHash(tx, blockHash)
 	}
-	// Run the forkchoice.
-	// TODO: rename initialCycle → atTip (inverted polarity) across stage/prune APIs.
-	const smallBlockJumpThreshold = 16
-	headNum := fcuHeader.Number.Uint64()
-	initialCycle := headNum > finishProgressBefore && headNum-finishProgressBefore > smallBlockJumpThreshold
-
 	tx, currentContext, err = e.pipelineExecutor.RunLoop(ctx, currentContext, tx, RunLoopConfig{
 		InitialCycle: initialCycle,
 		PruneFn: func(ctx context.Context, initialCycle bool, rwtx kv.TemporalRwTx, sd *execctx.SharedDomains) error {
@@ -999,16 +1007,18 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
 
-		valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
-		if err != nil {
-			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
-		}
-		if !valid {
-			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-				Status:          ExecutionStatusInvalidForkchoice,
-				LatestValidHash: common.Hash{},
-			}, stateFlushingInParallel)
-			return nil
+		if !checkBeforeRun {
+			valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
+			if err != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
+			}
+			if !valid {
+				sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
+					Status:          ExecutionStatusInvalidForkchoice,
+					LatestValidHash: common.Hash{},
+				}, stateFlushingInParallel)
+				return nil
+			}
 		}
 		if err := truncateCanonicalAfter(tx, *headNumber); err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
@@ -1021,11 +1031,8 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 
 		e.logHeadUpdated(blockHash, fcuHeader, txnum, "head updated", stateFlushingInParallel)
 
-		// Close the persistent SD (overlay was already flushed into rwTx at
-		// the start of updateForkChoice). Clear e.currentContext so InsertBlocks
-		// creates a fresh overlay for the next block cycle.
 		if hasOverlay {
-			e.closeModuleContext()
+			e.replaceModuleContext(currentContext)
 		}
 
 		// Dispatch notifications from the overlay before flush/commit; the semaphore
@@ -1291,21 +1298,22 @@ func (e *ExecModule) logHeadUpdated(blockHash common.Hash, fcuHeader *types.Head
 		if !e.syncCfg.ParallelStateFlushing {
 			totalTime += blockTimings[BlockTimingsFlushExtendingFork]
 		}
-		gasUsedMgas := float64(fcuHeader.GasUsed) / 1e6
-		mgasPerSec := gasUsedMgas / totalTime.Seconds()
-		metrics.ChainTipMgasPerSec.Add(mgasPerSec)
+		if totalTime > 0 {
+			gasUsedMgas := float64(fcuHeader.GasUsed) / 1e6
+			mgasPerSec := gasUsedMgas / totalTime.Seconds()
+			metrics.ChainTipMgasPerSec.Set(mgasPerSec)
 
-		const blockRange = 30 // ~1 hour
-		const alpha = 2.0 / (blockRange + 1)
+			const blockRange = 30 // ~1 hour
+			const alpha = 2.0 / (blockRange + 1)
 
-		// Gas-weighted EWMA: accumulate gas and time separately.
-		// Near-empty blocks contribute tiny values to both, so they barely move the ratio.
-		e.accumGasMgas = alpha*gasUsedMgas + (1-alpha)*e.accumGasMgas
-		e.accumTimeSec = alpha*totalTime.Seconds() + (1-alpha)*e.accumTimeSec
-		avgMgasSec := e.accumGasMgas / e.accumTimeSec
-		// if mgasPerSec or avgMgasSec are 0, Inf or -Inf, do not log it but dont return either
-		if mgasPerSec > 0 && mgasPerSec != math.Inf(1) && avgMgasSec > 0 && avgMgasSec != math.Inf(1) {
-			logArgs = append(logArgs, "mgas/s", fmt.Sprintf("%.2f", mgasPerSec), "avg mgas/s", fmt.Sprintf("%.2f", avgMgasSec))
+			// Gas-weighted EWMA: accumulate gas and time separately.
+			// Near-empty blocks contribute tiny values to both, so they barely move the ratio.
+			e.accumGasMgas = alpha*gasUsedMgas + (1-alpha)*e.accumGasMgas
+			e.accumTimeSec = alpha*totalTime.Seconds() + (1-alpha)*e.accumTimeSec
+			avgMgasSec := e.accumGasMgas / e.accumTimeSec
+			if mgasPerSec > 0 {
+				logArgs = append(logArgs, "mgas/s", fmt.Sprintf("%.2f", mgasPerSec), "avg mgas/s", fmt.Sprintf("%.2f", avgMgasSec))
+			}
 		}
 	}
 

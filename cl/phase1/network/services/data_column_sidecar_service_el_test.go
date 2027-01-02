@@ -284,3 +284,17 @@ func TestClaimColumnsForANonImportableBlockClaimsNothing(t *testing.T) {
 	require.Empty(t, *published)
 	require.False(t, service.seenGloas.contains(gloasSeenKey(sidecar)))
 }
+
+func TestClaimColumnsForAnImportedBlockAtAFinalizedSlotClaimsNothing(t *testing.T) {
+	service, _, _ := newGloasClaimTestService(t)
+	slot := elTestFinalized.Epoch * service.cfg.SlotsPerEpoch
+	fcu := service.forkChoice.(*forkchoicemock.ForkChoiceStorageMock)
+	fcu.Headers[elTestBlockRoot] = &cltypes.BeaconBlockHeader{Slot: slot}
+	fcu.Blocks[elTestBlockRoot] = createMockGloasBlock(slot)
+	sidecar := elBuiltGloasSidecar(slot, 3)
+
+	// The returned function does not run: no mark may be held during an import.
+	service.ClaimColumns([]*cltypes.DataColumnSidecar{sidecar})
+
+	require.False(t, service.seenGloas.contains(gloasSeenKey(sidecar)))
+}

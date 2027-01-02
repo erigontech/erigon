@@ -176,11 +176,9 @@ func Test_BtreeIndex_Build(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, c)
 	for i := range keys {
-		k := c.Key()
-		if !bytes.Equal(keys[i], k) {
-			fmt.Printf("\tinvalid, want %x\n", keys[i])
-		}
-		c.Next()
+		require.Equal(t, keys[i], c.Key())
+		require.Equal(t, i < len(keys)-1, c.Next())
+		require.NoError(t, c.Err())
 	}
 	c.Close()
 
@@ -266,6 +264,10 @@ func Test_BtreeIndex_V0_V2_Read(t *testing.T) {
 	v0Path := filepath.Join(tmp, "v0.bt")
 	writeV0Index(t, dataPath, v0Path, compressFlags, M)
 
+	onePair, err := seg.NewDecompressor(generateKV(t, t.TempDir(), 8, 1, 1, logger, compressFlags))
+	require.NoError(t, err)
+	defer onePair.Close()
+
 	for _, tc := range []struct{ name, path string }{{"v0", v0Path}, {"v2", v2Path}} {
 		t.Run(tc.name, func(t *testing.T) {
 			kv, bt, err := OpenBtreeIndexAndDataFile(tc.path, dataPath, compressFlags)
@@ -281,6 +283,19 @@ func Test_BtreeIndex_V0_V2_Read(t *testing.T) {
 				require.Equalf(t, keys[i], c.Key(), "%s forward scan i=%d", tc.name, i)
 				c.Next()
 			}
+			require.NoError(t, c.Err())
+
+			require.NoError(t, c.Reset(0, seg.NewReader(onePair.MakeGetter(), compressFlags)))
+			require.False(t, c.Next())
+			require.False(t, c.Next())
+			require.Equal(t, uint64(1), c.Di())
+			require.ErrorContains(t, c.Err(), "pair 1/500 key not found")
+			require.NoError(t, c.Reset(bt.KeyCount()-2, getter))
+			require.NoError(t, c.Err())
+			require.True(t, c.Next())
+			require.Equal(t, keys[len(keys)-1], c.Key())
+			require.False(t, c.Next())
+			require.NoError(t, c.Err())
 			c.Close()
 			for i := range keys {
 				cur, err := bt.Seek(getter, keys[i])
@@ -353,6 +368,65 @@ func TestBtIndex_SeekBeyondLast(t *testing.T) {
 	cur, err := bt.Seek(getter, beyond)
 	require.NoError(t, err)
 	require.Nil(t, cur, "seek beyond last key must return (nil, nil)")
+}
+
+func TestBtIndex_ReadsReturnErrorOnKVEndingAfterKey(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	logger := log.New()
+	compress := seg.CompressNone
+
+	kvPath := generateKV(t, tmp, 20, 10, 64, logger, compress)
+	keys, err := pivotKeysFromKV(kvPath)
+	require.NoError(t, err)
+	indexPath := strings.TrimSuffix(kvPath, ".kv") + ".bt"
+	buildBtreeIndexWithM(t, kvPath, indexPath, compress, 16, logger)
+	pastLast := append(bytes.Clone(keys[len(keys)-1]), 0xff)
+
+	for _, lastKept := range []int{0, len(keys) / 2, len(keys) - 1} {
+		kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, kvEndingAfterKey(t, kvPath, compress, lastKept), compress)
+		require.NoError(t, err)
+		g := seg.NewReader(kv.MakeGetter(), compress)
+
+		for _, k := range keys[lastKept:] {
+			_, err = bt.Seek(g, k)
+			require.ErrorContains(t, err, "not found", "Seek %x", k)
+			_, _, _, _, err = bt.Get(k, nil, g)
+			require.ErrorContains(t, err, "not found", "Get %x", k)
+			_, _, err = bt.GetValSize(k, g)
+			require.ErrorContains(t, err, "not found", "GetValSize %x", k)
+		}
+		for _, k := range append(keys[:lastKept:lastKept], pastLast) { // may probe a missing pair, must not read past the end
+			_, _ = bt.Seek(g, k)
+			_, _, _, _, _ = bt.Get(k, nil, g)
+			_, _, _ = bt.GetValSize(k, g)
+		}
+		bt.Close()
+		kv.Close()
+	}
+}
+
+// kvEndingAfterKey copies the .kv file up to the end of key i: without its value and the pairs after it.
+func kvEndingAfterKey(t *testing.T, kvPath string, compress seg.FileCompression, i int) string {
+	t.Helper()
+	src, err := seg.NewDecompressor(kvPath)
+	require.NoError(t, err)
+	defer src.Close()
+	r := seg.NewReader(src.MakeGetter(), compress)
+	var keyEnd, wordsLen uint64
+	for d := 0; r.HasNext(); d++ {
+		_, end := r.Next(nil)
+		if d == i {
+			keyEnd = end
+		}
+		wordsLen, _ = r.Skip()
+	}
+	raw, err := os.ReadFile(kvPath)
+	require.NoError(t, err)
+	wordsStart := uint64(src.Size()) - wordsLen
+	path := filepath.Join(t.TempDir(), filepath.Base(kvPath))
+	require.NoError(t, os.WriteFile(path, raw[:wordsStart+keyEnd], 0o600))
+	return path
 }
 
 func TestFooter_EncodeDecodeRoundTrip(t *testing.T) {

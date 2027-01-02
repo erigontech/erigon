@@ -44,7 +44,7 @@ func (f *statCountingFs) Stat(name string) (os.FileInfo, error) {
 func newStatCountingColumnStore(t *testing.T) (*dataColumnStorageImpl, *statCountingFs) {
 	t.Helper()
 	fs := &statCountingFs{Fs: afero.NewMemMapFs()}
-	return NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter()).(*dataColumnStorageImpl), fs
+	return NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter()), fs
 }
 
 func savedColumns(t *testing.T, s *dataColumnStorageImpl, slot uint64, root common.Hash) []uint64 {
@@ -95,7 +95,7 @@ func TestColumnWriteAfterSeedingUpdatesTheBitmap(t *testing.T) {
 
 func TestFailedColumnWriteOfASeededRootLeavesItsBitClear(t *testing.T) {
 	fs := newFailingFs(afero.NewMemMapFs())
-	s := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter()).(*dataColumnStorageImpl)
+	s := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
 	root := common.Hash{1}
 	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(1000, 0)))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 1000, root))
@@ -162,7 +162,7 @@ func TestRemoveColumnSidecarsClearsTheBitmap(t *testing.T) {
 
 func TestFailedColumnRemoveLetsTheFilesAnswerAgain(t *testing.T) {
 	fs := newRemoveFailingFs(afero.NewMemMapFs())
-	s := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter()).(*dataColumnStorageImpl)
+	s := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
 	root := common.Hash{1}
 	for _, column := range []int64{0, 1} {
 		require.NoError(t, s.WriteColumnSidecars(t.Context(), root, column, createTestDataColumnSidecar(1000, column)))
@@ -201,7 +201,7 @@ func (f *stallingFailingRemoveFs) Remove(name string) error {
 // it would be refused and the downloader would fetch it again.
 func TestColumnSidecarExistsDuringAFailingRemoveSeesTheFile(t *testing.T) {
 	fs := &stallingFailingRemoveFs{Fs: afero.NewMemMapFs(), entered: make(chan struct{}), release: make(chan struct{})}
-	s := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter()).(*dataColumnStorageImpl)
+	s := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
 	root := common.Hash{1}
 	for _, column := range []int64{0, 1} {
 		require.NoError(t, s.WriteColumnSidecars(t.Context(), root, column, createTestDataColumnSidecar(1000, column)))
@@ -229,7 +229,7 @@ func TestColumnBitmapsAreNotUsedBelowThePruneFloor(t *testing.T) {
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 100, pruned))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, subdivisionSlot, kept))
 
-	require.NoError(t, s.PruneBelow(subdivisionSlot))
+	require.NoError(t, s.PruneBelow(t.Context(), subdivisionSlot))
 
 	require.NotContains(t, s.bitmaps.entries, pruned, "a pruned root must not keep its entry")
 	require.Contains(t, s.bitmaps.entries, kept)
@@ -246,7 +246,7 @@ func TestColumnBitmapsBelowTheFloorAreIgnoredBeforeTheyAreDropped(t *testing.T) 
 	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(100, 0)))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 100, root))
 
-	require.NoError(t, s.pruneBetween(0, subdivisionSlot))
+	require.NoError(t, s.pruneBetween(t.Context(), 0, subdivisionSlot))
 	require.Contains(t, s.bitmaps.entries, root)
 
 	require.False(t, columnExists(t, s, 100, root, 0))
@@ -258,7 +258,7 @@ func TestColumnBitmapsBelowTheFloorAreIgnoredBeforeTheyAreDropped(t *testing.T) 
 // real slot, or the seeded bitmap misses or invents a file.
 func TestColumnScanAtAnotherSlotOfTheBucketExcludesRemovesOfTheRoot(t *testing.T) {
 	fs := &blockingColumnFs{Fs: afero.NewMemMapFs()}
-	s := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter()).(*dataColumnStorageImpl)
+	s := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
 	root := common.Hash{1}
 	for _, column := range []int64{0, 1} {
 		require.NoError(t, s.WriteColumnSidecars(t.Context(), root, column, createTestDataColumnSidecar(1000, column)))
@@ -321,7 +321,7 @@ func TestColumnBitmapOfAPrunedBucketDoesNotAnswerAboveTheFloor(t *testing.T) {
 	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(1000, 0)))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 1000, root))
 
-	require.NoError(t, s.pruneBetween(0, subdivisionSlot))
+	require.NoError(t, s.pruneBetween(t.Context(), 0, subdivisionSlot))
 	require.Contains(t, s.bitmaps.entries, root)
 
 	require.False(t, columnExists(t, s, subdivisionSlot, root, 0))
@@ -330,7 +330,7 @@ func TestColumnBitmapOfAPrunedBucketDoesNotAnswerAboveTheFloor(t *testing.T) {
 
 func TestColumnBitmapOfAnotherWidthIsNotUsed(t *testing.T) {
 	cfg := *globalBeaconConfig
-	s := NewDataColumnStore(afero.NewMemMapFs(), &cfg, beaconevents.NewEventEmitter()).(*dataColumnStorageImpl)
+	s := NewDataColumnStore(afero.NewMemMapFs(), &cfg, beaconevents.NewEventEmitter())
 	root := common.Hash{1}
 	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(1000, 0)))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 1000, root))
@@ -344,7 +344,7 @@ func TestColumnBitmapOfAnotherWidthIsNotUsed(t *testing.T) {
 }
 
 func TestColumnBitmapsStayInStepWithTheFilesUnderConcurrency(t *testing.T) {
-	s := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, beaconevents.NewEventEmitter()).(*dataColumnStorageImpl)
+	s := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, beaconevents.NewEventEmitter())
 	const slot = subdivisionSlot + 1000
 	root, pruned := common.Hash{1}, common.Hash{2}
 	columns := int64(globalBeaconConfig.NumberOfColumns)
@@ -353,7 +353,7 @@ func TestColumnBitmapsStayInStepWithTheFilesUnderConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range 50 {
-			assert.NoError(t, s.PruneBelow(subdivisionSlot))
+			assert.NoError(t, s.PruneBelow(t.Context(), subdivisionSlot))
 		}
 	})
 	for w := range 4 {

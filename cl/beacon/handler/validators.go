@@ -383,13 +383,21 @@ func (a *ApiHandler) writeValidatorsResponse(
 	responseValidators(w, filterIndicies, statusFilters, stateEpoch, balances, validators, *slot <= a.forkchoiceStore.FinalizedSlot(), isOptimistic)
 }
 
-func (a *ApiHandler) balancesAndValidators(blockRoot common.Hash) (solid.Uint64ListSSZ, *solid.ValidatorSet, error) {
+func (a *ApiHandler) stateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error) {
 	st, err := a.forkchoiceStore.GetStateAtBlockRoot(blockRoot)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if st == nil {
-		return nil, nil, fork_graph.ErrStateNotFound
+		return nil, fork_graph.ErrStateNotFound
+	}
+	return st, nil
+}
+
+func (a *ApiHandler) balancesAndValidators(blockRoot common.Hash) (solid.Uint64ListSSZ, *solid.ValidatorSet, error) {
+	st, err := a.stateAtBlockRoot(blockRoot)
+	if err != nil {
+		return nil, nil, err
 	}
 	return st.Balances(), st.Validators(), nil
 }
@@ -849,6 +857,9 @@ func (a *ApiHandler) GetEthV2ValidatorAggregateAttestation(w http.ResponseWriter
 		log.Debug("attestation slot does not match", "attestation_data_root", attDataRoot, "slot_inquire", slot)
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("attestation slot mismatch"))
 	}
+	if err := a.refuseOptimisticBlock(att.Data.BeaconBlockRoot); err != nil {
+		return nil, err
+	}
 
 	return newBeaconResponse(att).WithVersion(version), nil
 }
@@ -947,22 +958,18 @@ func (a *ApiHandler) validatorIdentities(r *http.Request, ids []string) (*beacon
 // public keys are kept apart so that public keys are matched against the validator
 // set being served, not against the head state.
 type validatorIdentityFilter struct {
-	indices map[uint64]struct{}
+	indices []uint64
 	pubkeys map[common.Bytes48]struct{}
-}
-
-func (f *validatorIdentityFilter) empty() bool {
-	return len(f.indices) == 0 && len(f.pubkeys) == 0
 }
 
 func parseValidatorIdentityFilter(ids []string) (*validatorIdentityFilter, error) {
 	f := &validatorIdentityFilter{
-		indices: make(map[uint64]struct{}),
+		indices: make([]uint64, 0, len(ids)),
 		pubkeys: make(map[common.Bytes48]struct{}),
 	}
 	for _, id := range ids {
 		if idx, err := strconv.ParseUint(id, 10, 64); err == nil {
-			f.indices[idx] = struct{}{}
+			f.indices = append(f.indices, idx)
 			continue
 		}
 		var b48 common.Bytes48
@@ -971,6 +978,8 @@ func parseValidatorIdentityFilter(ids []string) (*validatorIdentityFilter, error
 		}
 		f.pubkeys[b48] = struct{}{}
 	}
+	slices.Sort(f.indices)
+	f.indices = slices.Compact(f.indices)
 	return f, nil
 }
 
@@ -979,19 +988,32 @@ func newValidatorIdentities(validators *solid.ValidatorSet, filter *validatorIde
 		return nil
 	}
 	validatorIdentities := solid.NewStaticListSSZ[*validatorIdentityResponse](validators.Length(), (&validatorIdentityResponse{}).EncodingSizeSSZ())
-	validators.Range(func(i int, v solid.ValidatorView, l int) bool {
-		if !filter.empty() {
-			_, byIndex := filter.indices[uint64(i)]
-			_, byPubkey := filter.pubkeys[v.PublicKey()]
-			if !byIndex && !byPubkey {
-				return true
-			}
-		}
+	appendIdentity := func(index uint64, v solid.ValidatorView) {
 		validatorIdentities.Append(&validatorIdentityResponse{
-			Index:           uint64(i),
+			Index:           index,
 			Pubkey:          v.PublicKey(),
 			ActivationEpoch: v.ActivationEpoch(),
 		})
+	}
+	indices := filter.indices
+	if len(indices) > 0 && len(filter.pubkeys) == 0 {
+		for _, idx := range indices {
+			if idx >= uint64(validators.Length()) {
+				break
+			}
+			appendIdentity(idx, validators.Get(int(idx)))
+		}
+		return validatorIdentities
+	}
+	validators.Range(func(i int, v solid.ValidatorView, _ int) bool {
+		if len(filter.pubkeys) > 0 {
+			if len(indices) > 0 && indices[0] == uint64(i) {
+				indices = indices[1:]
+			} else if _, ok := filter.pubkeys[v.PublicKey()]; !ok {
+				return true
+			}
+		}
+		appendIdentity(uint64(i), v)
 		return true
 	})
 	return validatorIdentities

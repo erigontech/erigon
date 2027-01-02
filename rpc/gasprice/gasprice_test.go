@@ -20,7 +20,6 @@
 package gasprice_test
 
 import (
-	"container/heap"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -45,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/gasprice"
 	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
@@ -183,6 +183,62 @@ func TestSuggestTipCapAcrossLondonFork(t *testing.T) {
 	}
 }
 
+var tipOrders = []string{"shuffled", "ascending", "descending", "equal", "frames"}
+
+func tipSampleChain(order string) *feeChain {
+	const n = 256
+	header := &types.Header{Number: *uint256.NewInt(1), BaseFee: uint256.NewInt(10)}
+	txs := make(types.Transactions, n)
+	receipts := make(types.Receipts, n)
+	perm := rand.New(rand.NewSource(1)).Perm(n)
+	sender := accounts.InternAddress(common.Address{1})
+	for i := range txs {
+		tip := uint64(perm[i] + 2)
+		switch order {
+		case "ascending":
+			tip = uint64(i + 2)
+		case "descending":
+			tip = uint64(n + 1 - i)
+		case "equal":
+			tip = 3
+		case "frames":
+			frame := &types.FrameTransaction{
+				SenderAddress: sender.Value(),
+				Frames:        []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
+				Fees:          types.FrameFees{TipCap: *uint256.NewInt(tip)},
+			}
+			gas := frame.GetGasLimit()
+			frame.Fees.MaxFee.SetUint64((10 + tip) * gas)
+			receipts[i] = &types.Receipt{GasUsed: gas}
+			txs[i] = frame
+			continue
+		}
+		txs[i] = types.NewTransaction(uint64(i), common.Address{}, nil, 21_000, uint256.NewInt(10+tip), nil)
+		txs[i].SetSender(sender)
+	}
+	block := types.NewBlockFromStorage(common.Hash{1}, header, txs, nil, nil, nil)
+	return &feeChain{blocks: []*types.Block{nil, block}, receipts: map[uint64]types.Receipts{1: receipts}}
+}
+
+func TestSuggestTipCapSamples(t *testing.T) {
+	for _, order := range tipOrders {
+		t.Run(order, func(t *testing.T) {
+			backend := tipSampleChain(order)
+			for i, percentile := range []int{0, 50, 100} {
+				cfg := gaspricecfg.Config{Blocks: 1, Percentile: percentile}
+				oracle := gasprice.NewOracle(backend, cfg, jsonrpc.NewGasPriceCache(), nil, log.New())
+				tip, err := oracle.SuggestTipCap(t.Context())
+				require.NoError(t, err)
+				want := uint64(i + 2)
+				if order == "equal" {
+					want = 3
+				}
+				require.Equal(t, uint256.NewInt(want), tip, "percentile %d", percentile)
+			}
+		})
+	}
+}
+
 func TestSuggestTipCapFrameFeeBudget(t *testing.T) {
 	const baseFee, blobBaseFee = 10, 2
 	// One update fraction of excess blob gas sets the blob base fee to 2 wei.
@@ -245,116 +301,6 @@ func TestOracleWithPrunedFrameReceipt(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, rewards)
 	})
-}
-
-const (
-	sliceSizeSmall = 20
-	sliceSizeLarge = 3600
-	percentile     = 60
-	iterations     = 20
-)
-
-func generateUint256Slice(n int) []*uint256.Int {
-	out := make([]*uint256.Int, n)
-	for i := range n {
-		out[i] = uint256.NewInt(uint64(rand.Int63()))
-	}
-	return out
-}
-
-func copyUint256Slice(src []*uint256.Int) []*uint256.Int {
-	dst := make([]*uint256.Int, len(src))
-	for i, v := range src {
-		dst[i] = new(uint256.Int).Set(v)
-	}
-	return dst
-}
-
-type sortingHeap []*uint256.Int
-
-func (s sortingHeap) Len() int           { return len(s) }
-func (s sortingHeap) Less(i, j int) bool { return s[i].Lt(s[j]) }
-func (s sortingHeap) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
-
-func (s *sortingHeap) Push(x any) {
-	*s = append(*s, x.(*uint256.Int))
-}
-
-func (s *sortingHeap) Pop() any {
-	old := *s
-	n := len(old)
-	x := old[n-1]
-	old[n-1] = nil
-	*s = old[:n-1]
-	return x
-}
-
-func heapPercentile(values []*uint256.Int, percentile int) *uint256.Int {
-	h := sortingHeap(values)
-	heap.Init(&h)
-	pos := (h.Len() - 1) * percentile / 100
-	for range pos {
-		heap.Pop(&h)
-	}
-	return h[0]
-}
-
-func partitionUint256(values []*uint256.Int, left, right int) int {
-	pivot := values[right]
-	i := left
-	for j := left; j < right; j++ {
-		if values[j].Lt(pivot) {
-			values[i], values[j] = values[j], values[i]
-			i++
-		}
-	}
-	values[i], values[right] = values[right], values[i]
-	return i
-}
-
-func findKthUint256(values []*uint256.Int, k int) *uint256.Int {
-	left, right := 0, len(values)-1
-	for left < right {
-		pivot := left + rand.Intn(right-left+1)
-		values[pivot], values[right] = values[right], values[pivot]
-		pos := partitionUint256(values, left, right)
-		switch {
-		case pos == k:
-			return values[k]
-		case pos < k:
-			left = pos + 1
-		default:
-			right = pos - 1
-		}
-	}
-	return values[left]
-}
-
-func TestKthAlgorithmCorrectness(t *testing.T) {
-	for i := range iterations {
-		original := generateUint256Slice(sliceSizeSmall)
-
-		// Create independent copies
-		heapCopy := copyUint256Slice(original)
-		kthCopy := copyUint256Slice(original)
-
-		// Heap-based percentile (current Erigon behavior)
-		heapResult := heapPercentile(heapCopy, percentile)
-
-		// K-th / QuickSelect percentile (optimized behavior)
-		index := (len(kthCopy) - 1) * percentile / 100
-		kthResult := findKthUint256(kthCopy, index)
-
-		// Verify results match
-		if heapResult.Cmp(kthResult) != 0 {
-			t.Fatalf(
-				"Iteration %d: percentile mismatch\nheap=%s\nkth =%s",
-				i,
-				heapResult.String(),
-				kthResult.String(),
-			)
-		}
-	}
 }
 
 // mockOracleBackend is a minimal OracleBackend for unit tests.

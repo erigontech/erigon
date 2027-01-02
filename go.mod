@@ -76,7 +76,7 @@ require (
 	github.com/mark3labs/mcp-go v1.10.0
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24
-	github.com/maypok86/otter/v2 v2.4.0
+	github.com/maypok86/otter/v2 v2.4.1-0.20261228135451-c9e576d7e630
 	github.com/multiformats/go-multiaddr v0.16.1
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/pion/stun/v3 v3.1.7
@@ -97,7 +97,7 @@ require (
 	github.com/thomaso-mirodin/intmath v0.0.0-20160323211736-5dc6d854e46e
 	github.com/tidwall/btree v1.8.1
 	github.com/ugorji/go/codec v1.2.13
-	github.com/urfave/cli/v3 v3.16.0
+	github.com/urfave/cli/v3 v3.17.1
 	github.com/valyala/fastjson v1.6.10
 	github.com/vektah/gqlparser/v2 v2.5.67
 	go.uber.org/goleak v1.3.0

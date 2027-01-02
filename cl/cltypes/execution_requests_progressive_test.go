@@ -142,7 +142,7 @@ func TestExecutionRequestsGloasJSONKeepsProgressiveLimits(t *testing.T) {
 	want := int(cfg.MaxDepositRequestsPerPayload)*2 + 1
 
 	fromJSON := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
-	require.NoError(t, fromJSON.UnmarshalJSON([]byte(`{"deposits":[]}`)))
+	require.NoError(t, fromJSON.UnmarshalJSON(mustMarshal(t, cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion))))
 
 	requests := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.GloasVersion)
 	appendN(want, requests.Deposits, &solid.DepositRequest{})
@@ -163,7 +163,7 @@ func TestGloasJSONDecodeWithUint64MaxLimits(t *testing.T) {
 
 	requests := cltypes.NewExecutionRequestsWithVersion(&cfg, clparams.GloasVersion)
 	require.NotPanics(t, func() {
-		require.NoError(t, requests.UnmarshalJSON([]byte(`{"builder_exits":[],"withdrawals":[]}`)))
+		require.NoError(t, requests.UnmarshalJSON(mustMarshal(t, requests)))
 	})
 	require.Zero(t, requests.BuilderExits.Len())
 

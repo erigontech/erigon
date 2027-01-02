@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -114,6 +115,7 @@ var debugTraceTransactionNoRefundTests = []struct {
 
 func TestGetRawBlockAccessListRPCSpec(t *testing.T) {
 	chainPack, client := newBlockAccessListRPCFixture(t)
+	stored, pruned := nonCanonicalBlockAccessListHeaders(chainPack)
 	availableRaw := marshalBlockAccessListBytesJSON(t, chainPack.Blocks[1].BlockAccessList())
 	emptyRaw := marshalBlockAccessListBytesJSON(t, chainPack.Blocks[2].BlockAccessList())
 	cases := []blockAccessListRPCCase{
@@ -132,6 +134,8 @@ func TestGetRawBlockAccessListRPCSpec(t *testing.T) {
 		{name: "pruned by number", selector: "0x4", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by tag", selector: "finalized", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by hash", selector: chainPack.Blocks[3].Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
+		{name: "non-canonical stored", selector: stored.Hash().Hex(), want: availableRaw},
+		{name: "non-canonical pruned", selector: pruned.Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
 	}
 	runBlockAccessListRPCCases(t, client, "debug_getRawBlockAccessList", cases)
 }
@@ -1480,6 +1484,39 @@ func TestAccountRange(t *testing.T) {
 			require.ErrorContains(t, err, "invalid byte value", "element %v", b)
 		}
 	})
+}
+
+func TestAccountRangeNextIsTheStartOfTheNextPage(t *testing.T) {
+	t.Parallel()
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newDebugApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	type accountPage struct {
+		Accounts map[common.Address]any
+		Next     string
+	}
+	readPage := func(start string, maxResults int) accountPage {
+		result, err := api.AccountRange(m.Ctx, latest, start, maxResults, true, true, nil)
+		require.NoError(t, err)
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		var page accountPage
+		require.NoError(t, json.Unmarshal(encoded, &page))
+		return page
+	}
+
+	all := readPage("0x00", 0)
+	require.Empty(t, all.Next)
+	require.Greater(t, len(all.Accounts), 2)
+
+	paged := map[common.Address]any{}
+	for start := "0x00"; start != ""; {
+		page := readPage(start, 2)
+		require.NotEmpty(t, page.Accounts)
+		maps.Copy(paged, page.Accounts)
+		start = page.Next
+	}
+	require.Equal(t, all.Accounts, paged)
 }
 
 func TestAccountRangeResolvesCommittedBlockTags(t *testing.T) {

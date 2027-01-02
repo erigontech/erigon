@@ -23,10 +23,18 @@
 	// prestate is the genesis that we're building.
 	prestate: {},
 
+	// absent holds the accounts that did not exist when first read. An empty allocation
+	// would create them in a replay, which changes gas that prices account existence, as a
+	// call or SELFDESTRUCT to them does before EIP-161.
+	absent: {},
+
 	// lookupAccount injects the specified account into the prestate object.
 	lookupAccount: function(addr, db) {
 		var acc = toHex(addr);
 		if (this.prestate[acc] === undefined) {
+			if (!db.exists(addr)) {
+				this.absent[acc] = true;
+			}
 			this.prestate[acc] = {
 				balance: '0x' + db.getBalance(addr).toString(16),
 				nonce: db.getNonce(addr),
@@ -57,12 +65,9 @@
 	// result is invoked when all the opcodes have been iterated over and returns
 	// the final result of the tracing.
 	result: function(ctx, db) {
-		if (ctx.type == 'CREATE') {
-			// We can blindly delete the contract prestate, as any existing state would
-			// have caused the transaction to be rejected as invalid in the first place.
-			delete this.prestate[toHex(ctx.to)];
+		for (var acc in this.absent) {
+			delete this.prestate[acc];
 		}
-		// Return the assembled allocations (prestate)
 		return this.prestate;
 	},
 
@@ -78,27 +83,39 @@
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
 		this.lookupAccount(log.contract.getAddress(), db);
+		// The gas of an opcode can read the state it names before the opcode runs out of gas,
+		// so a faulted step still reads it, when the stack holds the operands.
+		var operands = log.stack.length();
+		var faulted = log.getError() !== undefined;
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
-			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE":
+			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE": case "SELFDESTRUCT":
+				if (operands < 1) break;
 				this.lookupAccount(toAddress(log.stack.peek(0).toString(16)), db);
 				break;
 			case "CREATE":
+				if (operands < 3) break;
 				var from = log.contract.getAddress();
 				this.lookupAccount(toContract(from, db.getNonce(from)), db);
 				break;
 			case "CREATE2":
+				if (operands < 4) break;
 				var from = log.contract.getAddress();
 				// stack: salt, size, offset, endowment
 				var offset = log.stack.peek(1).valueOf()
 				var size = log.stack.peek(2).valueOf()
 				var end = offset + size
+				// Memory grows after the gas is paid, so a faulted CREATE2 can name init code that memory.slice
+				// cannot read: it zero-fills at most 1 MiB of a non-empty slice past the end of memory.
+				if (faulted && size > 0 && end - Math.max(log.memory.length(), offset) > 1024 * 1024) break;
 				this.lookupAccount(toContract2(from, log.stack.peek(3).toString(16), log.memory.slice(offset, end)), db);
 				break;
 			case "CALL": case "CALLCODE": case "DELEGATECALL": case "STATICCALL":
+				if (operands < 2) break;
 				this.lookupAccount(toAddress(log.stack.peek(1).toString(16)), db);
 				break;
 			case 'SSTORE': case 'SLOAD':
+				if (operands < 1) break;
 				this.lookupStorage(log.contract.getAddress(), toWord(log.stack.peek(0).toString(16)), db);
 				break;
 		}

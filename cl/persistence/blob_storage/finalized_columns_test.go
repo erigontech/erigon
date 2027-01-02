@@ -104,35 +104,46 @@ func TestCompactOnlyFinalizedCanonical(t *testing.T) {
 
 type interruptedCompactionFS struct {
 	afero.Fs
-	pause            string
+	pause, fail      string
 	unlinked, resume chan struct{}
 }
 
 func (f *interruptedCompactionFS) Remove(name string) error {
-	if name == f.pause {
-		close(f.unlinked)
-		<-f.resume
+	if name == f.fail {
 		return os.ErrPermission
 	}
-	return f.Fs.Remove(name)
+	err := f.Fs.Remove(name)
+	if name == f.pause && err == nil {
+		close(f.unlinked)
+		<-f.resume
+	}
+	return err
 }
 
 func TestCompactMixedPackInterrupted(t *testing.T) {
-	base := compactionFS(t)
-	fs := &interruptedCompactionFS{Fs: base, unlinked: make(chan struct{}), resume: make(chan struct{})}
-	s := implOf(newBatchHarness(t, fs))
 	root := common.Hash{7}
 	const slot = 35123
+	base := compactionFS(t)
+	hold := newRenameHoldFs(t, base, testPackFile(slot, root))
+	fs := &interruptedCompactionFS{Fs: hold, unlinked: make(chan struct{}), resume: make(chan struct{})}
+	s := implOf(newBatchHarness(t, fs))
 	ctx := t.Context()
 	require.NoError(t, s.WriteColumnSidecarsBatch(ctx, root, batchTestSidecars(slot, 0, 1)))
 	for _, i := range []int64{2, 3, 4} {
 		require.NoError(t, s.WriteColumnSidecars(ctx, root, i, createTestDataColumnSidecar(slot, i)))
 	}
-	_, fs.pause = s.path(slot, root, 3)
+	_, fs.pause = s.path(slot, root, 2)
+	_, fs.fail = s.path(slot, root, 3)
+	hold.armed.Store(true)
 	done := make(chan error, 1)
 	go func() { done <- s.compactColumns(ctx, slot, root) }()
 	func() {
 		defer closeOnce(t, fs.resume)()
+		hold.waitForRename(t)
+		response := NewColumnResponse(s)
+		defer response.Close()
+		require.NoError(t, response.WriteStream(io.Discard, slot, root, 0))
+		hold.let()
 		select {
 		case <-fs.unlinked:
 		case err := <-done:
@@ -142,6 +153,7 @@ func TestCompactMixedPackInterrupted(t *testing.T) {
 		}
 		// At this point 0 and 1 came from the old pack, 2 has just
 		// moved into the new pack and 3 still has both copies.
+		require.NoError(t, response.WriteStream(io.Discard, slot, root, 2))
 		requireAllReadable(t, s, slot, root, 0, 1, 2, 3)
 	}()
 	unlinkErr := waitForResult(t, done)
@@ -156,7 +168,7 @@ func TestCompactMixedPackInterrupted(t *testing.T) {
 	saved, err := s.GetSavedColumnIndex(ctx, slot, root)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{0, 1, 2, 3, 4}, saved)
-	_, err = base.Stat(fs.pause)
+	_, err = base.Stat(fs.fail)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
@@ -261,13 +273,13 @@ func TestCompactAllowsUnrelatedPruningAndWrites(t *testing.T) {
 	fs.waitForRename(t)
 
 	pruned := make(chan error, 1)
-	go func() { pruned <- s.PruneBelow(packing) }()
+	go func() { pruned <- s.PruneBelow(t.Context(), packing) }()
 	require.NoError(t, waitForResult(t, pruned))
 	require.False(t, columnExists(t, s, expired, oldRoot, 0))
 
 	// Expiring the bucket being packed must wait for publication. The
 	// floor can still advance and admit writes in the next bucket.
-	go func() { pruned <- s.PruneBelow(live) }()
+	go func() { pruned <- s.PruneBelow(t.Context(), live) }()
 	require.Eventually(t, func() bool { return s.pruneFloor.Load() == live }, 5*time.Second, time.Millisecond)
 	written := make(chan error, 1)
 	go func() { written <- s.WriteColumnSidecars(ctx, liveRoot, 0, createTestDataColumnSidecar(live, 0)) }()
@@ -491,7 +503,7 @@ func TestCompactBoundariesAndProgress(t *testing.T) {
 	require.Equal(t, start+1, next)
 	writeLoose(t, s, root, start+2)
 	require.NoError(t, s.WriteColumnSidecars(ctx, root, 1, createTestDataColumnSidecar(start+2, 1)))
-	require.NoError(t, s.PruneBelow(start+2))
+	require.NoError(t, s.PruneBelow(t.Context(), start+2))
 	_, name := s.path(start+2, root, 1)
 	require.NoError(t, afero.WriteFile(s.fs, name, []byte{0x80}, 0o600))
 	next, err = s.compactNext(ctx, db, next)
@@ -500,21 +512,33 @@ func TestCompactBoundariesAndProgress(t *testing.T) {
 	require.ErrorContains(t, err, fmt.Sprintf("slot %d", start+2))
 	require.ErrorContains(t, err, "column 1")
 	require.Equal(t, start+3, next)
-	require.NoError(t, s.PruneBelow(start+3))
+	require.NoError(t, s.PruneBelow(t.Context(), start+3))
 	require.NoError(t, s.compactColumns(ctx, start+2, root))
 }
 
-type shadowStatFS struct{ afero.Fs }
+type shadowStatFS struct {
+	afero.Fs
+	loose [2]string
+}
 
-func (fs shadowStatFS) Stat(name string) (os.FileInfo, error) { return nil, os.ErrPermission }
+func (fs shadowStatFS) Stat(name string) (os.FileInfo, error) {
+	if name == fs.loose[0] || name == fs.loose[1] {
+		return nil, os.ErrPermission
+	}
+	return fs.Fs.Stat(name)
+}
 
 func TestEarliestStoredSlotShadowStatFailure(t *testing.T) {
 	const slot = 35123
 	root := common.Hash{5}
 	s := implOf(newBatchHarness(t, afero.NewMemMapFs()))
 	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1)))
-	fresh := NewDataColumnStore(shadowStatFS{s.fs}, s.beaconChainConfig, nil)
-	_, found, err := fresh.EarliestStoredSlot()
+	var loose [2]string
+	for i := range loose {
+		_, loose[i] = s.path(slot, root, uint64(i))
+	}
+	fresh := NewDataColumnStore(shadowStatFS{s.fs, loose}, s.beaconChainConfig, nil)
+	_, found, err := fresh.EarliestStoredSlot(t.Context())
 	require.ErrorIs(t, err, os.ErrPermission)
 	require.False(t, found)
 }

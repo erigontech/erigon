@@ -103,8 +103,12 @@ func (s *dataColumnSidecarService) preparePartial(ctx context.Context, columnInd
 // partialGloasCommitments returns the commitments of the group's block from its bid.
 func (s *dataColumnSidecarService) partialGloasCommitments(groupID *cltypes.PartialDataColumnGroupID, version clparams.StateVersion) (*solid.ListSSZ[*cltypes.KZGCommitment], error) {
 	blockRoot := groupID.BeaconBlockRoot
-	// [IGNORE] The group ID's block has been seen.
 	block, ok := s.importedBlock(blockRoot)
+	// [IGNORE] The group ID is from a slot greater than the latest finalized slot.
+	if s.isFinalizedSlot(groupID.Slot) {
+		return nil, ErrIgnore
+	}
+	// [IGNORE] The group ID's block has been seen.
 	if !ok {
 		// [REJECT] The group ID's block passes validation.
 		if s.forkChoice.FailedStateTransition(blockRoot) {

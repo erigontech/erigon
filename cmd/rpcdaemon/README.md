@@ -562,7 +562,7 @@ daemon needs to be started with these extra options:
 **WARNING** Normally, the "client side" (which in our case is RPC daemon), verifies that the host name of the server
 matches the "Common Name" attribute of the "server" certificate. At this stage, this verification is turned off, and it
 will be turned on again once we have updated the instruction above on how to properly generate certificates with "Common
-Name".
+Name". The RPC daemon still checks that the server certificate is signed by the CA from `--tls.cacert`.
 
 When running Erigon instance in the Google Cloud, for example, you need to specify the **Internal IP** in
 the `--private.api.addr` option. And, you will need to open the firewall on the port you are using, so that connection

@@ -422,7 +422,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// committedTransactions=0: handleCommitResult already stored the absolute
 	// lastCommittedTxNum, so the commit log must not re-add a delta.
 	logCommit := func(p commitment.CommitProgress) { pe.LogCommitments(0, stepsInDb, p) }
-	calculator, err := newCommitmentCalculator(ctx, executorContext, pe.rs.Domains(), pe.cfg.db, pe.cfg.chainConfig, pe.logPrefix, pe.logger, forcePerBlockCompute, pe.changesetWindowStart, commitResults, blockRequests, rootResults, commitDomainReader, logCommit)
+	calculator, err := newCommitmentCalculator(ctx, executorContext, pe.rs.Domains(), pe.cfg.db, pe.cfg.chainConfig, pe.logPrefix, pe.logger, forcePerBlockCompute, pe.changesetWindowStart, commitResults, blockRequests, rootResults, commitDomainReader, logCommit, pe.cfg.cache.spareQueue)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -656,11 +656,12 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					}
 					pe.prevBlocks.RemoveTail()
 					var blockValidatorWaiter *blockValidator
+					txs := applyResult.Txs
 					if applyResult.BlockNum > 0 && !applyResult.isPartial { // Disable check for genesis. Maybe need somehow improve it in future - to satisfy TestExecutionSpec
 						checkBloom := !pe.cfg.vmConfig.StatelessExec && !pe.cfg.vmConfig.NoReceipts
 						checkReceipts := checkBloom && pe.cfg.chainConfig.IsByzantium(applyResult.BlockNum)
 
-						header, txs := applyResult.Header, applyResult.Txs
+						header := applyResult.Header
 						if header == nil {
 							b, _, err := pe.cfg.blockReader.BlockWithSenders(ctx, rwTx, applyResult.BlockHash, applyResult.BlockNum)
 							if err != nil {
@@ -761,6 +762,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						tracer.OnBlockAccessList(applyResult.BlockNum, balForHook)
 					}
 
+					pe.progress.blockApplied(len(txs))
 					appliedBlocks[applyResult.BlockNum] = struct{}{}
 
 					// A commit wrong-root deferred for this (or an earlier) block: exec
@@ -817,7 +819,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		}
 	}
 	if hasLoggedExecution {
-		pe.progress.FlushReruns(&pe.txExecutor)
+		pe.progress.FlushExecution(&pe.txExecutor)
 	} else {
 		pe.LogExecution()
 	}
@@ -1638,7 +1640,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		return execLoopCtx, execLoopCtxCancel, chaosErr
 	}
 
-	if pe.execWorkers = takeWorkers(pe.cfg.workers, poolSize); pe.execWorkers != nil {
+	if pe.execWorkers = takeWorkers(&pe.cfg.cache.workers, poolSize); pe.execWorkers != nil {
 		for _, w := range pe.execWorkers {
 			w.Rebind(workersCtx, pe.taskExecMetrics)
 		}
@@ -1649,7 +1651,7 @@ func (pe *parallelExecutor) run(ctx context.Context) (context.Context, context.C
 		}
 	}
 	workers := pe.execWorkers
-	pe.stopWorkers = sync.OnceFunc(func() { putWorkers(pe.cfg.workers, workers) })
+	pe.stopWorkers = sync.OnceFunc(func() { putWorkers(&pe.cfg.cache.workers, workers) })
 
 	pe.pool = newTaskPool(pe, pe.execWorkers)
 	pe.execLoopGroup.Go(func() error {

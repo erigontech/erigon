@@ -178,6 +178,21 @@ func TestDumpRefusesMissingRequiredEffectiveBalanceRow(t *testing.T) {
 	}
 }
 
+func TestDumpRefusesMissingEffectiveBalanceRowAtBatchBoundary(t *testing.T) {
+	e := newEffectiveBalanceDumpEnv(t)
+	e.putBlocks(t, map[uint64]uint64{122: 10, 128: 10})
+	dump := func() {
+		t.Helper()
+		require.NoError(t, e.snapshots.DumpCaplinState(t.Context(), 1000, 1000, 0, e.dirs, 1, log.LvlDebug, log.New()))
+	}
+	dump()
+	require.Empty(t, e.files(t, kv.ValidatorEffectiveBalance))
+
+	e.put(t, kv.ValidatorEffectiveBalance, 128, []byte{1})
+	dump()
+	require.Len(t, e.files(t, kv.ValidatorEffectiveBalance), 1)
+}
+
 func TestDumpRefusesMissingEffectiveBalanceRowAfterFileBoundary(t *testing.T) {
 	e := newEffectiveBalanceDumpEnv(t)
 	e.putBlocks(t, map[uint64]uint64{0: 10, 7: 10})

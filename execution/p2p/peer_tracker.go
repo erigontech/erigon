@@ -25,14 +25,25 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/event"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
-func NewPeerTracker(logger log.Logger, peerEventRegistrar peerEventRegistrar, opts ...PeerTrackerOption) *PeerTracker {
+func NewPeerTracker(logger log.Logger, listener *MessageListener, opts ...PeerTrackerOption) *PeerTracker {
+	previous, err := simplelru.NewLRU[PeerId, *peerSyncProgress](1024, nil)
+	if err != nil {
+		panic(err)
+	}
+	// Retain IDs separately so late first reports survive a replay without
+	// allowing idle peers to evict known missing ranges.
+	idle, err := simplelru.NewLRU[PeerId, struct{}](1024, nil)
+	if err != nil {
+		panic(err)
+	}
 	pt := &PeerTracker{
+		withdrawnIdle:           idle,
+		previousProgress:        previous,
 		logger:                  logger,
-		peerEventRegistrar:      peerEventRegistrar,
+		listener:                listener,
 		peerSyncProgresses:      map[PeerId]*peerSyncProgress{},
 		peerKnownBlockAnnounces: map[PeerId]simplelru.LRUCache[common.Hash, struct{}]{},
 		peerShuffle:             RandPeerShuffle,
@@ -47,9 +58,11 @@ func NewPeerTracker(logger log.Logger, peerEventRegistrar peerEventRegistrar, op
 
 type PeerTracker struct {
 	logger                  log.Logger
-	peerEventRegistrar      peerEventRegistrar
+	listener                *MessageListener
 	mu                      sync.Mutex
 	peerSyncProgresses      map[PeerId]*peerSyncProgress
+	withdrawnIdle           *simplelru.LRU[PeerId, struct{}]
+	previousProgress        *simplelru.LRU[PeerId, *peerSyncProgress]
 	peerKnownBlockAnnounces map[PeerId]simplelru.LRUCache[common.Hash, struct{}]
 	peerShuffle             PeerShuffle
 }
@@ -57,13 +70,13 @@ type PeerTracker struct {
 func (pt *PeerTracker) Run(ctx context.Context) error {
 	pt.logger.Info(peerTrackerLogPrefix("running peer tracker component"))
 
-	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(newPeerEventObserver(pt), WithReplayConnected(ctx))
+	peerEventUnreg := pt.listener.RegisterPeerTracker(ctx, pt)
 	defer peerEventUnreg()
 
-	hashAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
+	hashAnnouncesUnreg := pt.listener.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
 	defer hashAnnouncesUnreg()
 
-	blockAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockObserver(newBlockAnnouncesObserver(pt))
+	blockAnnouncesUnreg := pt.listener.RegisterNewBlockObserver(newBlockAnnouncesObserver(pt))
 	defer blockAnnouncesUnreg()
 
 	<-ctx.Done()
@@ -119,8 +132,8 @@ func (pt *PeerTracker) PeerMayHaveBALNum(peerId *PeerId, blockNum uint64) bool {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 
-	peerSyncProgress, ok := pt.peerSyncProgresses[*peerId]
-	return !ok || peerSyncProgress.peerMayHaveBALNum(blockNum)
+	progress := pt.progress(*peerId)
+	return progress == nil || progress.peerMayHaveBALNum(blockNum)
 }
 
 func (pt *PeerTracker) ListPeersMayMissBlockHash(blockHash common.Hash) []*PeerId {
@@ -151,11 +164,38 @@ func (pt *PeerTracker) BlockHashPresent(peerId *PeerId, blockHash common.Hash) {
 	announcesLru.Add(blockHash, struct{}{})
 }
 
-func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
-	pt.logger.Trace(peerTrackerLogPrefix("peer disconnected"), "peerId", peerId.String())
+// With pt.mu held, withdraw peers absent from every other sentry. Late responses can
+// update their saved ranges without making them eligible for new requests.
+func (pt *PeerTracker) resetPeers(remaining map[PeerId]int) {
+	for id, progress := range pt.peerSyncProgresses {
+		if remaining[id] == 0 {
+			pt.saveWithdrawn(id, progress)
+			delete(pt.peerSyncProgresses, id)
+			delete(pt.peerKnownBlockAnnounces, id)
+		}
+	}
+}
 
-	pt.mu.Lock()
-	defer pt.mu.Unlock()
+func (pt *PeerTracker) saveWithdrawn(id PeerId, p *peerSyncProgress) {
+	if !p.minMissingBlockNumTsExpired() || !p.maxMissingBALNumTsExpired() {
+		pt.withdrawnIdle.Remove(id)
+		pt.previousProgress.Add(id, p)
+	} else {
+		pt.previousProgress.Remove(id)
+		pt.withdrawnIdle.Add(id, struct{}{})
+	}
+}
+
+func (pt *PeerTracker) progress(id PeerId) *peerSyncProgress {
+	if p := pt.peerSyncProgresses[id]; p != nil {
+		return p
+	}
+	p, _ := pt.previousProgress.Get(id)
+	return p
+}
+
+func (pt *PeerTracker) peerDisconnected(peerId *PeerId) {
+	pt.logger.Trace(peerTrackerLogPrefix("peer disconnected"), "peerId", peerId.String())
 
 	delete(pt.peerSyncProgresses, *peerId)
 	delete(pt.peerKnownBlockAnnounces, *peerId)
@@ -173,9 +213,13 @@ func (pt *PeerTracker) peerConnected(peerId *PeerId) {
 
 	peerIdVal := *peerId
 	if _, ok := pt.peerSyncProgresses[peerIdVal]; !ok {
-		pt.peerSyncProgresses[peerIdVal] = &peerSyncProgress{
-			peerId: peerId,
+		progress, _ := pt.previousProgress.Peek(peerIdVal)
+		pt.previousProgress.Remove(peerIdVal)
+		pt.withdrawnIdle.Remove(peerIdVal)
+		if progress == nil {
+			progress = &peerSyncProgress{peerId: peerId}
 		}
+		pt.peerSyncProgresses[peerIdVal] = progress
 	}
 
 	if _, ok := pt.peerKnownBlockAnnounces[peerIdVal]; !ok {
@@ -192,24 +236,19 @@ func (pt *PeerTracker) updatePeerSyncProgress(peerId *PeerId, update func(psp *p
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 
-	peerSyncProgress, ok := pt.peerSyncProgresses[*peerId]
-	if !ok {
+	if p := pt.peerSyncProgresses[*peerId]; p != nil {
+		update(p)
 		return
 	}
-
-	update(peerSyncProgress)
-}
-
-func newPeerEventObserver(pt *PeerTracker) event.Observer[*sentryproto.PeerEvent] {
-	return func(message *sentryproto.PeerEvent) {
-		peerId := PeerIdFromH512(message.PeerId)
-		switch message.EventId {
-		case sentryproto.PeerEvent_Connect:
-			pt.PeerConnected(peerId)
-		case sentryproto.PeerEvent_Disconnect:
-			pt.PeerDisconnected(peerId)
+	p, ok := pt.previousProgress.Peek(*peerId)
+	if !ok {
+		if !pt.withdrawnIdle.Contains(*peerId) {
+			return
 		}
+		p = &peerSyncProgress{peerId: peerId}
 	}
+	update(p)
+	pt.saveWithdrawn(*peerId, p)
 }
 
 func newBlockHashAnnouncesObserver(pt *PeerTracker) event.Observer[*DecodedInboundMessage[*eth.NewBlockHashesPacket]] {

@@ -46,7 +46,7 @@ func runOnParent(t *testing.T, r *ephemeralReplay, fx *blockreplay.Fixture) erro
 }
 
 func idleWorkers(r *ephemeralReplay) []*exec.WorkerContext {
-	if ws := r.cfg.workers.Load(); ws != nil {
+	if ws := r.cfg.cache.workers.Load(); ws != nil {
 		return slices.Clone(*ws)
 	}
 	return nil
@@ -105,20 +105,34 @@ func TestExecV3ReusesWorkersOverARewoundState(t *testing.T) {
 }
 
 func TestExecV3ReusedWorkersAfterAnInvalidBlock(t *testing.T) {
-	r, fx := newReuseReplay(t)
-	valid := r.block
-	h := types.CopyHeader(valid.HeaderNoCopy())
-	h.GasUsed++
-	r.block = valid.WithSeal(h)
-	require.ErrorContains(t, runOnParent(t, r, fx), "gas used")
-	workers := idleWorkers(r)
-	require.NotEmpty(t, workers)
+	disableExecGaugeReset()
+	for _, tc := range []struct {
+		name              string
+		workers, poolSize int
+	}{{"serial", 1, 1}, {"parallel", 4, 5}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, fx := newReuseReplay(t)
+			r.cfg.syncCfg.ExecWorkerCount = tc.workers
+			blocks, txs := mxExecBlocks.GetValue(), mxExecTxnPerBlock.GetValue()
+			valid := r.block
+			h := types.CopyHeader(valid.HeaderNoCopy())
+			h.GasUsed++
+			r.block = valid.WithSeal(h)
+			require.ErrorContains(t, runOnParent(t, r, fx), "gas used")
+			assert.Equal(t, blocks, mxExecBlocks.GetValue())
+			assert.Equal(t, txs, mxExecTxnPerBlock.GetValue())
+			workers := idleWorkers(r)
+			require.Len(t, workers, tc.poolSize)
 
-	r.block = valid
-	ranOnCached := takenDuringCall(t, r, nil)
-	require.NoError(t, runOnParent(t, r, fx))
-	require.True(t, ranOnCached(), "the call after an invalid block did not run on the cached workers")
-	require.True(t, slices.Equal(workers, idleWorkers(r)))
+			r.block = valid
+			ranOnCached := takenDuringCall(t, r, nil)
+			require.NoError(t, runOnParent(t, r, fx))
+			require.True(t, ranOnCached(), "the call after an invalid block did not run on the cached workers")
+			require.True(t, slices.Equal(workers, idleWorkers(r)))
+			require.Equal(t, blocks+1, mxExecBlocks.GetValue())
+			require.Equal(t, float64(len(valid.Transactions())), mxExecTxnPerBlock.GetValue())
+		})
+	}
 }
 
 func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
@@ -152,10 +166,9 @@ func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
 func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	pe, _ := newResumeTestExec(t, newResumeTestDB(t), chain.AllProtocolChanges)
 	pe.workerCount = 1
-	pe.cfg.workers = new(atomic.Pointer[[]*exec.WorkerContext])
 	worker := exec.NewWorkerContext(t.Context(), true, nil, pe.cfg.db, pe.cfg.blockReader, pe.cfg.chainConfig, pe.cfg.genesis, pe.cfg.engine, pe.cfg.dirs, pe.logger)
-	putWorkers(pe.cfg.workers, []*exec.WorkerContext{worker})
-	t.Cleanup(func() { closeWorkers(takeWorkers(pe.cfg.workers, 1)) })
+	putWorkers(&pe.cfg.cache.workers, []*exec.WorkerContext{worker})
+	t.Cleanup(func() { closeWorkers(takeWorkers(&pe.cfg.cache.workers, 1)) })
 
 	pe.enableChaosMonkey = true
 	failure := errors.New("worker startup failed")
@@ -164,7 +177,7 @@ func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	require.ErrorIs(t, err, failure)
 	finish(nil)
 
-	idle := pe.cfg.workers.Load()
+	idle := pe.cfg.cache.workers.Load()
 	require.NotNil(t, idle, "a startup failure took the worker out of the cache")
 	require.Len(t, *idle, 1)
 	require.Same(t, worker, (*idle)[0])
@@ -172,11 +185,13 @@ func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 
 func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 	r, fx := newReuseReplay(t)
-	shared := new(atomic.Pointer[[]*exec.WorkerContext])
+	shared := NewExecWorkerCache()
 	other := r.cfg
-	other.workers = new(atomic.Pointer[[]*exec.WorkerContext])
 	r.cfg = r.cfg.ShareWorkers(shared)
 	other = other.ShareWorkers(shared)
+	require.NotNil(t, shared.spareQueue)
+	require.Same(t, shared, r.cfg.cache)
+	require.Same(t, shared, other.cache)
 
 	require.NoError(t, runOnParent(t, r, fx))
 	workers := idleWorkers(r)

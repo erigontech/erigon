@@ -119,7 +119,7 @@ func stateFixture(t *testing.T, width uint64) fstest.MapFS {
 	}
 	dirs := datadir.New(t.TempDir())
 	writer := openStateSnapshots(t, dirs, mergeStateGetters())
-	require.NoError(t, writer.DumpCaplinState(t.Context(), 1_000_000, width, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.NoError(t, writer.DumpCaplinState(t.Context(), 100_000, width, 0, dirs, 1, log.LvlDebug, log.New()))
 	writer.Close()
 	files := fstest.MapFS{}
 	entries, err := os.ReadDir(dirs.SnapCaplin)
@@ -173,7 +173,7 @@ func requireStateWords(t *testing.T, s *snapshotsync.CaplinStateSnapshots, table
 func stateMergeAntiquary(t *testing.T, d *rawNameDownloader, snapgen bool) (*Antiquary, datadir.Dirs, uint64) {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.CopyFS(dirs.SnapCaplin, stateFixture(t, 100_000)))
+	require.NoError(t, os.CopyFS(dirs.SnapCaplin, stateFixture(t, 50_000)))
 	a, to := openStateMergeAntiquary(t, dirs, d, snapgen)
 	return a, dirs, to
 }
@@ -213,25 +213,25 @@ func TestIncrementBeaconStateMergesOneStateTablePerPass(t *testing.T) {
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
-	require.Equal(t, stepRanges(1_000_000, 1_000_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
-	require.Equal(t, stepRanges(1_000_000, 100_000), stateFileRanges(t, a.stateSn, kv.BalancesDump), "one merge per pass")
-	const output = "v1.1-000000-001000-BlockRoot.seg"
+	require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
+	require.Equal(t, stepRanges(100_000, 50_000), stateFileRanges(t, a.stateSn, kv.BalancesDump), "one merge per pass")
+	const output = "v1.1-000000-000100-BlockRoot.seg"
 	require.ElementsMatch(t, append(inputs, filepath.Join(dirs.SnapCaplin, output)), d.seeded)
-	require.ElementsMatch(t, append(stateDownloaderNames(kv.BlockRoot, 1_000_000, 100_000), "caplin/"+output), d.deleted)
-	requireStateWords(t, a.stateSn, kv.BlockRoot, 1_000_000)
+	require.ElementsMatch(t, append(stateDownloaderNames(kv.BlockRoot, 100_000, 50_000), "caplin/"+output), d.deleted)
+	requireStateWords(t, a.stateSn, kv.BlockRoot, 100_000)
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
-	require.Equal(t, stepRanges(1_000_000, 1_000_000), stateFileRanges(t, a.stateSn, kv.BalancesDump))
-	requireStateWords(t, a.stateSn, kv.BalancesDump, 1_000_000)
+	require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BalancesDump))
+	requireStateWords(t, a.stateSn, kv.BalancesDump, 100_000)
 }
 
 func stateAntiquaryWithFailingSeeds(t *testing.T, d *rawNameDownloader, snapgen bool) (*Antiquary, datadir.Dirs, uint64) {
 	t.Helper()
 	a, dirs, to := stateMergeAntiquary(t, d, snapgen)
-	a.removeStateOverlapsAndSeed(t.Context(), 1_000_000)
+	a.removeStateOverlapsAndSeed(t.Context(), 100_000)
 	if snapgen {
-		require.Len(t, d.seeded, 20)
+		require.Len(t, d.seeded, 4)
 	} else {
 		require.Empty(t, d.seeded)
 	}
@@ -243,20 +243,20 @@ func stateAntiquaryWithFailingSeeds(t *testing.T, d *rawNameDownloader, snapgen 
 func TestIncrementBeaconStateKeepsItsStateWhenAStateMergeFails(t *testing.T) {
 	d := &rawNameDownloader{}
 	a, dirs, to := stateAntiquaryWithFailingSeeds(t, d, true)
-	output := filepath.Join(dirs.SnapCaplin, "v1.1-000000-001000-BlockRoot.seg")
+	output := filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
 	require.NotNil(t, a.currentState, "a failed merge must not drop the replayed state")
 	require.Equal(t, []string{output}, d.seeded, "one build for one attempt")
 	require.NoFileExists(t, output)
-	require.Equal(t, stepRanges(1_000_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
+	require.Equal(t, stepRanges(100_000, 50_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 	require.Len(t, d.seeded, 1, "the next pass must skip the merge")
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
-	require.Equal(t, []string{output, filepath.Join(dirs.SnapCaplin, "v1.1-000000-001000-BalancesDump.seg")}, d.seeded,
+	require.Equal(t, []string{output, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BalancesDump.seg")}, d.seeded,
 		"the pass after the skipped one tries the next table")
 }
 
@@ -295,8 +295,8 @@ func TestIncrementBeaconStateMergesStateOnlyWithSnapgen(t *testing.T) {
 
 	require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
-	require.Equal(t, stepRanges(1_000_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
-	require.Equal(t, stepRanges(1_000_000, 100_000), stateFileRanges(t, a.stateSn, kv.BalancesDump))
+	require.Equal(t, stepRanges(100_000, 50_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
+	require.Equal(t, stepRanges(100_000, 50_000), stateFileRanges(t, a.stateSn, kv.BalancesDump))
 	require.Empty(t, d.seeded)
 	require.Empty(t, d.deleted)
 }
@@ -306,13 +306,13 @@ func mergedStateFilesToSeed(dirs datadir.Dirs, snapgen bool) []string {
 		return nil
 	}
 	return []string{
-		filepath.Join(dirs.SnapCaplin, "v1.1-000000-001000-BlockRoot.seg"),
-		filepath.Join(dirs.SnapCaplin, "v1.1-000000-001000-BalancesDump.seg"),
+		filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg"),
+		filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BalancesDump.seg"),
 	}
 }
 
 func TestIncrementBeaconStateSeedsMergedFilesAfterRestart(t *testing.T) {
-	donor := stateFixture(t, 1_000_000)
+	donor := stateFixture(t, 100_000)
 	for _, snapgen := range []bool{false, true} {
 		t.Run(fmt.Sprintf("snapgen=%t", snapgen), func(t *testing.T) {
 			d := &rawNameDownloader{}
@@ -321,8 +321,8 @@ func TestIncrementBeaconStateSeedsMergedFilesAfterRestart(t *testing.T) {
 
 			require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 
-			require.ElementsMatch(t, append(stateDownloaderNames(kv.BlockRoot, 1_000_000, 100_000),
-				stateDownloaderNames(kv.BalancesDump, 1_000_000, 100_000)...), d.deleted)
+			require.ElementsMatch(t, append(stateDownloaderNames(kv.BlockRoot, 100_000, 50_000),
+				stateDownloaderNames(kv.BalancesDump, 100_000, 50_000)...), d.deleted)
 			want := mergedStateFilesToSeed(dirs, snapgen)
 			require.ElementsMatch(t, want, d.seeded)
 
@@ -337,7 +337,7 @@ func TestIncrementBeaconStateSeedsMergedFilesAfterRestart(t *testing.T) {
 }
 
 func TestIncrementBeaconStateRetriesFailedSeeds(t *testing.T) {
-	donor := stateFixture(t, 1_000_000)
+	donor := stateFixture(t, 100_000)
 	for _, snapgen := range []bool{false, true} {
 		for _, restart := range []bool{false, true} {
 			t.Run(fmt.Sprintf("snapgen=%t/restart=%t", snapgen, restart), func(t *testing.T) {
@@ -351,7 +351,7 @@ func TestIncrementBeaconStateRetriesFailedSeeds(t *testing.T) {
 				for _, name := range d.deleted {
 					require.NoFileExists(t, filepath.Join(dirs.Snap, name))
 				}
-				created, err := downloader.BuildTorrentIfNeed(t.Context(), "caplin/v1.1-000000-001000-BlockRoot.seg", dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
+				created, err := downloader.BuildTorrentIfNeed(t.Context(), "caplin/v1.1-000000-000100-BlockRoot.seg", dirs.Snap, downloader.NewAtomicTorrentFS(dirs.Snap))
 				require.NoError(t, err)
 				require.True(t, created)
 				d.seeded, d.deleted, d.seedErr = nil, nil, nil
@@ -394,8 +394,8 @@ func TestStateReplacementDropsTheOldTorrent(t *testing.T) {
 				dirs := datadir.New(t.TempDir())
 				width := uint64(50_000)
 				if merge {
-					width = 1_000_000
-					require.NoError(t, os.CopyFS(dirs.SnapCaplin, stateFixture(t, 100_000)))
+					width = 100_000
+					require.NoError(t, os.CopyFS(dirs.SnapCaplin, stateFixture(t, 50_000)))
 				}
 				output := writeStateFixture(t, dirs.SnapCaplin, kv.BlockRoot, 0, width, log.New())
 				require.NoError(t, dir.RemoveFile(strings.TrimSuffix(output, ".seg")+".idx"))
@@ -489,12 +489,12 @@ func TestDumpCaplinStateIfDueKeepsTheFiftyThousandSlotGrid(t *testing.T) {
 func stoppedStateMergeDatadir(t *testing.T) (datadir.Dirs, string) {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.CopyFS(dirs.SnapCaplin, stateFixture(t, 100_000)))
-	name := "v1.1-000000-001000-BlockRoot.seg"
-	segment, err := stateFixture(t, 1_000_000).ReadFile(name)
+	require.NoError(t, os.CopyFS(dirs.SnapCaplin, stateFixture(t, 50_000)))
+	name := "v1.1-000000-000100-BlockRoot.seg"
+	segment, err := stateFixture(t, 100_000).ReadFile(name)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapCaplin, name), segment, 0o644))
-	return dirs, filepath.Join(dirs.SnapCaplin, "v1.1-000000-001000-BlockRoot.idx")
+	return dirs, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.idx")
 }
 
 func newStateLoop(t *testing.T, ctx context.Context, dirs datadir.Dirs, logger log.Logger) *Antiquary {
@@ -546,16 +546,16 @@ func TestLoopIndexesAStateSegmentLeftWithoutItsIndex(t *testing.T) {
 	dirs, idxPath := stoppedStateMergeDatadir(t)
 
 	a := runStateLoopToRestart(t, dirs)
-	require.Equal(t, stepRanges(1_000_000, 1_000_000), stateFileRanges(t, a.stateSn, kv.BlockRoot), "the merged segment must be indexed and visible at startup")
+	require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot), "the merged segment must be indexed and visible at startup")
 
 	a.removeStateOverlapsAndSeed(t.Context(), 0)
 
-	require.Equal(t, stepRanges(1_000_000, 1_000_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
+	require.Equal(t, stepRanges(100_000, 100_000), stateFileRanges(t, a.stateSn, kv.BlockRoot))
 	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*-BlockRoot.*"))
 	require.NoError(t, err)
 	slices.Sort(files)
-	require.Equal(t, []string{idxPath, filepath.Join(dirs.SnapCaplin, "v1.1-000000-001000-BlockRoot.seg")}, files)
-	requireStateWords(t, a.stateSn, kv.BlockRoot, 1_000_000)
+	require.Equal(t, []string{idxPath, filepath.Join(dirs.SnapCaplin, "v1.1-000000-000100-BlockRoot.seg")}, files)
+	requireStateWords(t, a.stateSn, kv.BlockRoot, 100_000)
 }
 
 func TestLoopDoesNotWarnWhenShutdownInterruptsStateIndexing(t *testing.T) {
