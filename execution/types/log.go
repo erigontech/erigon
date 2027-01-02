@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sync"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -141,6 +142,33 @@ func (logs Logs) Copy() Logs {
 	if logs == nil {
 		return nil
 	}
+	return (&LogsBuf{}).fill(logs)
+}
+
+// LogsBuf holds the shared backing a pooled logs copy writes into, so the copy
+// can be reclaimed once nothing references it.
+type LogsBuf struct {
+	out     Logs
+	backing []Log
+	topics  []common.Hash
+	data    []byte
+}
+
+var logsBufPool = sync.Pool{New: func() any { return &LogsBuf{} }}
+
+// CopyPooled is Copy drawing its backing from a pool. The returned LogsBuf must be
+// handed to RecycleLogs once nothing references the copy; until then it is owned by
+// the caller and must not be recycled while a retained reader (a receipt cache) holds it.
+func (logs Logs) CopyPooled() (Logs, *LogsBuf) {
+	if logs == nil {
+		return nil, nil
+	}
+	b := logsBufPool.Get().(*LogsBuf)
+	out := b.fill(logs)
+	return out, b
+}
+
+func (b *LogsBuf) fill(logs Logs) Logs {
 	var totalTopics, totalData int
 	for _, l := range logs {
 		if l == nil {
@@ -149,23 +177,39 @@ func (logs Logs) Copy() Logs {
 		totalTopics += len(l.Topics)
 		totalData += len(l.Data)
 	}
-	topics := make([]common.Hash, totalTopics)
-	data := make([]byte, totalData)
-	backing := make([]Log, len(logs))
-	out := make(Logs, len(logs))
+	b.topics = slices.Grow(b.topics[:0], totalTopics)[:totalTopics]
+	if b.topics == nil {
+		b.topics = []common.Hash{} // a log without topics serializes them as []
+	}
+	b.data = slices.Grow(b.data[:0], totalData)[:totalData]
+	b.backing = slices.Grow(b.backing[:0], len(logs))[:len(logs)]
+	b.out = slices.Grow(b.out[:0], len(logs))[:len(logs)]
+	if b.out == nil {
+		b.out = Logs{} // an empty non-nil input stays non-nil
+	}
+	topics, data := b.topics, b.data
 	for i, l := range logs {
 		if l == nil {
+			b.out[i] = nil
 			continue
 		}
-		dst := &backing[i]
+		dst := &b.backing[i]
 		nt, nd := len(l.Topics), len(l.Data)
 		// Capped so a later append to one copied log cannot bleed into the next.
 		dst.Topics, dst.Data = topics[:nt:nt], data[:nd:nd]
 		topics, data = topics[nt:], data[nd:]
 		l.CopyTo(dst)
-		out[i] = dst
+		b.out[i] = dst
 	}
-	return out
+	return b.out
+}
+
+// RecycleLogs returns a pooled logs copy's backing to the pool.
+func RecycleLogs(b *LogsBuf) {
+	if b == nil {
+		return
+	}
+	logsBufPool.Put(b)
 }
 
 // StampedLog copies the log with the block's timestamp filled in, so a reply carries it without

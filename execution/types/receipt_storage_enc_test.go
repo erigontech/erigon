@@ -138,3 +138,16 @@ func TestDecodeLogsForStorageArenaBounded(t *testing.T) {
 	require.Less(t, grew, uint64(32*len(logList)),
 		"decoding %d bytes allocated %d", len(logList), grew)
 }
+
+// Receipts are published by reference, so encoding one for storage must not write to it while other readers hold it.
+func TestReceiptForStorageEncodeDoesNotWriteTheReceipt(t *testing.T) {
+	r := &Receipt{Type: LegacyTxType, Status: ReceiptStatusSuccessful, Logs: Logs{{Index: 7, Data: []byte{1}}}}
+
+	var buf bytes.Buffer
+	require.NoError(t, (*ReceiptForStorage)(r).EncodeRLP(&buf))
+
+	require.Zero(t, r.FirstLogIndexWithinBlock, "encoding wrote the first log index into a shared receipt")
+	var got ReceiptForStorage
+	require.NoError(t, rlp.DecodeBytes(buf.Bytes(), &got))
+	require.Equal(t, uint32(7), got.FirstLogIndexWithinBlock)
+}
