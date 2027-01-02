@@ -20,9 +20,9 @@
 package asm
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"math/big"
 	"os"
 	"strings"
 
@@ -64,23 +64,17 @@ func (c *Compiler) Feed(ch <-chan token) {
 	var prev token
 	for i := range ch {
 		switch i.typ {
-		case number:
-			// Compile reports a number that does not parse.
-			if num, ok := math.ParseBig256(i.text); ok {
-				c.pc += max(len(num.Bytes()), 1)
+		case number, stringValue, label:
+			c.pc += len(c.operand(i))
+			// A jump has its own opcode after the PUSH of its operand.
+			if prev.typ == element && isJump(prev.text) {
+				c.pc++
 			}
-		case stringValue:
-			c.pc += len(i.text) - 2
 		case element:
 			c.pc++
 		case labelDef:
 			c.labels[i.text] = c.pc
 			c.pc++
-		case label:
-			c.pc += 4
-			if prev.typ == element && isJump(prev.text) {
-				c.pc++
-			}
 		}
 
 		c.tokens = append(c.tokens, i)
@@ -181,14 +175,40 @@ func (c *Compiler) compileLine() error {
 	return nil
 }
 
-// compileNumber compiles the number to bytes
-func (c *Compiler) compileNumber(element token) (int, error) {
-	num := math.MustParseBig256(element.text).Bytes()
-	if len(num) == 0 {
-		num = []byte{0}
+// operand returns the bytes that a number, string or label puts on the stack, and
+// nil for any other token. Feed needs only the length, which for a label does not
+// depend on its value. Compile reports a number that does not parse.
+func (c *Compiler) operand(t token) []byte {
+	switch t.typ {
+	case number:
+		num, ok := math.ParseBig256(t.text)
+		if !ok {
+			return nil
+		}
+		return num.FillBytes(make([]byte, max((num.BitLen()+7)/8, 1)))
+	case stringValue:
+		// strings are quoted, remove them.
+		return []byte(t.text[1 : len(t.text)-1])
+	case label:
+		return binary.BigEndian.AppendUint32(nil, uint32(c.labels[t.text]))
 	}
-	c.pushBin(num)
-	return len(num), nil
+	return nil
+}
+
+// compilePush compiles a PUSH of the operand t.
+func (c *Compiler) compilePush(t token) error {
+	switch t.typ {
+	case number, stringValue, label:
+	default:
+		return compileErr(t, t.text, "number, string or label")
+	}
+	value := c.operand(t)
+	if len(value) > 32 {
+		return fmt.Errorf("%d type error: unsupported string or number with size > 32", t.lineno)
+	}
+	c.pushBin(vm.OpCode(int(vm.PUSH1) - 1 + len(value)))
+	c.pushBin(value)
+	return nil
 }
 
 // compileElement compiles the element (push & label or both)
@@ -199,54 +219,17 @@ func (c *Compiler) compileElement(element token) error {
 	// from right to left.
 	switch {
 	case isJump(element.text):
-		rvalue := c.next()
-		switch rvalue.typ {
-		case number:
-			if _, err := c.compileNumber(rvalue); err != nil {
-				return err
-			}
-		case stringValue:
-			// strings are quoted, remove them.
-			c.pushBin([]byte(rvalue.text[1 : len(rvalue.text)-1]))
-		case label:
-			c.pushBin(vm.PUSH4)
-			pos := big.NewInt(int64(c.labels[rvalue.text])).Bytes()
-			pos = append(make([]byte, 4-len(pos)), pos...)
-			c.pushBin(pos)
-		case lineEnd:
+		if rvalue := c.next(); rvalue.typ == lineEnd {
 			c.pos--
-		default:
-			return compileErr(rvalue, rvalue.text, "number, string or label")
+		} else if err := c.compilePush(rvalue); err != nil {
+			return err
 		}
 		// push the operation
 		c.pushBin(toBinary(element.text))
 		return nil
 	case isPush(element.text):
 		// handle pushes. pushes are read from left to right.
-		var value []byte
-
-		rvalue := c.next()
-		switch rvalue.typ {
-		case number:
-			value = math.MustParseBig256(rvalue.text).Bytes()
-			if len(value) == 0 {
-				value = []byte{0}
-			}
-		case stringValue:
-			value = []byte(rvalue.text[1 : len(rvalue.text)-1])
-		case label:
-			value = big.NewInt(int64(c.labels[rvalue.text])).Bytes()
-			value = append(make([]byte, 4-len(value)), value...)
-		default:
-			return compileErr(rvalue, rvalue.text, "number, string or label")
-		}
-
-		if len(value) > 32 {
-			return fmt.Errorf("%d type error: unsupported string or number with size > 32", rvalue.lineno)
-		}
-
-		c.pushBin(vm.OpCode(int(vm.PUSH1) - 1 + len(value)))
-		c.pushBin(value)
+		return c.compilePush(c.next())
 	default:
 		op := toBinary(element.text)
 		if op == vm.STOP && !strings.EqualFold(element.text, "STOP") {
