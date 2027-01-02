@@ -413,6 +413,9 @@ func New(
 			rawChainDB.Close()
 		}
 		_ = backend.Stop()
+		if backend.blockSnapshots != nil {
+			backend.blockSnapshots.Close()
+		}
 	}()
 
 	// Seed erigondb.toml with the first-start commitment regime (--commitment.plainValues)

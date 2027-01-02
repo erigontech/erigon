@@ -367,3 +367,19 @@ func TestOpenErrorClosesHalfBuiltAggregator(t *testing.T) {
 	require.ErrorContains(t, err, "stepSize is 0")
 	require.Nil(t, agg)
 }
+
+func TestCloseHalfConfiguredAggregator(t *testing.T) {
+	t.Parallel()
+	dirs := datadir.New(t.TempDir())
+	a, err := newAggregator(t.Context(), dirs, log.New())
+	require.NoError(t, err)
+	a.stepSize.Store(10)
+	a.stepsInFrozenFile.Store(1)
+	salt, err := getStateIndicesSalt(dirs, true, true, log.New())
+	require.NoError(t, err)
+	a.savedSalt = salt
+	require.NoError(t, a.RegisterII(statecfg.Schema.TracesFromIdx, salt, dirs, log.New()))
+	require.ErrorContains(t, a.ConfigureDomains(), "already registered")
+	require.NotNil(t, a.d[kv.AccountsDomain])
+	a.Close()
+}

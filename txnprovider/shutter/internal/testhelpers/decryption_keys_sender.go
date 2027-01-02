@@ -38,7 +38,7 @@ type DecryptionKeysSender struct {
 	topic  *pubsub.Topic
 }
 
-func DialDecryptionKeysSender(ctx context.Context, logger log.Logger) (DecryptionKeysSender, error) {
+func DialDecryptionKeysSender(ctx context.Context, logger log.Logger) (_ DecryptionKeysSender, err error) {
 	logger = logger.New("component", "decryption-key-sender")
 
 	p2pHost, err := libp2p.New(
@@ -50,17 +50,20 @@ func DialDecryptionKeysSender(ctx context.Context, logger log.Logger) (Decryptio
 	if err != nil {
 		return DecryptionKeysSender{}, err
 	}
+	defer func() {
+		if err != nil {
+			p2pHost.Close()
+		}
+	}()
 
 	logger.Debug("p2p host initialised", "addrs", p2pHost.Network().ListenAddresses(), "id", p2pHost.ID())
 	gossipSub, err := pubsub.NewGossipSub(ctx, p2pHost)
 	if err != nil {
-		p2pHost.Close()
 		return DecryptionKeysSender{}, err
 	}
 
 	topic, err := gossipSub.Join(shutter.DecryptionKeysTopic)
 	if err != nil {
-		p2pHost.Close()
 		return DecryptionKeysSender{}, err
 	}
 

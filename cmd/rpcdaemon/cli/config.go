@@ -465,7 +465,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		opened = append(opened, temporalDB.Close)
 
 		logSnapshotStats := func() {
-			if err := db.View(context.Background(), func(tx kv.Tx) error {
+			if err := temporalDB.View(context.Background(), func(tx kv.Tx) error {
 				aggTx := agg.BeginFilesRo()
 				defer aggTx.Close()
 				stats.LogStats(aggTx, tx, logger, func(endTxNumMinimax uint64) (uint64, error) {
@@ -528,8 +528,6 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		logger.Info("if you run RPCDaemon on same machine with Erigon add --datadir option")
 	}
 
-	subscribeToStateChangesLoop(ctx, remoteKvClient, stateCache)
-
 	txpoolConn := conn
 	if cfg.TxPoolApiAddr != cfg.PrivateApiAddr {
 		txpoolConn, err = grpcutil.Connect(creds, cfg.TxPoolApiAddr)
@@ -579,6 +577,8 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		remoteCE = &remoteRulesEngine{}
 		engine = remoteCE
 	}
+
+	subscribeToStateChangesLoop(ctx, remoteKvClient, stateCache)
 
 	go func() {
 		if !remoteKv.EnsureVersionCompatibility() {
