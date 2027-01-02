@@ -1253,6 +1253,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeBlockUnavailable) ||
 			errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable) ||
 			errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed) ||
+			errors.Is(err, errEnvelopeContentsBlockUnavailable) ||
+			errors.Is(err, forkchoice.ErrExecutionPayloadColumnRead) ||
 			errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
 			a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
 		}
@@ -1295,6 +1297,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			err = workCtx.Err()
 		}
 		if err != nil {
+			rememberTransient(err)
 			status := http.StatusBadRequest
 			if envelopeFirst && errors.Is(err, context.DeadlineExceeded) && errors.Is(workCtx.Err(), context.DeadlineExceeded) {
 				status = http.StatusServiceUnavailable
@@ -1736,7 +1739,7 @@ func (a *ApiHandler) validateExecutionPayloadEnvelopeContents(ctx context.Contex
 	envelope := contents.SignedExecutionPayloadEnvelope.Message
 	block, ok := a.forkchoiceStore.GetBlock(envelope.BeaconBlockRoot)
 	if !ok || block == nil || block.Block == nil || block.Block.Body == nil {
-		return nil, errors.New("execution payload envelope references an unknown block")
+		return nil, errEnvelopeContentsBlockUnavailable
 	}
 	bid := block.Block.Body.GetSignedExecutionPayloadBid()
 	if bid == nil || bid.Message == nil {
@@ -1756,6 +1759,7 @@ func (a *ApiHandler) validateExecutionPayloadEnvelopeContents(ctx context.Contex
 
 var (
 	errExecutionPayloadEnvelopeIntegration      = errors.New("execution payload envelope integration failed")
+	errEnvelopeContentsBlockUnavailable         = errors.New("execution payload envelope references an unknown block")
 	errExecutionPayloadColumnPublish            = errors.New("execution payload data columns were not published")
 	errExecutionPayloadEnvelopeContentsRequired = errors.New("blob data is required to repair the columns of this execution payload envelope")
 	errExecutionPayloadInvalidated              = errors.New("execution payload was marked invalid")

@@ -3138,9 +3138,7 @@ func TestHeldEnvelopeDuringReplayCooldown(t *testing.T) {
 			s.pending.processPending(t.Context())
 			require.Equal(t, match, f.ExecutionPayloadReceivedBefore(root, deadline))
 			require.False(t, f.HasEnvelope(root))
-			if !match {
-				require.Equal(t, int32(1), s.pending.count.Load())
-			}
+			require.Equal(t, int32(1), s.pending.count.Load(), "timing credit must not consume the import job")
 		})
 	}
 }

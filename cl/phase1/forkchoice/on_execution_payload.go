@@ -61,6 +61,7 @@ var ErrExecutionPayloadEnvelopePersistenceFailed = errors.New("execution payload
 
 var (
 	ErrInvalidExecutionPayloadEnvelope           = errors.New("invalid execution payload envelope")
+	ErrExecutionPayloadColumnRead                = errors.New("checkDataAvailability: failed to check data availability")
 	ErrExecutionPayloadEnvelopeBlockUnavailable  = fmt.Errorf("%w: execution payload envelope block unavailable", ErrIgnore)
 	ErrExecutionPayloadEnvelopeStateUnavailable  = fmt.Errorf("%w: execution payload envelope state unavailable", ErrIgnore)
 	ErrExecutionPayloadEnvelopeStateReplayFailed = fmt.Errorf("%w: execution payload envelope state replay failed", ErrIgnore)
@@ -122,11 +123,25 @@ func (f *ForkChoiceStore) claimEnvelopeIndexRepairWith(
 			return token, true, errors.New("persisted execution payload envelope is incomplete")
 		}
 	}
-	if applied {
-		token = f.envelopeIndexRepairs.markNotify(token)
-	}
 	token.persisted = persisted
 	return token, true, nil
+}
+
+// Register the notification under f.mu, before a second delivery can finish
+// the repair. A later claim by the importer must not request it again.
+func (f *ForkChoiceStore) trackStoredEnvelope(root common.Hash, signed *cltypes.SignedExecutionPayloadEnvelope) {
+	if f.db == nil {
+		return
+	}
+	repairs := &f.envelopeIndexRepairs
+	repairs.mu.Lock()
+	defer repairs.mu.Unlock()
+	if token, ok := repairs.addLocked(root, envelopeIndexRepairCapacity); ok {
+		payload := signed.Message.Payload
+		token.setValues(payload.SlotNumber, payload.BlockNumber, payload.BlockHash, signed.Signature)
+		token.notify = true
+		repairs.entries[root] = token.envelopeIndexRepairEntry
+	}
 }
 
 func (f *ForkChoiceStore) captureEnvelopeIndexRepairValues(token envelopeIndexRepairToken, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) envelopeIndexRepairToken {
@@ -369,7 +384,7 @@ func (f *ForkChoiceStore) checkDataAvailability(
 	// because we need to ensure blobs are stored in CL's blob storage for beacon API.
 	available, err := f.peerDas.IsDataAvailable(block.Block.Slot, beaconBlockRoot)
 	if err != nil {
-		return fmt.Errorf("checkDataAvailability: failed to check data availability: %w", err)
+		return fmt.Errorf("%w: %w", ErrExecutionPayloadColumnRead, err)
 	}
 	if !available {
 		if f.syncedDataManager.Syncing() {
@@ -1380,6 +1395,9 @@ func (f *ForkChoiceStore) validateGossipTransactions(block *cltypes.BeaconBlock,
 // Storage proves identity but sync can store an envelope without running gossip validation.
 // A timing correction must not replay state or change the import result.
 func (f *ForkChoiceStore) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	if receivedAt.IsZero() {
+		return
+	}
 	root, payload := signed.Message.BeaconBlockRoot, signed.Message.Payload
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -1537,7 +1555,10 @@ func (f *ForkChoiceStore) parkEnvelope(signedEnvelope *cltypes.SignedExecutionPa
 
 func (f *ForkChoiceStore) recordStoredEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
 	if !receivedAt.IsZero() && f.forkGraph.HasEnvelope(signed.Message.BeaconBlockRoot) {
-		f.reconcileStoredEnvelopeArrival(signed, nil, f.rememberPendingEnvelopeArrival(signed, receivedAt, false))
+		stored := f.reconcileStoredEnvelopeArrival(signed, nil, f.rememberPendingEnvelopeArrival(signed, receivedAt, false))
+		if stored != nil {
+			f.reconcilePendingEnvelopeRead(signed.Message.BeaconBlockRoot, stored)
+		}
 	}
 }
 
@@ -1949,10 +1970,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 			// Keep proof even on an untimed retry or a storage error. A POST
 			// may have arrived during the column lookup or may arrive later.
 			if eligible {
-				receipt := f.rememberPendingEnvelopeArrival(signedEnvelope, time.Time{}, true)
-				if !receipt.receivedAt.IsZero() {
-					f.recordValidatedEnvelopeArrivalLocked(signedEnvelope, receipt.receivedAt)
-				}
+				f.recordValidatedEnvelopeArrivalLocked(signedEnvelope, time.Time{})
 			}
 			if errors.Is(err, ErrEIP7594ColumnDataNotAvailable) && missingMode == queueMissingEnvelope {
 				f.pendingEnvelopes.Add(beaconBlockRoot, signedEnvelope)
@@ -1962,8 +1980,11 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		}
 	}
 
-	// Validate payload with EL
+	// A matching POST can arrive while NewPayload runs without the fork-choice lock.
 	if validatePayload && f.engine != nil {
+		if eligible && receivedAt.IsZero() {
+			f.recordValidatedEnvelopeArrivalLocked(signedEnvelope, time.Time{})
+		}
 		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot))
 		validationApplied, err := f.applyTerminalPayloadValidationResultLocked(
 			payloadStatus, validationErr, signedEnvelope, block,
@@ -2011,6 +2032,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 
 	// Payload status participates in Gloas head selection, so a change invalidates the cached head.
 	f.invalidateCachedHead()
+	f.trackStoredEnvelope(beaconBlockRoot, signedEnvelope)
 
 	return true, nil
 }
@@ -2112,6 +2134,9 @@ func (f *ForkChoiceStore) RememberEnvelopeArrival(signed *cltypes.SignedExecutio
 }
 
 func (f *ForkChoiceStore) RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	if receivedAt.IsZero() {
+		return
+	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	f.recordValidatedEnvelopeArrivalLocked(signed, receivedAt)
@@ -2119,11 +2144,14 @@ func (f *ForkChoiceStore) RecordValidatedEnvelopeArrival(signed *cltypes.SignedE
 
 func (f *ForkChoiceStore) recordValidatedEnvelopeArrivalLocked(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
 	root, payload := signed.Message.BeaconBlockRoot, signed.Message.Payload
-	if receivedAt.IsZero() || f.payloadInvalidatedLocked(root, payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) || f.IsEnvelopeRejected(root) || f.cutOffByInvalidation(root) {
+	if f.payloadInvalidatedLocked(root, payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) || f.IsEnvelopeRejected(root) || f.cutOffByInvalidation(root) {
 		return
 	}
+	// An untimed retry supplies proof for a matching POST, never a timestamp.
 	receipt := f.rememberPendingEnvelopeArrival(signed, receivedAt, true)
-	f.recordExecutionPayloadArrival(root, payload.SlotNumber, receipt.receivedAt)
+	if !receipt.receivedAt.IsZero() {
+		f.recordExecutionPayloadArrival(root, payload.SlotNumber, receipt.receivedAt)
+	}
 }
 
 // Merge by signed identity under one lock so validation and a delayed receipt can arrive in either order.
@@ -2407,14 +2435,14 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelope(ctx context.Context, 
 	blockRoot := common.Hash(signedEnvelope.Message.BeaconBlockRoot)
 	block, ok := f.forkGraph.GetBlock(blockRoot)
 	if !ok || block == nil {
-		return fmt.Errorf("block not found for beacon_block_root %v", blockRoot)
+		return envelopeDependencyError{fmt.Errorf("block not found for beacon_block_root %v", blockRoot), ErrExecutionPayloadEnvelopeBlockUnavailable}
 	}
 	blockState, err := f.getStateLocked(blockRoot)
 	if err != nil {
-		return fmt.Errorf("failed to get block state: %w", err)
+		return envelopeDependencyError{fmt.Errorf("failed to get block state: %w", err), errors.Join(ErrExecutionPayloadEnvelopeStateReplayFailed, err)}
 	}
 	if blockState == nil {
-		return fmt.Errorf("block state not found for beacon_block_root %v", blockRoot)
+		return envelopeDependencyError{fmt.Errorf("block state not found for beacon_block_root %v", blockRoot), ErrExecutionPayloadEnvelopeStateUnavailable}
 	}
 	return f.validateEnvelopeAgainstBlock(signedEnvelope, block, blockState)
 }
@@ -2617,12 +2645,14 @@ func (f *ForkChoiceStore) runExecutionPayloadEnvelopeIndexWrite(ctx context.Cont
 		close(write.done)
 	}()
 	envelope, indexed, err = f.writeExecutionPayloadEnvelopeIndices(ctx, blockRoot, signedEnvelope, applied, repair != nil)
-	// Publish the event before releasing waiters. A waiter holding an older
-	// snapshot must not retire the generation between the write and delivery.
+	// Mark the pending notification before releasing waiters so a stale
+	// waiter cannot retire the generation. The owner sends events later.
 	if err == nil && indexed && repair != nil && repair.generation != 0 {
 		f.envelopeIndexRepairs.markNotify(*repair)
 	}
-	return envelope, (applied || indexed) && err == nil, err
+	// With a full tracker the actual index writer owns the notification.
+	// A later importer can find the same values already durable.
+	return envelope, indexed && err == nil, err
 }
 
 func (f *ForkChoiceStore) writeExecutionPayloadEnvelopeIndices(ctx context.Context, blockRoot common.Hash, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, applied, knownPersisted bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, error) {
@@ -2780,6 +2810,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 	}
 
 	f.invalidateCachedHead()
+	f.trackStoredEnvelope(beaconBlockRoot, signedEnvelope)
 
 	return true, nil
 }

@@ -37,11 +37,9 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/types"
 )
 
 func (f *envelopeContentsFixture) phases() []contentsEventKind {
@@ -753,7 +751,8 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 				want := http.StatusBadRequest
 				reads := 0
 				if tc.claimErr != nil {
-					f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+					f.forkchoice.ReadEnvelopeForAdmissionFunc = func(root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+						require.Equal(t, f.root, root)
 						reads++
 						return stored, nil
 					}
@@ -782,15 +781,11 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 	}
 }
 
-func setMatchingBlobTransaction(t *testing.T, f *envelopeContentsFixture) {
+func newMatchingBlobFixture(t *testing.T, blobCount int) *envelopeContentsFixture {
 	t.Helper()
-	bid := f.forkchoice.Blocks[f.root].Block.Body.GetSignedExecutionPayloadBid().Message
-	bid.GasLimit = 30_000_000
-	f.signedEnvelope.Message.Payload.GasLimit = bid.GasLimit
-	tx := &types.BlobTx{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21000, To: &common.Address{1}}}, BlobVersionedHashes: bid.VersionedHashes()}
-	raw, err := types.MarshalTransactionsBinary(types.Transactions{tx})
-	require.NoError(t, err)
-	f.signedEnvelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
+	f := newEnvelopeContentsFixtureWithTx(t, 0, blobCount, true)
+	require.NoError(t, cltypes.ValidateExecutionPayloadEnvelopeCommitments(f.handler.beaconChainCfg, f.forkchoice.Blocks[f.root], f.signedEnvelope))
+	return f
 }
 
 func TestPostEnvelopeKnownCopyKeepsReceipt(t *testing.T) {
@@ -809,8 +804,7 @@ func TestPostEnvelopeKnownCopyKeepsReceipt(t *testing.T) {
 			} {
 				t.Run(mode+"/"+name+"/"+tc.name, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
-						f := newEnvelopeContentsFixture(t, 0, 2)
-						setMatchingBlobTransaction(t, f)
+						f := newMatchingBlobFixture(t, 2)
 						if tc.readFails {
 							f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 								return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired
@@ -981,8 +975,7 @@ func TestPostBareEnvelopePendingIndices(t *testing.T) {
 }
 
 func TestPostEnvelopeContentsGossipModeRecordsDecodeTimeAsArrival(t *testing.T) {
-	f := newEnvelopeContentsFixture(t, 0, 1)
-	setMatchingBlobTransaction(t, f)
+	f := newMatchingBlobFixture(t, 1)
 	var bodyDone, gossipEntry, arrival time.Time
 	var arrivalRecorded, sampled bool
 	f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
@@ -2261,6 +2254,10 @@ func TestEnvelopePostTransientValidationReceipt(t *testing.T) {
 		{"state unavailable", "gossip", forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable, true},
 		{"state replay failed", "gossip", forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed, true},
 		{"missing columns", "consensus", nil, true},
+		{"column storage error", "consensus", forkchoice.ErrExecutionPayloadColumnRead, true},
+		{"state lost during contents validation", "contents", forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable, true},
+		{"block lost after contents validation", "contents", nil, true},
+		{"invalid contents", "contents", forkchoice.ErrInvalidExecutionPayloadEnvelope, false},
 		{"state lost after gossip", "consensus", forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable, true},
 		{"invalid gossip", "gossip", forkchoice.ErrInvalidExecutionPayloadEnvelope, false},
 	} {
@@ -2272,10 +2269,25 @@ func TestEnvelopePostTransientValidationReceipt(t *testing.T) {
 				}
 				f := newEnvelopeContentsFixture(t, 0, blobs)
 				f.expirePendingLocal()
-				if tc.mode == "consensus" {
+				mode := tc.mode
+				switch mode {
+				case "consensus":
+					f.duringConsensusValidation = func() { time.Sleep(time.Millisecond) }
 					f.forkchoice.ValidateExecutionPayloadEnvelopeForConsensusErr = tc.failure
-				} else {
-					f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error { return tc.failure }
+				case "contents":
+					mode = "gossip"
+					f.forkchoice.ValidateExecutionPayloadEnvelopeFunc = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope) error {
+						time.Sleep(time.Millisecond)
+						if tc.failure == nil {
+							delete(f.forkchoice.Blocks, f.root)
+						}
+						return tc.failure
+					}
+				default:
+					f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+						time.Sleep(time.Millisecond)
+						return tc.failure
+					}
 				}
 				var got time.Time
 				f.forkchoice.RememberEnvelopeArrivalFunc = func(env *cltypes.SignedExecutionPayloadEnvelope, at time.Time) {
@@ -2283,7 +2295,7 @@ func TestEnvelopePostTransientValidationReceipt(t *testing.T) {
 					got = at
 				}
 				start := time.Now()
-				resp := f.postAllBlobs(true, "?broadcast_validation="+tc.mode)
+				resp := f.postAllBlobs(tc.mode != "contents", "?broadcast_validation="+mode)
 				require.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
 				if tc.remember {
 					require.Equal(t, start, got)

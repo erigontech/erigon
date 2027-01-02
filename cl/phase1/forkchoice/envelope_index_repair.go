@@ -60,6 +60,10 @@ func (t *envelopeIndexRepairTracker) claimAnchor(root common.Hash) (envelopeInde
 func (t *envelopeIndexRepairTracker) add(root common.Hash, capacity int) (envelopeIndexRepairToken, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.addLocked(root, capacity)
+}
+
+func (t *envelopeIndexRepairTracker) addLocked(root common.Hash, capacity int) (envelopeIndexRepairToken, bool) {
 	if entry, ok := t.entries[root]; ok {
 		return tokenForEnvelopeIndexRepair(root, entry), true
 	}
@@ -85,13 +89,17 @@ func (t *envelopeIndexRepairTracker) setValues(token envelopeIndexRepairToken, s
 	if !ok || entry.generation != token.generation {
 		return envelopeIndexRepairToken{}
 	}
+	entry.setValues(slot, blockNumber, blockHash, signature)
+	t.entries[token.root] = entry
+	return tokenForEnvelopeIndexRepair(token.root, entry)
+}
+
+func (entry *envelopeIndexRepairEntry) setValues(slot, blockNumber uint64, blockHash common.Hash, signature common.Bytes96) {
 	entry.valuesKnown = true
 	entry.slot = slot
 	entry.blockNumber = blockNumber
 	entry.blockHash = blockHash
 	entry.signature = signature
-	t.entries[token.root] = entry
-	return tokenForEnvelopeIndexRepair(token.root, entry)
 }
 
 func (t *envelopeIndexRepairTracker) markNotify(token envelopeIndexRepairToken) envelopeIndexRepairToken {
