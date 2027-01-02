@@ -170,6 +170,7 @@ func newPersistentDB(ctx context.Context, logger log.Logger, path string) (*DB, 
 		}
 		return c.Put([]byte(dbVersionKey), currentVer)
 	}); err != nil {
+		db.Close()
 		return nil, err
 	}
 

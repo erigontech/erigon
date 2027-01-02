@@ -135,12 +135,15 @@ func NewUDPv5Listener(ctx context.Context, cfg *P2PConfig, discCfg discover.Conf
 
 	localNode, err := newLocalNode(ctx, discCfg.PrivateKey, ip, cfg.ExternalIP, boundUDPPort, int(cfg.TCPPort), cfg.TmpDir, logger)
 	if err != nil {
+		conn.Close()
 		return nil, err
 	}
 
 	// Start stream handlers
 	net, err := discover.ListenV5(ctx, conn, localNode, discCfg)
 	if err != nil {
+		localNode.Database().Close()
+		conn.Close()
 		return nil, err
 	}
 	return net, nil

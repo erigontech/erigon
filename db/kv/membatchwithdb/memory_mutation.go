@@ -1023,6 +1023,9 @@ func (m *MemoryMutation) makeCursor(bucket string) (kv.RwCursorDupSort, error) {
 	}
 	c.memCursor, err = m.memTx.RwCursorDupSort(bucket) //nolint:gocritic
 	if err != nil {
+		if c.cursor != nil {
+			c.cursor.Close()
+		}
 		return nil, err
 	}
 	c.mutation = m

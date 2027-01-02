@@ -411,14 +411,16 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 
 	_, blockNum, err := sd.SeekCommitment(ctx, tx)
 	if err != nil {
-		return sd, err
+		sd.Close()
+		return nil, err
 	}
 
 	// ErrBehindCommitment is an environmental signal; sd is fully initialized.
 	if blockNum > 0 {
 		lastBn, _, err := rawdbv3.TxNums.Last(tx)
 		if err != nil {
-			return sd, err
+			sd.Close()
+			return nil, err
 		}
 		if lastBn < blockNum {
 			return sd, fmt.Errorf("%w: TxNums index is at block %d and behind commitment %d", commitmentdb.ErrBehindCommitment, lastBn, blockNum)

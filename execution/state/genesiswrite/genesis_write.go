@@ -431,6 +431,7 @@ func GenesisToBlock(g *types.Genesis) (*types.Block, *state.TransactionState, er
 
 	rh, err := genesisStateRoot(writes, statedb.VersionMap())
 	if err != nil {
+		statedb.Close()
 		return nil, nil, err
 	}
 	head.Root = common.BytesToHash(rh)

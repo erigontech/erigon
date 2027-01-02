@@ -753,6 +753,7 @@ func (iit *InvertedIndexRoTx) IdxRange(key []byte, startTxNum, endTxNum int, asc
 	}
 	recentIt, err := iit.recentIterateRange(key, startTxNum, endTxNum, asc, limit, roTx)
 	if err != nil {
+		frozenIt.Close()
 		return nil, err
 	}
 	return stream.Union(frozenIt, recentIt, asc, limit), nil

@@ -360,3 +360,10 @@ func TestCheckChaindataTrie(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenErrorClosesHalfBuiltAggregator(t *testing.T) {
+	t.Parallel()
+	agg, err := New(datadir.New(t.TempDir())).Logger(log.New()).GenSaltIfNeed(true).StepSize(0).Open(t.Context())
+	require.ErrorContains(t, err, "stepSize is 0")
+	require.Nil(t, agg)
+}

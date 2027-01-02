@@ -233,12 +233,17 @@ func extractCommitmentStateRoot(stateKey, value []byte) ([]byte, uint64, uint64,
 	return v2.HexTrieExtractStateRoot(value)
 }
 
-func checkCommitmentRootViaSd(ctx context.Context, tx kv.TemporalTx, f state.VisibleFile, info commitmentRootInfo, logger log.Logger) (*execctx.SharedDomains, error) {
+func checkCommitmentRootViaSd(ctx context.Context, tx kv.TemporalTx, f state.VisibleFile, info commitmentRootInfo, logger log.Logger) (_ *execctx.SharedDomains, err error) {
 	maxTxNum := f.EndRootNum() - 1
 	sd, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithSequentialCommitment())
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			sd.Close()
+		}
+	}()
 	if logger.Enabled(ctx, log.LvlTrace) {
 		sd.GetCommitmentCtx().SetTraceWriter(os.Stderr)
 	} else {

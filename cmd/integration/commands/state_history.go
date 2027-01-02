@@ -104,9 +104,11 @@ func openHistory(ctx context.Context, dirs datadir.Dirs, domainName string, scan
 	}
 	scanToTxNum, err := stepToTxNum(scanToStep, settings.StepSize)
 	if err != nil {
+		history.Close()
 		return nil, nil, err
 	}
 	if err := history.Scan(ctx, scanToTxNum); err != nil {
+		history.Close()
 		return nil, nil, fmt.Errorf("scan history files: %w", err)
 	}
 	return history, settings, nil

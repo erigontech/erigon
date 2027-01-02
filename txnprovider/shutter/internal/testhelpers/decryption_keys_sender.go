@@ -54,11 +54,13 @@ func DialDecryptionKeysSender(ctx context.Context, logger log.Logger) (Decryptio
 	logger.Debug("p2p host initialised", "addrs", p2pHost.Network().ListenAddresses(), "id", p2pHost.ID())
 	gossipSub, err := pubsub.NewGossipSub(ctx, p2pHost)
 	if err != nil {
+		p2pHost.Close()
 		return DecryptionKeysSender{}, err
 	}
 
 	topic, err := gossipSub.Join(shutter.DecryptionKeysTopic)
 	if err != nil {
+		p2pHost.Close()
 		return DecryptionKeysSender{}, err
 	}
 
