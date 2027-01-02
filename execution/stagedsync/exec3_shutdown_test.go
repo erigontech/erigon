@@ -31,6 +31,7 @@ func TestParallelExecutorShutdownJoinsSchedulerBeforeWorkers(t *testing.T) {
 		pe.cfg.db = &blockedExecLoopDB{release: releaseExecLoop, err: failure}
 		_, finish, err := pe.run(t.Context())
 		require.NoError(t, err)
+		defer CloseWorkers(pe.cfg.cache)
 
 		workersStopped := false
 		stopWorkers := pe.stopWorkers

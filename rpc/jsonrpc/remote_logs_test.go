@@ -196,11 +196,18 @@ func TestRemoteLogsReorgDuringLongScan(t *testing.T) {
 	}
 	requested, replacement := chain(1, 3), chain(2, 4)
 	require.NoError(t, m.InsertChain(requested))
+	// m's exec workers keep goroutines started outside the bubble, so the reorg runs outside it too.
+	reorg, reorged := make(chan struct{}), make(chan error)
+	go func() {
+		<-reorg
+		reorged <- m.InsertChain(replacement)
+	}()
 	synctest.Test(t, func(t *testing.T) {
 		_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 		db, _ := remoteHistoryDB(t, m.DB)
 		client := &logBlockClient{ETHBACKENDClient: remoteproto.NewETHBACKENDClient(conn), onBlock: func() {
-			require.NoError(t, m.InsertChain(replacement))
+			reorg <- struct{}{}
+			require.NoError(t, <-reorged)
 			time.Sleep(time.Hour)
 		}}
 		logs, err := remoteLogQuery(m, db, client, "eth_getLogs", filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(2)})()

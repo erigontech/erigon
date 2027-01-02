@@ -203,6 +203,7 @@ type Ethereum struct {
 	stopNode       func() error
 	bgComponentsEg errgroup.Group
 	readAheader    *exec.BlockReadAheader
+	execWorkers    *stagedsync.ExecWorkerCache
 	kzgWarmupDone  chan struct{}
 }
 
@@ -885,6 +886,7 @@ func New(
 
 	// One worker set for every config that runs ExecV3 over chainDB, blockReader and engine.
 	execWorkers := stagedsync.NewExecWorkerCache()
+	backend.execWorkers = execWorkers
 	backend.syncStages = stageloop.NewDefaultStages(backend.sentryCtx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient,
 		blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
 	backend.syncUnwindOrder = stagedsync.DefaultUnwindOrder
@@ -1553,6 +1555,7 @@ func (s *Ethereum) Stop() error {
 	if s.execModule != nil {
 		s.execModule.Drain()
 	}
+	stagedsync.CloseWorkers(s.execWorkers)
 
 	// Wait for any in-flight read-ahead warmup goroutines that hold DB read
 	// transactions. The read-aheader spawns fire-and-forget goroutines via
