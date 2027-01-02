@@ -2425,49 +2425,8 @@ func (ws *WriteSet) hasHeader(h WriteHeader) bool {
 	return false
 }
 
-// MergeFrom merges src into ws in place, with src winning on (addr,path,key). It value-copies
-// each VersionedWrite, so neither set sees the other's later in-place recordWrite edits.
-func (ws *WriteSet) MergeFrom(src *WriteSet) {
-	if src == nil {
-		return
-	}
-	ws.assertNotArena("merge")
-	src.assertNotArena("merge")
-	for a, vw := range src.address {
-		ws.SetAddress(a, cloneVW(vw))
-	}
-	for a, vw := range src.balance {
-		ws.SetBalance(a, cloneVW(vw))
-	}
-	for a, vw := range src.nonce {
-		ws.SetNonce(a, cloneVW(vw))
-	}
-	for a, vw := range src.incarnation {
-		ws.SetIncarnation(a, cloneVW(vw))
-	}
-	for a, vw := range src.selfDestruct {
-		ws.SetSelfDestruct(a, cloneVW(vw))
-	}
-	for a, vw := range src.createContract {
-		ws.SetCreateContract(a, cloneVW(vw))
-	}
-	for a, vw := range src.code {
-		ws.SetCode(a, cloneVW(vw))
-	}
-	for a, vw := range src.codeHash {
-		ws.SetCodeHash(a, cloneVW(vw))
-	}
-	for a, vw := range src.codeSize {
-		ws.SetCodeSize(a, cloneVW(vw))
-	}
-	for a, inner := range src.storage {
-		for key, vw := range inner {
-			ws.SetStorage(a, key, cloneVW(vw))
-		}
-	}
-}
-
-// Merge returns the union of prev and next, with next winning on (addr,path,key).
+// Merge returns the union of ws and next, with next winning on (addr,path,key).
+// The result shares maps and writes with both inputs, so none of the three may be modified afterwards.
 func (ws *WriteSet) Merge(next *WriteSet) *WriteSet {
 	ws.assertNotArena("merge")
 	next.assertNotArena("merge")
@@ -2477,9 +2436,37 @@ func (ws *WriteSet) Merge(next *WriteSet) *WriteSet {
 	if next.IsEmpty() {
 		return ws
 	}
-	out := &WriteSet{}
-	out.MergeFrom(ws)
-	out.MergeFrom(next)
+	out := &WriteSet{
+		address:        overlay(ws.address, next.address),
+		balance:        overlay(ws.balance, next.balance),
+		nonce:          overlay(ws.nonce, next.nonce),
+		incarnation:    overlay(ws.incarnation, next.incarnation),
+		selfDestruct:   overlay(ws.selfDestruct, next.selfDestruct),
+		createContract: overlay(ws.createContract, next.createContract),
+		code:           overlay(ws.code, next.code),
+		codeHash:       overlay(ws.codeHash, next.codeHash),
+		codeSize:       overlay(ws.codeSize, next.codeSize),
+		storage:        ws.storage,
+	}
+	if len(next.storage) > 0 {
+		out.storage = maps.Clone(ws.storage)
+		if out.storage == nil {
+			out.storage = make(map[accounts.Address]map[accounts.StorageKey]*VersionedWrite[uint256.Int], len(next.storage))
+		}
+		for a, inner := range next.storage {
+			out.storage[a] = overlay(out.storage[a], inner)
+		}
+	}
+	return out
+}
+
+func overlay[K comparable, V any](base, top map[K]V) map[K]V {
+	if len(top) == 0 {
+		return base
+	}
+	out := make(map[K]V, len(base)+len(top))
+	maps.Copy(out, base)
+	maps.Copy(out, top)
 	return out
 }
 

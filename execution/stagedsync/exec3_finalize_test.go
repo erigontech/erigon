@@ -1842,8 +1842,7 @@ func TestCalcFees_EmptyCodeHashDoesNotBurnCredit(t *testing.T) {
 	result, task := coinbaseTipResult(coinbase, 11)
 	result.ExecutionResult.BurntContractAddress = burnt
 	result.ExecutionResult.FeeBurnt = *uint256.NewInt(17)
-	result.TxOut = destroyedOut(coinbase, task.Version(), accounts.EmptyCodeHash)
-	result.TxOut.MergeFrom(destroyedOut(burnt, task.Version(), accounts.EmptyCodeHash))
+	result.TxOut = destroyedOut(coinbase, task.Version(), accounts.EmptyCodeHash).Merge(destroyedOut(burnt, task.Version(), accounts.EmptyCodeHash))
 	writes, err := result.calcFees(task, state.NewVersionMap(nil), newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true})
 	require.NoError(t, err)
 	requireFeeCredit(t, writes, coinbase, 11)
