@@ -1149,6 +1149,27 @@ if [[ "$SOAK_RC" -eq 0 ]]; then
     fi
 fi
 
+# Phase 6: commitment verify. The disk-clean assertion reads the file set;
+# it says nothing about the records inside it, and an unwind that corrupts
+# the commitment trie leaves a partition that is still clean. Run it on
+# every leg, passing or failing: the next leg wipes the datadir, so this is
+# the only window in which the question can be asked at all.
+stage "Phase 6: commitment verify"
+COMMITMENT_VERIFY_LOG="/tmp/unwind-fresh-then-soak-commitment-verify-$(date -u +%Y-%m-%dT%H%M%S).log"
+# Verify reads the state files only, but a merge can unlink one mid-read,
+# so take the node down first. Nothing past this point needs it.
+cleanup_erigon
+if "$INTEGRATION_BIN" commitment verify --datadir="$DATADIR" >"$COMMITMENT_VERIFY_LOG" 2>&1; then
+    grep -E "\[commitment verify\] (ok|done)" "$COMMITMENT_VERIFY_LOG" | sed 's/^/  /' || true
+    echo "  commitment-verify: OK (log=$COMMITMENT_VERIFY_LOG)"
+else
+    echo "FAIL: commitment verify — records do not fold to the roots their own state stores (log=$COMMITMENT_VERIFY_LOG)"
+    tail -5 "$COMMITMENT_VERIFY_LOG" | sed 's/^/  /' || true
+    if [[ "$SOAK_RC" -eq 0 ]]; then
+        SOAK_RC=3
+    fi
+fi
+
 stage "Result"
 echo "soak rc=$SOAK_RC csv=$SOAK_OUT driver=$SOAK_DRIVER_LOG"
 exit "$SOAK_RC"
