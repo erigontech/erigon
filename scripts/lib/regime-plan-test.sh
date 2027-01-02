@@ -30,6 +30,23 @@ check "a missing regime 3 does not renumber the rest" \
 check "repeats=3 gives 15 slots" \
     "15" "$(regime_multiset 3 1 2 3 4 5 | wc -l | tr -d ' ')"
 
+echo "regime_repeats_multiset:"
+counts() { local seed="$1" max="$2" r; for r in 1 2 3 4 5; do
+    regime_repeats_multiset "$seed" "$max" 1 2 3 4 5 | grep -c "^$r\$"; done | tr '\n' ' ' | sed 's/ $//'; }
+check "same seed replays the same counts" "$(counts seed-r 5)" "$(counts seed-r 5)"
+[[ "$(counts seed-r 5)" != "$(counts seed-s 5)" ]] && echo "  ok   a different seed redraws the counts" || { echo "  FAIL seed-s matched seed-r"; fails=$((fails+1)); }
+# A regime drawn zero times is coverage silently lost, not a lighter leg.
+zero=$(for s in $(seq 1 200); do counts "z$s" 5; echo; done | tr ' ' '\n' | grep -c '^0$')
+check "no regime is ever drawn zero times" "0" "$zero"
+over=$(for s in $(seq 1 200); do counts "o$s" 5; echo; done | tr ' ' '\n' | grep -v '^$' | awk '$1>5' | wc -l | tr -d ' ')
+check "no regime exceeds the max" "0" "$over"
+check "max=1 degenerates to a single sweep" "1 1 1 1 1" "$(counts fixed 1)"
+# The point of a randomized max: a run long enough to meet its own rebuild
+# output repeatedly. A flat 2 can never produce three in a row.
+runs=$(for s in $(seq 1 200); do regime_repeats_multiset "q$s" 5 1 2 3 4 5 | regime_shuffle "q$s-ord" \
+    | tr '\n' ' ' | grep -oE '([2-5]) \1 \1'; done | wc -l | tr -d ' ')
+[[ "$runs" -gt 0 ]] && echo "  ok   three of a mode in a row is reachable ($runs over 200 seeds)" || { echo "  FAIL no run of three in 200 seeds"; fails=$((fails+1)); }
+
 echo "regime_shuffle:"
 a=$(regime_multiset 2 1 2 3 4 5 | regime_shuffle seed-x | tr '\n' ' ')
 b=$(regime_multiset 2 1 2 3 4 5 | regime_shuffle seed-x | tr '\n' ' ')

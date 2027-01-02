@@ -55,9 +55,13 @@ ITER="${ITER:-4}"
 # The subcommand fails loudly if regime 4 or 5 is unreachable — never
 # silently downgrades coverage. Regime 3 may be absent; the rest keep
 # their numbers. Set DEPTHS to override (CSV).
-# Slots each unwind regime gets per leg. 2 lets a regime meet the files its
-# own previous unwind rebuilt; 1 restores the single sweep.
-REGIME_REPEATS="${REGIME_REPEATS:-2}"
+# Slots each unwind regime gets per leg. Each regime draws its own count in
+# [1, REGIME_REPEATS_MAX], so a leg can stack one regime deep enough to meet
+# the files its own earlier unwinds rebuilt more than once — a flat count fixes
+# the longest reachable run in advance. Set REGIME_REPEATS to pin a flat count
+# instead (1 restores the single sweep); reproducers rely on that.
+REGIME_REPEATS_MAX="${REGIME_REPEATS_MAX:-5}"
+REGIME_REPEATS="${REGIME_REPEATS:-}"
 # Re-read the regime bands before each iteration instead of trusting the
 # plan drawn at leg start: merges and retires move them while the leg runs,
 # and a stale band mislabels the mode in the CSV.
@@ -702,10 +706,18 @@ if [[ -z "$DEPTHS" ]]; then
         echo "  regimes available: ${AVAIL_REGIMES[*]}"
         head_hex=$(eth_block_number)
         HEAD_NOW=$(hex_to_dec "$head_hex")
-        SHUFFLED=$(regime_multiset "$REGIME_REPEATS" "${AVAIL_REGIMES[@]}" \
-            | regime_shuffle "$RANDOM_SEED-order")
+        if [[ -n "$REGIME_REPEATS" ]]; then
+            SHUFFLED=$(regime_multiset "$REGIME_REPEATS" "${AVAIL_REGIMES[@]}" \
+                | regime_shuffle "$RANDOM_SEED-order")
+            _repeats_desc="repeats=$REGIME_REPEATS (flat)"
+        else
+            SHUFFLED=$(regime_repeats_multiset "$RANDOM_SEED" "$REGIME_REPEATS_MAX" "${AVAIL_REGIMES[@]}" \
+                | regime_shuffle "$RANDOM_SEED-order")
+            _repeats_desc="repeats<=$REGIME_REPEATS_MAX (per-regime draw:$(for _r in "${AVAIL_REGIMES[@]}"; do
+                printf ' %s=%s' "$_r" "$(grep -c "^$_r\$" <<< "$SHUFFLED")"; done))"
+        fi
         ITER=$(grep -c . <<< "$SHUFFLED")
-        echo "  regime repeats=$REGIME_REPEATS iters=$ITER order=$(tr '\n' ',' <<< "$SHUFFLED" | sed 's/,$//')"
+        echo "  regime $_repeats_desc iters=$ITER order=$(tr '\n' ',' <<< "$SHUFFLED" | sed 's/,$//')"
         DEPTHS=""
         _iter=0
         while read -r regime; do

@@ -21,6 +21,22 @@ regime_multiset() {
     done
 }
 
+# regime_repeats_multiset <seed> <max> <regime>... — like regime_multiset, but
+# each regime draws its own slot count in [1, max]. A flat count caps how far a
+# regime can follow itself, so the longest run a leg can reach is fixed in
+# advance; drawing it per regime lets some legs stack one regime deep enough to
+# meet its own rebuild output more than once. Never draws zero: a regime left
+# out is coverage lost, not a lighter leg.
+regime_repeats_multiset() {
+    local seed="$1" max="$2"
+    shift 2
+    local r n count
+    for r in "$@"; do
+        count=$(shuf -i "1-$max" -n 1 --random-source=<(_regime_rand_source "$seed-repeats-$r"))
+        for ((n = 0; n < count; n++)); do echo "$r"; done
+    done
+}
+
 # regime_classify <bands-file> <target> — the regime whose band holds the
 # target, or empty. A label asserted from a fixed depth goes stale when the
 # window it assumed moves, so callers name the mode from the measurement.
