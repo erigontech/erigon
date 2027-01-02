@@ -627,3 +627,31 @@ func ClosesThroughVarHolder() (*Service, error) {
 	}
 	return &Service{db: db}, nil
 }
+
+func ClosesAfterReversedNilCheck() (*Service, error) {
+	db, err := OpenDB()
+	if nil != err {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksPastReversedGuard() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if nil != err {
+			db.Close()
+		}
+	}()
+	if other := check(); other != nil {
+		return nil, other // want `db \(line \d+\) stays open when this error returns: close it first`
+	}
+	return &Service{db: db}, nil
+}

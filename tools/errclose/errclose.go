@@ -368,10 +368,14 @@ func (o *open) guardOf(d *ast.DeferStmt) (guard *types.Var) {
 		}
 		return contains(s.Cond, func(n ast.Node) bool {
 			c, ok := n.(*ast.BinaryExpr)
-			if !ok || c.Op != token.NEQ || !isNil(c.Y) || !isError(o.pass.TypesInfo.TypeOf(c.X)) {
+			if !ok || c.Op != token.NEQ {
 				return false
 			}
-			if v := rootVar(o.pass, c.X); !o.isNamedResult(v) {
+			x, y := nilLast(c)
+			if !isNil(y) || !isError(o.pass.TypesInfo.TypeOf(x)) {
+				return false
+			}
+			if v := rootVar(o.pass, x); !o.isNamedResult(v) {
 				guard = v
 			}
 			return true
@@ -401,11 +405,12 @@ func (o *open) valueWhenOpen(cond ast.Expr, errOfOpen bool) (value, known bool) 
 			}
 			return !decisive, xKnown && yKnown
 		case token.EQL, token.NEQ:
-			if types.ExprString(c.X) == o.expr && isNil(c.Y) {
+			x, y := nilLast(c)
+			if types.ExprString(x) == o.expr && isNil(y) {
 				return c.Op == token.NEQ, true
 			}
-			if isErr(c.X) {
-				return isNil(c.Y) == (c.Op == token.EQL), true
+			if isErr(x) {
+				return isNil(y) == (c.Op == token.EQL), true
 			}
 		}
 	case *ast.CallExpr:
@@ -413,6 +418,14 @@ func (o *open) valueWhenOpen(cond ast.Expr, errOfOpen bool) (value, known bool) 
 		return false, slices.ContainsFunc(c.Args, isErr)
 	}
 	return false, false
+}
+
+// nilLast returns the operands of c with nil second: nil != err reads as err != nil.
+func nilLast(c *ast.BinaryExpr) (x, y ast.Expr) {
+	if isNil(c.X) {
+		return c.Y, c.X
+	}
+	return c.X, c.Y
 }
 
 func isNil(e ast.Expr) bool {
