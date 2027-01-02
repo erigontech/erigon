@@ -108,6 +108,25 @@ func TestCR27618EqualFlushOverSeedOfARevivedAccount(t *testing.T) {
 	require.NotPanics(t, func() { flush(tx2, 2) })
 }
 
+func TestCR27618WipedCodeHashAfterBalanceChange(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xcc})
+	vm := NewVersionMap(nil)
+	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
+	ts := newNoMaterializeTx(vm, 3)
+	defer ts.Close()
+	hash, err := ts.GetCodeHash(addr)
+	require.NoError(t, err)
+	require.Equal(t, accounts.NilCodeHash, hash)
+
+	vm.WriteBalance(addr, Version{TxIndex: 2}, *uint256.NewInt(1), true)
+	fresh := newNoMaterializeTx(vm, 3)
+	defer fresh.Close()
+	hash, err = fresh.GetCodeHash(addr)
+	require.NoError(t, err)
+	require.Equal(t, accounts.EmptyCodeHash, hash)
+	require.Equal(t, VersionInvalid, validateReads(vm, ts, 3), "the first reader saw NilCodeHash, a fresh one sees EmptyCodeHash")
+}
+
 func TestCR27618SupersededBitSurvivesMark(t *testing.T) {
 	c := &WriteCell[uint64]{}
 	c.setState(0, FlagEstimate)

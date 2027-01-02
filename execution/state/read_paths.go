@@ -390,6 +390,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 					// Record the wiped zero anchored on the destruct so validation checks the
 					// destruct and a later revival of the field, not the stale pre-destruct floor.
 					hdr := ReadHeader{Source: MapRead, Version: sdVersion}
+					outcome := wipedFieldOutcome(s, addr)
 					switch path {
 					case StoragePath:
 						s.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{ReadHeader: hdr})
@@ -400,8 +401,20 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 						s.reads.SetNonce(addr, VersionedRead[uint64]{ReadHeader: hdr})
 					case CodeSizePath:
 						s.reads.SetCodeSize(addr, VersionedRead[int]{ReadHeader: hdr})
+					case CodeHashPath:
+						// A balance/nonce revival flips a wiped hash NilCodeHash->EmptyCodeHash
+						// with no hash write; wiped widens the dependency mask and drives the
+						// revival check in ValidateReadSet. Record the value actually read — empty
+						// when the account is already revived — so a re-run that sees the revival
+						// validates instead of looping.
+						hdr.wiped = true
+						val := accounts.NilCodeHash
+						if outcome == outcomeReturnEmpty {
+							val = accounts.EmptyCodeHash
+						}
+						s.reads.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{ReadHeader: hdr, Val: val})
 					}
-					r.outcome = wipedFieldOutcome(s, addr)
+					r.outcome = outcome
 					r.source = MapRead
 					r.version = sdVersion
 					return

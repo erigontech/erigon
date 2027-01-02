@@ -2745,6 +2745,25 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 	// authoritative basis for every path except storage, which needs the wipe-aware
 	// liveStorageValue reader.
 	validatePath := func(addr accounts.Address, path AccountPath, hdr ReadHeader) VersionValidity {
+		if hdr.wiped && path == CodeHashPath {
+			// A balance/nonce revival flips a wiped hash NilCodeHash->EmptyCodeHash with no hash
+			// write, so the version-only check cannot see it; compare the recorded value to the
+			// revived account's empty hash.
+			state, _, at, inc := vm.AccountLifecycleAt(addr, txIdx)
+			if state == LifecycleLive {
+				return VersionInvalid
+			}
+			if v := checkVersion(hdr.Version, Version{TxIndex: at, Incarnation: inc}); v != VersionValid {
+				return v
+			}
+			if (state == LifecycleRevived) != (rs.codeHash[addr].Val == accounts.EmptyCodeHash) {
+				return VersionInvalid
+			}
+			if hi, ok := vm.LatestTxIndex(addr, path, accounts.NilKey, txIdx-1); ok && hi > at {
+				return VersionInvalid
+			}
+			return VersionValid
+		}
 		if (hdr.Version.TxIndex == originIndex || hdr.Source == StorageRead && hdr.Version == UnknownVersion) && vm.hasNoCells(addr, path) {
 			return VersionValid
 		}
