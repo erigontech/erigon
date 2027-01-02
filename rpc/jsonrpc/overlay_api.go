@@ -557,6 +557,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 			// independently of transaction status, as receipt construction does.
 			txLogs := cur.GetLogs(cur.TxnIndex(), txn.Hash(), blockNum, header.Hash())
 			txLogs.Reindex(firstLogIndex)
+			txLogs.SetBlockTimestamp(header.Time)
 			return txLogs, nil
 		}()
 		if err != nil {
