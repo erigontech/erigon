@@ -1077,7 +1077,8 @@ func (f *ForkChoiceStore) parkedEnvelope(blockRoot common.Hash) (pending *cltype
 }
 
 // applyPendingEnvelope applies the copy parked for blockRoot once admitted by the per-root gate,
-// and returns the signed copy it applied or found persisted, with its origin.
+// and returns that copy and its origin once the message is stored. An index-only retry
+// with no parked copy returns the persisted envelope instead.
 func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool) {
 	if !f.enterPendingEnvelopeApply(ctx, blockRoot) {
 		if pending, local, ok := f.parkedEnvelope(blockRoot); ctx.Err() != nil && ok && pending != nil {
@@ -1129,7 +1130,7 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 			}
 		}
 		if err == nil {
-			receivedAt := f.pendingEnvelopeReceivedAt(pending, time.Now())
+			receivedAt := f.pendingEnvelopeReceivedAt(pending, time.Time{})
 			applied, err = f.applyEnvelope(ctx, pending, checkDataAvailability, true, commitmentsValidated, retryQueuedEnvelope, receivedAt)
 		}
 	}
@@ -1146,17 +1147,15 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 	if !applied && !completedByAnother {
 		return nil, false, false
 	}
-	completedSameEnvelope := applied
+	completedSameEnvelope, sameSignature := applied, applied
 	if completedByAnother {
 		persisted, err := f.forkGraph.ReadEnvelopeFromDisk(blockRoot)
 		if err != nil {
 			return nil, false, false
 		}
-		if persisted != nil && persisted.Message != nil {
-			persistedRoot, persistedErr := persisted.Message.HashSSZ()
-			pendingRoot, pendingErr := pending.Message.HashSSZ()
-			completedSameEnvelope = persistedErr == nil && pendingErr == nil && persistedRoot == pendingRoot
-		}
+		// Matching the message completes the retry. Only the exact signed copy earns arrival credit.
+		completedSameEnvelope = persisted != nil && persisted.Message.Equal(pending.Message)
+		sameSignature = completedSameEnvelope && persisted.Signature == pending.Signature
 	}
 	if local {
 		if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == pending {
@@ -1169,7 +1168,11 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 		return nil, false, false
 	}
 	if !local {
-		f.forgetPendingEnvelopeArrival(pending)
+		// An identical copy may have lowered the receipt time while NewPayload ran.
+		receivedAt := f.forgetPendingEnvelopeArrival(pending)
+		if sameSignature {
+			f.RecordKnownEnvelopeArrival(pending, receivedAt)
+		}
 	}
 	return pending, local, applied
 }

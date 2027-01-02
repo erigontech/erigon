@@ -123,6 +123,8 @@ func (g *persistedEnvelopeForkGraph) ReadEnvelopeFromDisk(common.Hash) (*cltypes
 }
 func (g *persistedEnvelopeForkGraph) IsBlockInvalid(common.Hash) bool          { return false }
 func (g *persistedEnvelopeForkGraph) IsPayloadUnavailable(common.Hash) bool    { return false }
+func (g *persistedEnvelopeForkGraph) ClearPayloadAccepted(common.Hash)         {}
+func (g *persistedEnvelopeForkGraph) MarkPayloadUnavailable(common.Hash)       {}
 func (g *persistedEnvelopeForkGraph) MarkPayloadAvailable(common.Hash)         {}
 func (g *persistedEnvelopeForkGraph) MarkPayloadAccepted(common.Hash, bool)    {}
 func (g *persistedEnvelopeForkGraph) PayloadAccepted(common.Hash) (bool, bool) { return false, false }
@@ -1058,10 +1060,18 @@ func TestCutOffBlockHidesGossipEnvelope(t *testing.T) {
 					Payload:         &cltypes.Eth1Block{BlockHash: root, ParentHash: v.graph.blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash},
 				}})
 			}
-			requireGossipEnvelope(t, v.store, childRoot, true)
-			requireGossipEnvelope(t, v.store, emptyChildRoot, true)
+			full, ok := v.store.GetGossipEnvelope(childRoot)
+			require.True(t, ok)
+			empty, ok := v.store.GetGossipEnvelope(emptyChildRoot)
+			require.True(t, ok)
 
 			tc.cutOff(v, parentRoot, childRoot)
+
+			deadline := time.Now()
+			v.store.RecordKnownEnvelopeArrival(full, deadline.Add(-time.Millisecond))
+			v.store.RecordKnownEnvelopeArrival(empty, deadline.Add(-time.Millisecond))
+			require.False(t, v.store.ExecutionPayloadReceivedBefore(childRoot, deadline))
+			require.True(t, v.store.ExecutionPayloadReceivedBefore(emptyChildRoot, deadline))
 
 			requireGossipEnvelope(t, v.store, childRoot, false)
 			requireGossipEnvelope(t, v.store, emptyChildRoot, true)
@@ -1074,8 +1084,8 @@ func TestRecordExecutionPayloadArrivalKeepsFirstArrival(t *testing.T) {
 	root := common.Hash{1}
 	first := time.Unix(1_700_000_000, 0)
 
-	f.RecordExecutionPayloadArrival(root, 10, first)
-	f.RecordExecutionPayloadArrival(root, 10, first.Add(time.Second))
+	f.recordExecutionPayloadArrival(root, 10, first)
+	f.recordExecutionPayloadArrival(root, 10, first.Add(time.Second))
 
 	require.True(t, f.ExecutionPayloadReceivedBefore(root, first.Add(time.Nanosecond)))
 }
@@ -1104,6 +1114,8 @@ func TestQueuePendingExecutionPayloadEnvelopeParksEnvelopeAndPreservesArrival(t 
 	}
 	receivedAt := time.Unix(1_700_000_000, 250_000_000)
 
+	later := *envelope
+	f.QueuePendingExecutionPayloadEnvelope(&later, receivedAt.Add(time.Second))
 	f.QueuePendingExecutionPayloadEnvelope(envelope, receivedAt)
 
 	root := envelope.Message.BeaconBlockRoot
@@ -6133,6 +6145,8 @@ func validBlobEnvelopeFixture(t testing.TB) (*clparams.BeaconChainConfig, *state
 	raw, err := types.MarshalTransactionsBinary(types.Transactions{txn})
 	require.NoError(t, err)
 	payload := envelope.Message.Payload
+	payload.GasLimit = txn.GasLimit
+	block.Block.Body.SignedExecutionPayloadBid.Message.GasLimit = payload.GasLimit
 	payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
 	payload.BlobGasUsed = misc.GetBlobGasUsed(1)
 	block.Block.Body.SignedExecutionPayloadBid.Message.BlobKzgCommitments.Append(commitment)
@@ -6400,4 +6414,381 @@ func TestHeadV2ReorgBackAfterPayloadArrival(t *testing.T) {
 		roots = append(roots, (<-events).Data.(*beaconevents.HeadV2Data).Data.Block)
 	}
 	require.Equal(t, []common.Hash{oldRoot, root, oldRoot}, roots, "head_v2 must announce a return to the old head after payload integration announced another head")
+}
+
+func TestQueuePendingExecutionPayloadEnvelopeAfterStorage(t *testing.T) {
+	_, _, _, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	graph := &countingEnvelopeReadForkGraph{}
+	graph.completed, graph.completedEnvelope = root, envelope
+	f := &ForkChoiceStore{forkGraph: graph}
+	deadline := time.Unix(1_700_000_000, 0)
+	early := deadline.Add(-time.Millisecond)
+	f.recordExecutionPayloadArrival(root, envelope.Message.Payload.SlotNumber, deadline)
+
+	f.QueuePendingExecutionPayloadEnvelope(envelope, time.Time{})
+	f.QueuePendingExecutionPayloadEnvelope(envelope, deadline.Add(time.Second))
+	require.Zero(t, graph.reads.Load())
+	other := *envelope
+	other.Signature[0] ^= 1
+	f.QueuePendingExecutionPayloadEnvelope(&other, early)
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+
+	f.QueuePendingExecutionPayloadEnvelope(envelope, early)
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, early))
+	require.False(t, f.HasPendingExecutionPayloadEnvelope(root))
+
+	// The import path parks while holding the write lock.
+	f.mu.Lock()
+	f.queuePendingEnvelopeWhileYieldingForkChoiceLock(envelope, queueMissingEnvelope, early.Add(-time.Millisecond))
+	f.mu.Unlock()
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, early))
+
+	var err error
+	f.payloadStatusByRoot, err = lru.New[common.Hash, execution_client.PayloadStatus](1)
+	require.NoError(t, err)
+	f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+	f.QueuePendingExecutionPayloadEnvelope(envelope, early.Add(-2*time.Millisecond))
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, early.Add(-time.Millisecond)))
+}
+
+func TestParkedEnvelopeArrival(t *testing.T) {
+	for _, tc := range []struct {
+		name                                       string
+		mismatch, differentMessage, evicted, local bool
+		invalidated                                bool
+	}{
+		{name: "same envelope"},
+		{name: "different message", differentMessage: true},
+		{name: "receipt evicted", evicted: true},
+		{name: "local copy", local: true},
+		{name: "different signature", mismatch: true},
+		{name: "invalidated after storage", invalidated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, envelope := validAdmissionCancellationFixture(t)
+			root := envelope.Message.BeaconBlockRoot
+			pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+			require.NoError(t, err)
+			graph := &pendingRetryForkGraph{}
+			f := &ForkChoiceStore{forkGraph: graph, pendingEnvelopes: pending}
+			deadline := time.Unix(1_700_000_000, 0)
+			f.QueuePendingExecutionPayloadEnvelope(envelope, deadline.Add(-time.Millisecond))
+			if tc.evicted {
+				f.forgetPendingEnvelopeArrival(envelope)
+			}
+			if tc.local {
+				pending.Remove(root)
+				f.pendingLocalSelfBuildEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+				require.NoError(t, err)
+				f.pendingLocalSelfBuildEnvelopes.Add(root, envelope)
+			}
+			stored := *envelope
+			if tc.differentMessage {
+				msg := *envelope.Message
+				msg.BuilderIndex++
+				stored.Message = &msg
+			}
+			if tc.mismatch {
+				stored.Signature[0] ^= 1
+			}
+			graph.completed, graph.completedEnvelope = root, &stored
+			f.recordExecutionPayloadArrival(root, envelope.Message.Payload.SlotNumber, deadline)
+			if tc.invalidated {
+				f.payloadStatusByRoot, err = lru.New[common.Hash, execution_client.PayloadStatus](1)
+				require.NoError(t, err)
+				f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+			}
+			f.ProcessPendingExecutionPayloadEnvelope(t.Context(), root, false)
+			require.False(t, f.HasPendingExecutionPayloadEnvelope(root))
+			require.Equal(t, !tc.mismatch && !tc.invalidated && !tc.differentMessage && !tc.evicted && !tc.local, f.ExecutionPayloadReceivedBefore(root, deadline))
+		})
+	}
+}
+
+func TestParkedEnvelopeEarlierReceiptDuringApply(t *testing.T) {
+	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	f, _ := newParkedReceiptStore(t, cfg, state, block, root)
+	deadline := time.Unix(1_700_000_000, 0)
+	f.QueuePendingExecutionPayloadEnvelope(envelope, deadline)
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	f.engine = engine
+	engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+			// Fork choice released the lock while waiting for the engine.
+			earlier := *envelope
+			f.QueuePendingExecutionPayloadEnvelope(&earlier, deadline.Add(-time.Millisecond))
+			return execution_client.PayloadStatusValidated, nil
+		})
+
+	f.applyPendingEnvelope(t.Context(), root, false)
+	stored, err := f.forkGraph.ReadEnvelopeFromDisk(root)
+	require.NoError(t, err)
+	require.True(t, stored.Equal(envelope))
+	require.False(t, f.pendingEnvelopes.Contains(root))
+	require.True(t, f.pendingEnvelopeReceivedAt(envelope, time.Time{}).IsZero())
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+}
+
+func TestStoredEnvelopeOverTransactionLimit(t *testing.T) {
+	for _, parked := range []bool{false, true} {
+		cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+		root := envelope.Message.BeaconBlockRoot
+		envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions([][]byte{{1}})
+		f, graph := newParkedReceiptStore(t, cfg, state, block, root)
+		deadline := time.Now()
+		require.ErrorContains(t, f.ValidateExecutionPayloadEnvelopeForGossip(envelope), "too many transactions")
+		if parked {
+			f.QueuePendingExecutionPayloadEnvelope(envelope, deadline.Add(-time.Millisecond))
+		}
+		require.NoError(t, graph.DumpEnvelopeOnDisk(root, envelope))
+		f.recordExecutionPayloadArrival(root, block.Block.Slot, deadline)
+		if parked {
+			f.ProcessPendingExecutionPayloadEnvelope(t.Context(), root, false)
+		} else {
+			f.QueuePendingExecutionPayloadEnvelope(envelope, deadline.Add(-time.Millisecond))
+		}
+		require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+	}
+}
+
+func newParkedReceiptStore(t *testing.T, cfg *clparams.BeaconChainConfig, state *state2.CachingBeaconState, block *cltypes.SignedBeaconBlock, root common.Hash) (*ForkChoiceStore, *persistedEnvelopeForkGraph) {
+	t.Helper()
+	f := newPayloadVoteTestStore(t, root, false, false)
+	graph := &persistedEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: state, block: block}}
+	f.beaconCfg, f.forkGraph = cfg, graph
+	var err error
+	f.pendingEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+	require.NoError(t, err)
+	f.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
+	f.finalizedCheckpoint.Store(solid.Checkpoint{})
+	return f, graph
+}
+
+func TestLiveImportCreditsParkedReceipt(t *testing.T) {
+	overLimit := func(block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+		raw, err := types.MarshalTransactionsBinary(types.Transactions{&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{1}}}})
+		require.NoError(t, err)
+		envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
+	}
+	for _, tc := range []struct {
+		name        string
+		change      func(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope)
+		engine      execution_client.PayloadStatus
+		wrongHash   bool
+		invalidated bool
+		wantErr     string
+		stored      bool
+		credited    bool
+	}{
+		{name: "valid", stored: true, credited: true},
+		{name: "valid with an execution client", engine: execution_client.PayloadStatusValidated, stored: true, credited: true},
+		{name: "wrong payload hash with an execution client", engine: execution_client.PayloadStatusInvalidated, wrongHash: true, wantErr: "invalid"},
+		{name: "wrong timestamp", change: func(_ *cltypes.SignedBeaconBlock, e *cltypes.SignedExecutionPayloadEnvelope) {
+			e.Message.Payload.Time++
+		}, wantErr: "invalid timestamp"},
+		{name: "too many transactions", change: overLimit, stored: true},
+		{name: "invalidated", invalidated: true, wantErr: "execution payload was invalidated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+			if tc.change != nil {
+				tc.change(block, envelope)
+				rebindAdmissionPayload(t, state, block, envelope)
+				resignAdmissionEnvelope(t, cfg, state, envelope)
+			}
+			if tc.wrongHash {
+				envelope.Message.Payload.StateRoot[0] ^= 1
+				resignAdmissionEnvelope(t, cfg, state, envelope)
+			}
+			root := envelope.Message.BeaconBlockRoot
+			f, graph := newParkedReceiptStore(t, cfg, state, block, root)
+			if tc.engine != 0 {
+				engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+				engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.engine, nil)
+				f.engine = engine
+			}
+			if tc.invalidated {
+				f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+			}
+			deadline := time.Now()
+			f.QueuePendingExecutionPayloadEnvelope(envelope, deadline.Add(-time.Millisecond))
+			copy := *envelope
+
+			err := f.OnExecutionPayloadAt(t.Context(), &copy, false, true, deadline)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.stored, graph.hasEnvelope)
+			require.Equal(t, tc.credited, f.ExecutionPayloadReceivedBefore(root, deadline))
+			require.Equal(t, tc.credited, f.ExecutionPayloadReceivedBefore(root, deadline.Add(time.Hour)), "a rejected receipt must not leave a later time either")
+		})
+	}
+}
+
+func TestSyncImportWithoutELCreditsParkedReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		parked, mismatch, retain bool
+	}{
+		{name: "same envelope", parked: true, retain: true},
+		{name: "different signature", parked: true, mismatch: true},
+		{name: "nothing parked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+			root := envelope.Message.BeaconBlockRoot
+			f, graph := newParkedReceiptStore(t, cfg, state, block, root)
+			deadline := time.Now()
+			if tc.parked {
+				parked := *envelope
+				if tc.mismatch {
+					parked.Signature[0] ^= 1
+				}
+				f.QueuePendingExecutionPayloadEnvelope(&parked, deadline.Add(-time.Millisecond))
+			}
+			require.NoError(t, f.OnExecutionPayload(t.Context(), envelope, false, false))
+			require.True(t, graph.hasEnvelope)
+			require.Equal(t, tc.retain, f.ExecutionPayloadReceivedBefore(root, deadline), "an attestation can precede the parked retry")
+			require.Equal(t, tc.retain, f.ExecutionPayloadReceivedBefore(root, deadline.Add(time.Hour)), "sync itself is no receipt")
+		})
+	}
+}
+
+type rejectedEnvelopeForkGraph struct{ dataAvailabilityForkGraph }
+
+func (rejectedEnvelopeForkGraph) IsEnvelopeRejected(common.Hash) bool { return true }
+
+func TestRecordKnownEnvelopeArrivalSkipsRejectedEnvelope(t *testing.T) {
+	cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	f, _ := newParkedReceiptStore(t, cfg, state, block, root)
+	graph := f.forkGraph
+	f.forkGraph = rejectedEnvelopeForkGraph{dataAvailabilityForkGraph{state: state, block: block}}
+	now := time.Now()
+	f.RecordKnownEnvelopeArrival(envelope, now)
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, now.Add(time.Second)))
+	f.forkGraph = graph
+	f.RecordKnownEnvelopeArrival(envelope, now)
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, now.Add(time.Second)))
+}
+
+func TestDeferredSyncReceipt(t *testing.T) {
+	for _, path := range []string{"sync", "retry", "later gossip"} {
+		t.Run(path, func(t *testing.T) {
+			cfg, state, block, env := validAdmissionCancellationFixture(t)
+			root := env.Message.BeaconBlockRoot
+			f, graph := newParkedReceiptStore(t, cfg, nil, block, root)
+			at := time.Now()
+			require.ErrorIs(t, f.OnExecutionPayloadAt(t.Context(), env, false, false, at), ErrExecutionPayloadEnvelopeStateUnavailable)
+			require.True(t, f.pendingEnvelopes.Contains(root))
+			graph.state = state
+			if path == "later gossip" {
+				f.QueuePendingExecutionPayloadEnvelope(env, at.Add(time.Millisecond))
+			}
+			if path == "retry" {
+				f.applyPendingEnvelope(t.Context(), root, false)
+			} else {
+				require.NoError(t, f.OnExecutionPayloadAt(t.Context(), env, false, false, at))
+			}
+			require.True(t, graph.hasEnvelope)
+			require.False(t, f.ExecutionPayloadReceivedBefore(root, at.Add(time.Millisecond)))
+			require.Equal(t, path == "later gossip", f.ExecutionPayloadReceivedBefore(root, at.Add(time.Hour)))
+		})
+	}
+}
+
+type receiptDuringReplayGraph struct {
+	*persistedEnvelopeForkGraph
+	onReplay func()
+}
+
+func (g receiptDuringReplayGraph) ReplayState(root common.Hash) (*state2.CachingBeaconState, error) {
+	g.onReplay()
+	return g.persistedEnvelopeForkGraph.ReplayState(root)
+}
+
+func TestPendingReplayBeforeColumns(t *testing.T) {
+	cfg, state, block, env := validBlobEnvelopeFixture(t)
+	root := env.Message.BeaconBlockRoot
+	f, graph := newParkedReceiptStore(t, cfg, state, block, root)
+	deadline := time.Now()
+	f.QueuePendingExecutionPayloadEnvelope(env, deadline)
+	f.forkGraph = receiptDuringReplayGraph{graph, func() { f.QueuePendingExecutionPayloadEnvelope(env, deadline.Add(-time.Millisecond)) }}
+	das := das_mock.NewMockPeerDas(gomock.NewController(t))
+	das.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(false, nil)
+	f.peerDas = das
+	f.applyPendingEnvelope(t.Context(), root, true)
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+}
+
+func TestLiveImportEarlierThanParked(t *testing.T) {
+	cfg, state, block, env := validAdmissionCancellationFixture(t)
+	root := env.Message.BeaconBlockRoot
+	f, _ := newParkedReceiptStore(t, cfg, state, block, root)
+	deadline := time.Now()
+	f.QueuePendingExecutionPayloadEnvelope(env, deadline)
+	require.NoError(t, f.OnExecutionPayloadAt(t.Context(), env, false, true, deadline.Add(-time.Millisecond)))
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+}
+
+func TestParkedEnvelopeWithInvalidParent(t *testing.T) {
+	cfg, state, block, env := validAdmissionCancellationFixture(t)
+	root := env.Message.BeaconBlockRoot
+	f, _ := newParkedReceiptStore(t, cfg, state, block, root)
+	deadline := time.Now()
+	f.QueuePendingExecutionPayloadEnvelope(env, deadline.Add(-time.Millisecond))
+	f.invalidatedExecutionPayloads.Store(env.Message.Payload.ParentHash, nil)
+	_ = f.OnExecutionPayloadAt(t.Context(), env, false, false, deadline)
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+}
+
+type receiptLockGraph struct {
+	*persistedEnvelopeForkGraph
+	check func()
+}
+
+func (g receiptLockGraph) IsEnvelopeRejected(root common.Hash) bool {
+	g.check()
+	return g.persistedEnvelopeForkGraph.IsEnvelopeRejected(root)
+}
+
+func TestValidatedReceiptRechecksUnderLock(t *testing.T) {
+	cfg, state, block, env := validAdmissionCancellationFixture(t)
+	root := env.Message.BeaconBlockRoot
+	f, graph := newParkedReceiptStore(t, cfg, state, block, root)
+	checked := false
+	f.forkGraph = receiptLockGraph{graph, func() {
+		checked = true
+		if f.mu.TryLock() {
+			f.mu.Unlock()
+			t.Error("validation must hold the fork-choice lock")
+		}
+	}}
+	deadline := time.Now()
+	done := make(chan struct{})
+	func() {
+		f.executionPayloadFirstSeenMu.Lock()
+		defer f.executionPayloadFirstSeenMu.Unlock()
+		go func() {
+			defer close(done)
+			f.RecordValidatedEnvelopeArrival(env, deadline)
+		}()
+		requireGoroutineBlockedIn(t, "RecordValidatedEnvelopeArrival", "recordExecutionPayloadArrival", "sync.Mutex.Lock")
+		if f.mu.TryLock() {
+			f.mu.Unlock()
+			t.Error("the receipt write must still hold the fork-choice lock")
+		}
+	}()
+	<-done
+	require.True(t, checked)
+	f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+	f.RecordValidatedEnvelopeArrival(env, deadline.Add(-time.Millisecond))
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline.Add(time.Millisecond)))
 }

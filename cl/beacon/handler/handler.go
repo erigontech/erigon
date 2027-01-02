@@ -473,9 +473,8 @@ func (a *ApiHandler) executionPayloadEnvelopeContentsRequired(key executionPaylo
 	return err == nil && envelopeRoot == retry.EnvelopeRoot
 }
 
-func (a *ApiHandler) executionPayloadEnvelopeBroadcastOnly(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
-	envelopeRoot, err := envelope.HashSSZ()
-	if err != nil || !a.executionPayloadEnvelopeBroadcasts.Contains(envelopeRoot) {
+func (a *ApiHandler) executionPayloadEnvelopeBroadcastOnly(key executionPayloadEnvelopeGossipKey, envelopeRoot [32]byte) bool {
+	if !a.executionPayloadEnvelopeBroadcasts.Contains(envelopeRoot) {
 		return false
 	}
 	a.executionPayloadEnvelopeRetryMu.Lock()

@@ -137,8 +137,13 @@ func newForwardSyncTipFixture(t *testing.T, slotsAfterTip uint64, tipInForkChoic
 
 func newForwardSyncTipFixtureWithBlob(t *testing.T, slotsAfterTip uint64, tipInForkChoice, withBlob bool) *forwardSyncTipFixture {
 	t.Helper()
+	return newForwardSyncTipFixtureWithBlobHash(t, slotsAfterTip, tipInForkChoice, withBlob, false)
+}
 
-	cfg, graph, tipRoot, successor, emptyChild, _ := newChainTipBatchFixtureWithBlob(t, execution_client.PayloadStatusValidated, false, withBlob)
+func newForwardSyncTipFixtureWithBlobHash(t *testing.T, slotsAfterTip uint64, tipInForkChoice, withBlob, mismatch bool) *forwardSyncTipFixture {
+	t.Helper()
+
+	cfg, graph, tipRoot, successor, emptyChild, _ := newChainTipBatchFixtureWithBlobHash(t, execution_client.PayloadStatusValidated, false, withBlob, mismatch)
 	tip := graph.parents[tipRoot]
 	envelope := graph.envelopes[tipRoot]
 	delete(graph.parents, tipRoot)
@@ -566,4 +571,19 @@ func TestStageLoopAfterGloasTipWithEmptyEpochs(t *testing.T) {
 
 func (*forwardSyncTipSentinel) RewardPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
 	return &sentinelproto.EmptyMessage{}, nil
+}
+
+func TestForwardSyncTipWithMismatchedBlobHashes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newForwardSyncTipFixtureWithBlobHash(t, 0, false, true, true)
+		f.cfg.executionClient.(*testExecutionEngine).supportInsertion = true
+		f.cfg.blockCollector = &gloasCollectorTest{}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		err := forwardSync(ctx, log.Root(), f.cfg, Args{})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, f.cfg.forkChoice.IsEnvelopeRejected(f.tipRoot))
+		require.False(t, f.cfg.forkChoice.HasEnvelope(f.tipRoot))
+		require.False(t, f.cfg.forkChoice.ExecutionPayloadReceivedBefore(f.tipRoot, time.Now()))
+	})
 }

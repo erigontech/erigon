@@ -494,3 +494,29 @@ func TestExecutionPayloadServiceSelfBuildSignerDoesNotShareQuotaWithBuilder(t *t
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Equal(t, int32(maxPendingEnvelopesPerSigner+1), impl.pending.count.Load())
 }
+
+func TestExecutionPayloadServiceSignerFillsWhileResolving(t *testing.T) {
+	s, _ := newPendingEnvelopeTestService(t)
+	root := common.Hash{1}
+	env := newTestSignedEnvelope(100, root, 1)
+	deadline := time.Now()
+	m := synced_data_mock.NewMockSyncedData(gomock.NewController(t))
+	s.syncedData = m
+	m.EXPECT().ViewHeadState(gomock.Any()).DoAndReturn(func(fn synced_data.ViewHeadStateFn) error {
+		for i := range maxPendingEnvelopesPerSigner {
+			r := common.Hash{byte(i + 1)}
+			copy := newTestSignedEnvelope(100, r, 1)
+			key, err := newPendingEnvelopeKey(r, copy)
+			require.NoError(t, err)
+			queued, err := s.queuePendingEnvelopeWithKey(key, copy, deadline, &envelopeSigner{index: 1})
+			require.NoError(t, err)
+			require.True(t, queued)
+		}
+		return fn(newTestEnvelopeHeadState())
+	})
+	early := deadline.Add(-time.Millisecond)
+	queued, err := s.queueSignedEnvelope(root, nil, env, early)
+	require.NoError(t, err)
+	require.False(t, queued)
+	require.Equal(t, early, s.earliestQueuedArrival(root, env, deadline))
+}

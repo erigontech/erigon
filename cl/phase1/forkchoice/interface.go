@@ -215,12 +215,17 @@ type ForkChoiceStorageWriter interface {
 	ForgetExecutionPayloadEnvelopeForGossip(common.Hash, uint64)
 	ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
 	QueuePendingExecutionPayloadEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
-	RecordExecutionPayloadArrival(blockRoot common.Hash, slot uint64, receivedAt time.Time)
+	// RecordValidatedEnvelopeArrival credits a validated copy unless already rejected or invalid.
+	RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
+	// RecordKnownEnvelopeArrival rechecks gossip transaction limits for a matching signed copy.
+	// Nonempty transactions require a locally available beacon block.
+	RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
 	// checkBlobData: run the data availability check; pass false only while holding every bid blob with KZG proofs verified here or received from this node's EL.
 	ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error
+	OnExecutionPayloadAt(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool, receivedAt time.Time) error
 	// ApplyLocalSelfBuildEnvelope skips BLS verification for envelopes produced by this
 	// node and calls NewPayload when an EL is configured. Received envelopes, including
-	// self-builds, go through OnExecutionPayload.
+	// self-builds, use OnExecutionPayloadAt. Only validatePayload imports supply a receipt.
 	ApplyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
 	// [New in Gloas:EIP7732] OnGossipPayloadAttestationMessage processes a PTC attestation message from gossip.
 	// ErrPayloadAttestationNotCurrentSlot means the message is valid gossip whose vote is not counted.

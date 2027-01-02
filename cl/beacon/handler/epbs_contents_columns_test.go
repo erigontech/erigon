@@ -50,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 type contentsEventKind string
@@ -161,12 +162,6 @@ func (d *dataAvailabilityForkchoice) ValidateExecutionPayloadEnvelopeForConsensu
 	return d.ForkChoiceStorageMock.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, checkBlobData)
 }
 
-func (d *dataAvailabilityForkchoice) ExecutionPayloadInvalidated(blockRoot, executionBlockHash common.Hash) bool {
-	d.f.invalidatedBlockRoot = blockRoot
-	d.f.invalidatedExecutionHash = executionBlockHash
-	return d.f.payloadInvalidated
-}
-
 func (d *dataAvailabilityForkchoice) ClaimExecutionPayloadEnvelopeForGossip(ctx context.Context, root common.Hash, builderIndex uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 	if d.f.onClaim != nil {
 		d.f.onClaim()
@@ -183,6 +178,11 @@ func forkDigestOfEpoch(epoch uint64) common.Bytes4 {
 // newEnvelopeContentsFixture returns a fixture whose block is at slot, or at the current slot when
 // slot is 0.
 func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envelopeContentsFixture {
+	t.Helper()
+	return newEnvelopeContentsFixtureWithTx(t, slot, blobCount, false)
+}
+
+func newEnvelopeContentsFixtureWithTx(t *testing.T, slot uint64, blobCount int, matchingTx bool) *envelopeContentsFixture {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	config := clparams.MainnetBeaconConfig
@@ -304,6 +304,18 @@ func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envel
 		bid.BlobKzgCommitments.Append(&commitment)
 		bundles[i] = bundleOf(b)
 	}
+	if matchingTx {
+		bid.GasLimit = 30_000_000
+		payload.GasLimit = bid.GasLimit
+		tx := &types.BlobTx{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21000, To: &common.Address{1}}}, BlobVersionedHashes: bid.VersionedHashes()}
+		raw, err := types.MarshalTransactionsBinary(types.Transactions{tx})
+		require.NoError(t, err)
+		payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
+		requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(cfg, executionRequests))
+		payload.BlockHash, err = payload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
+		require.NoError(t, err)
+		bid.BlockHash = payload.BlockHash
+	}
 	_, ok := handler.pendingBuilderPayloads.Add(slot, bid, &selfBuildPayload{Payload: payload, ExecutionRequests: executionRequests, BlobBundles: bundles})
 	require.True(t, ok)
 	f.root, err = block.Block.HashSSZ()
@@ -324,6 +336,11 @@ func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envel
 		}
 		fcu.Envelopes[f.root] = envelope
 		return nil
+	}
+	fcu.ExecutionPayloadInvalidatedFunc = func(blockRoot, executionBlockHash common.Hash) bool {
+		f.invalidatedBlockRoot = blockRoot
+		f.invalidatedExecutionHash = executionBlockHash
+		return f.payloadInvalidated
 	}
 	handler.forkchoiceStore = &dataAvailabilityForkchoice{ForkChoiceStorageMock: fcu, f: f}
 	return f

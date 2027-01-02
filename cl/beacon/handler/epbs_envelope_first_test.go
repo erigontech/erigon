@@ -704,8 +704,230 @@ func (r eofRecorder) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func TestPostEnvelopeReceiptBeforeValidation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newEnvelopeContentsFixture(t, 0, 2)
+		deadline := time.Now().Add(100 * time.Millisecond)
+		f.duringConsensusValidation = func() { time.Sleep(300 * time.Millisecond) }
+		f.forkchoice.OnExecutionPayloadAtFn = func(ctx context.Context, e *cltypes.SignedExecutionPayloadEnvelope, check, validate bool, at time.Time) error {
+			f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, at)
+			return f.forkchoice.OnExecutionPayload(ctx, e, check, validate)
+		}
+		response := f.postAllBlobs(false, "?broadcast_validation=consensus")
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		require.True(t, time.Now().After(deadline))
+		require.True(t, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+	})
+}
+
+func TestPostEnvelopeStoredArrival(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		claimErr  error
+		importErr error
+		mismatch  bool
+	}{
+		{name: "before claim", claimErr: forkchoice.ErrExecutionPayloadEnvelopeLookupRequired},
+		{name: "different signature before claim", claimErr: forkchoice.ErrExecutionPayloadEnvelopeLookupRequired, mismatch: true},
+		{name: "already seen", claimErr: forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen},
+		{name: "different signature already seen", claimErr: forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen, mismatch: true},
+		{name: "indices pending", importErr: forkchoice.ErrExecutionPayloadEnvelopeIndicesPending},
+		{name: "indices pending for another signature", importErr: forkchoice.ErrExecutionPayloadEnvelopeIndicesPending, mismatch: true},
+		{name: "stored during validation", importErr: forkchoice.ErrIgnore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeContentsFixture(t, 0, 2)
+				stored := f.signedEnvelope
+				if tc.mismatch {
+					stored = f.differentEnvelope()
+				}
+				deadline := time.Now().Add(time.Millisecond)
+				store := func() {
+					time.Sleep(2 * time.Millisecond)
+					f.forkchoice.SetEnvelope(f.root, stored)
+					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
+				}
+				want := http.StatusBadRequest
+				if tc.claimErr != nil {
+					f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+						store()
+						return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, tc.claimErr
+					}
+					if tc.mismatch && errors.Is(tc.claimErr, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
+						want = http.StatusServiceUnavailable
+					}
+				} else {
+					f.duringConsensusValidation = store
+					f.failImport(tc.importErr)
+				}
+				response := f.postAllBlobs(false, "?broadcast_validation=consensus")
+				require.Equal(t, want, response.Code, response.Body.String())
+				require.Equal(t, !tc.mismatch, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+			})
+		})
+	}
+}
+
+func newMatchingBlobFixture(t *testing.T, blobCount int) *envelopeContentsFixture {
+	t.Helper()
+	f := newEnvelopeContentsFixtureWithTx(t, 0, blobCount, true)
+	require.NoError(t, cltypes.ValidateExecutionPayloadEnvelopeCommitments(f.handler.beaconChainCfg, f.forkchoice.Blocks[f.root], f.signedEnvelope))
+	return f
+}
+
+func TestPostEnvelopeKnownCopyKeepsReceipt(t *testing.T) {
+	for _, mode := range []string{"consensus", "gossip"} {
+		for name, broadcast := range map[string]bool{"held from gossip": false, "broadcast": true} {
+			for _, tc := range []struct {
+				name                                      string
+				readFails, mismatch, invalidated, claimed bool
+			}{
+				{name: "already seen"},
+				{name: "claimed retry read fails", claimed: true},
+				{name: "stored copy unreadable", readFails: true},
+				{name: "different signature", mismatch: true},
+				{name: "different signature and stored copy unreadable", mismatch: true, readFails: true},
+				{name: "invalidated", invalidated: true},
+			} {
+				t.Run(mode+"/"+name+"/"+tc.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						f := newMatchingBlobFixture(t, 2)
+						if tc.readFails {
+							f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+								return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired
+							}
+							f.makePersistedReadFail()
+						} else {
+							f.markSeenThroughGossip()
+							if tc.claimed {
+								hash, err := f.signedEnvelope.HashSSZ()
+								require.NoError(t, err)
+								key := executionPayloadEnvelopeGossipKey{BeaconBlockRoot: f.root, BuilderIndex: f.signedEnvelope.Message.BuilderIndex}
+								f.handler.recordExecutionPayloadEnvelopeRetry(key, executionPayloadEnvelopeRetry{EnvelopeRoot: hash, GossipRequired: true})
+								f.makePersistedReadFail()
+							}
+						}
+						deadline := time.Now().Add(time.Millisecond)
+						f.onClaim = func() {
+							time.Sleep(2 * time.Millisecond)
+							known := f.signedEnvelope
+							if tc.mismatch {
+								known = f.differentEnvelope()
+							}
+							if broadcast {
+								root, err := known.HashSSZ()
+								require.NoError(t, err)
+								f.handler.executionPayloadEnvelopeBroadcasts.Add(root, struct{}{})
+							} else {
+								f.forkchoice.RecordGossipEnvelope(known)
+							}
+							f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
+							f.payloadInvalidated = tc.invalidated
+						}
+						resp := f.postAllBlobs(false, "?broadcast_validation="+mode)
+						want := http.StatusBadRequest
+						switch {
+						case tc.claimed:
+							want = http.StatusServiceUnavailable
+						case mode == "gossip" && broadcast && !tc.mismatch:
+							want = http.StatusAccepted
+						case tc.readFails:
+							want = http.StatusServiceUnavailable
+						}
+						require.Equal(t, want, resp.Code, resp.Body.String())
+						require.Equal(t, !tc.mismatch && !tc.invalidated, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestPublishedEnvelopeIsHeldUntilStored(t *testing.T) {
+	for name, bare := range map[string]bool{"contents": false, "bare envelope": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newEnvelopeContentsFixture(t, 0, 0)
+			if bare {
+				f.expirePendingLocal()
+			}
+			f.failImport(forkchoice.ErrPayloadValidationInterrupted)
+			f.failEnvelope = errors.New("injected envelope publish failure")
+			require.Equal(t, http.StatusInternalServerError, f.postAllBlobs(bare, "").Code)
+			_, held := f.forkchoice.GetGossipEnvelope(f.root)
+			require.False(t, held, "an unpublished envelope is not a gossip copy")
+
+			f.failEnvelope = nil
+			resp := f.postAllBlobs(bare, "")
+			require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
+			copy, _ := f.forkchoice.GetGossipEnvelope(f.root)
+			require.True(t, copy.Equal(f.signedEnvelope), "gossip must recognize a duplicate before storage")
+		})
+	}
+	t.Run("blob hashes differ from the bid", func(t *testing.T) {
+		f := newEnvelopeContentsFixture(t, 0, 2)
+		f.failImport(forkchoice.ErrPayloadValidationInterrupted)
+		require.Equal(t, http.StatusAccepted, f.postAllBlobs(false, "").Code)
+		_, held := f.forkchoice.GetGossipEnvelope(f.root)
+		require.False(t, held)
+		f.requireNoArrival()
+	})
+}
+
+func TestPostEnvelopeAlreadySeenSkipsLaterRead(t *testing.T) {
+	f := newEnvelopeContentsFixture(t, 0, 0)
+	f.markSeenThroughGossip()
+	f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now().Add(-time.Second))
+	f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		t.Error("later POST cannot improve the recorded time")
+		return nil, nil
+	}
+	require.Equal(t, http.StatusBadRequest, f.postAllBlobs(true, "?broadcast_validation=consensus").Code)
+}
+
+func TestPostBareEnvelopePendingIndices(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		legacy, mismatch, invalidated bool
+	}{
+		{name: "gossip"},
+		{name: "legacy", legacy: true},
+		{name: "different signature", mismatch: true},
+		{name: "invalidated", invalidated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newEnvelopeContentsFixture(t, 0, 2)
+				f.expirePendingLocal()
+				f.storeCustodyColumns()
+				stored := f.signedEnvelope
+				if tc.mismatch {
+					stored = f.differentEnvelope()
+				}
+				deadline := time.Now().Add(time.Millisecond)
+				f.wrapImport(func(context.Context, func() error) error {
+					time.Sleep(2 * time.Millisecond)
+					f.forkchoice.SetEnvelope(f.root, stored)
+					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
+					f.payloadInvalidated = tc.invalidated
+					return forkchoice.ErrExecutionPayloadEnvelopeIndicesPending
+				})
+				if tc.legacy {
+					// Pending indices must never be reported as a completed import.
+					require.Equal(t, http.StatusInternalServerError, f.postLegacy(t.Context()).Code)
+				} else {
+					response := f.postAllBlobs(true, "?broadcast_validation=gossip")
+					require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+					require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
+				}
+				require.Equal(t, !tc.mismatch && !tc.invalidated, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+			})
+		})
+	}
+}
+
 func TestPostEnvelopeContentsGossipModeRecordsDecodeTimeAsArrival(t *testing.T) {
-	f := newEnvelopeContentsFixture(t, 0, 1)
+	f := newMatchingBlobFixture(t, 1)
 	var bodyDone, gossipEntry, arrival time.Time
 	var arrivalRecorded, sampled bool
 	f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
@@ -1242,6 +1464,11 @@ func TestPostEnvelopeConsensusModeRetryPublishesFailedEnvelope(t *testing.T) {
 				require.Equal(t, tc.failColumn, retry.ContentsRequired)
 
 				f.failEnvelope, f.failPublish = nil, nil
+				f.markSeenThroughGossip()
+				f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+					require.True(t, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, time.Now().Add(time.Second)), "the stored retry must credit receipt before another validation")
+					return nil
+				}
 				second := f.postContents(t.Context(), body, query)
 
 				require.Equal(t, http.StatusOK, second.Code, second.Body.String())
@@ -1552,6 +1779,23 @@ func TestPostEnvelopeConsensusModeWithoutBlobDataReadsStoredColumns(t *testing.T
 
 	require.Equal(t, http.StatusOK, second.Code, second.Body.String())
 	require.True(t, f.consensusCheckBlobData)
+}
+
+func TestPostBareEnvelopeStoredDuringImport(t *testing.T) {
+	for _, invalidated := range []bool{false, true} {
+		f := newEnvelopeContentsFixture(t, 0, 2)
+		f.expirePendingLocal()
+		f.storeCustodyColumns()
+		f.wrapImport(func(context.Context, func() error) error {
+			f.forkchoice.SetEnvelope(f.root, f.signedEnvelope)
+			f.payloadInvalidated = invalidated
+			return forkchoice.ErrIgnore
+		})
+		response := f.postAllBlobs(true, "?broadcast_validation=gossip")
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		_, recorded := f.forkchoice.ExecutionPayloadReceivedAt[f.root]
+		require.Equal(t, !invalidated, recorded)
+	}
 }
 
 func TestPostEnvelopeWithoutBlobDataNotifiesArrival(t *testing.T) {
@@ -1938,4 +2182,15 @@ func TestPostEnvelopeContentsRepostNotAnsweredFromStateKeepsItsStatus(t *testing
 		require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
 		f.requireContentsRequiredRecord(false)
 	})
+}
+
+func TestBroadcastWithMismatchedBlobHashesGetsNoReceipt(t *testing.T) {
+	f := newEnvelopeContentsFixture(t, 0, 2)
+	f.markSeenThroughGossip()
+	h, err := f.signedEnvelope.HashSSZ()
+	require.NoError(t, err)
+	f.handler.executionPayloadEnvelopeBroadcasts.Add(h, struct{}{})
+	resp := f.postAllBlobs(false, "?broadcast_validation=gossip")
+	require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
+	require.False(t, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, time.Now().Add(time.Hour)))
 }

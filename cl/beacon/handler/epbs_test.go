@@ -1344,7 +1344,10 @@ func TestPostExecutionPayloadEnvelopePreservesConcurrentStoredDuplicateResponses
 	require.Equal(t, 2, badRequest)
 	require.Zero(t, unavailable)
 	require.Equal(t, int32(1), storeCalls.Load())
-	require.Equal(t, int32(1), reads.Load())
+	// Only the claimant and its one waiter may need a persisted lookup.
+	require.Positive(t, reads.Load())
+	require.LessOrEqual(t, reads.Load(), int32(2))
+	require.True(t, fcu.ExecutionPayloadReceivedBefore(envelope.Message.BeaconBlockRoot, time.Now().Add(time.Second)))
 	_, err = fcu.EnvelopeGossipAdmissions.TryClaim(envelope.Message.BeaconBlockRoot, envelope.Message.BuilderIndex)
 	require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
 }

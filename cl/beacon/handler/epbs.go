@@ -1139,6 +1139,17 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		BeaconBlockRoot: signedEnvelope.Message.BeaconBlockRoot,
 		BuilderIndex:    signedEnvelope.Message.BuilderIndex,
 	}
+	recordMatchingArrival := func(known *cltypes.SignedExecutionPayloadEnvelope) bool {
+		if !known.Equal(signedEnvelope) {
+			return false
+		}
+		a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
+		return true
+	}
+	recordPublished := func() bool {
+		block, ok := a.forkchoiceStore.GetBlock(gossipKey.BeaconBlockRoot)
+		return ok && block != nil && forkchoice.HoldGossipEnvelope(a.forkchoiceStore, block, signedEnvelope)
+	}
 	claimed := err == nil
 	retry := executionPayloadEnvelopeRetry{}
 	retrying := false
@@ -1148,33 +1159,47 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			lookupRequired := errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired)
 			// The anchor envelope is stored at checkpoint sync without data availability, the state transition or a broadcast by this node.
 			answerFromState := gossipWithContents && signedEnvelope.Message.BeaconBlockRoot != a.forkchoiceStore.AnchorRoot()
-			var persisted *cltypes.SignedExecutionPayloadEnvelope
-			if lookupRequired {
-				persisted = a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)
+			requestRoot, hashErr := signedEnvelope.HashSSZ()
+			if hashErr != nil {
+				beaconhttp.NewEndpointError(http.StatusBadRequest, hashErr).WriteTo(w)
+				return
 			}
-			if lookupRequired && !signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope) {
-				if answerFromState && a.executionPayloadEnvelopeBroadcastOnly(gossipKey, signedEnvelope) {
+			// A copy validated for gossip counts for timing, but cannot prove persistence.
+			recordGossipArrival := func() {
+				held, _ := a.forkchoiceStore.GetGossipEnvelope(gossipKey.BeaconBlockRoot)
+				if !recordMatchingArrival(held) && a.executionPayloadEnvelopeBroadcasts.Contains(requestRoot) && recordPublished() {
+					a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
+				}
+			}
+			matched := false
+			if lookupRequired {
+				matched = recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
+			}
+			if lookupRequired && !matched {
+				recordGossipArrival()
+				if answerFromState && a.executionPayloadEnvelopeBroadcastOnly(gossipKey, requestRoot) {
 					w.WriteHeader(http.StatusAccepted)
 					return
 				}
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
 				return
 			}
-			requestRoot, hashErr := signedEnvelope.HashSSZ()
-			if hashErr != nil {
-				beaconhttp.NewEndpointError(http.StatusBadRequest, hashErr).WriteTo(w)
-				return
-			}
 			retry, retrying, retryClaimed = a.claimExecutionPayloadEnvelopeRetry(gossipKey, requestRoot)
+			// A plain AlreadySeen can also race a store. Do not clear admission on a miss.
+			// Only read for timing if this request can improve the stored receipt.
+			if !matched && !retryClaimed &&
+				(answerFromState || !a.forkchoiceStore.ExecutionPayloadReceivedBefore(gossipKey.BeaconBlockRoot, receivedAt)) {
+				matched = recordMatchingArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
+				if !matched {
+					recordGossipArrival()
+				}
+			}
 			if !retrying {
 				if answerFromState {
-					if !lookupRequired {
-						persisted = a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot)
-					}
 					// Fork choice keeps the persisted envelope of a payload that it marks invalid.
 					payloadStatus, known := a.forkchoiceStore.GetRecentExecutionPayloadStatusByRoot(gossipKey.BeaconBlockRoot)
 					invalidated := known && payloadStatus == execution_client.PayloadStatusInvalidated
-					if !invalidated && signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope) {
+					if !invalidated && matched {
 						w.WriteHeader(http.StatusOK)
 						return
 					}
@@ -1191,12 +1216,10 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				return
 			}
 			defer a.finishExecutionPayloadEnvelopeRetry(gossipKey)
-			if !lookupRequired {
-				persisted = a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)
-				if !signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope) {
-					beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
-					return
-				}
+			if !lookupRequired && !recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)) {
+				recordGossipArrival()
+				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
+				return
 			}
 		} else {
 			status := http.StatusBadRequest
@@ -1295,7 +1318,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
-		a.forkchoiceStore.RecordExecutionPayloadArrival(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.SlotNumber, receivedAt)
+		if recordPublished() {
+			a.forkchoiceStore.RecordValidatedEnvelopeArrival(signedEnvelope, receivedAt)
+		}
 		if envelopeRoot, err := signedEnvelope.HashSSZ(); err == nil {
 			a.executionPayloadEnvelopeBroadcasts.Add(envelopeRoot, struct{}{})
 		}
@@ -1341,7 +1366,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	// Set when the EL verdict is pending, or when fork choice ignored an envelope that this request already
 	// published. The claim is then not marked as seen.
 	integrationPending := false
-	if err := a.processExecutionPayloadEnvelope(workCtx, signedEnvelope); err != nil {
+	if err := a.processExecutionPayloadEnvelope(workCtx, signedEnvelope, receivedAt); err != nil {
 		switch {
 		case validation != BlockPublishingValidationGossip &&
 			a.forkchoiceStore.ExecutionPayloadInvalidated(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.BlockHash):
@@ -1349,6 +1374,8 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			// the import returned: an ignored or interrupted import does not recheck it.
 			beaconhttp.NewEndpointError(http.StatusBadRequest, errExecutionPayloadInvalidated).WriteTo(w)
 			return
+		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending):
+			recordMatchingArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
 		case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed):
 			persistenceErr = err
 		case errors.Is(err, forkchoice.ErrPayloadValidationInterrupted), errors.Is(err, forkchoice.ErrNewPayloadNoStatus):
@@ -1361,7 +1388,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		case canonical && validation != BlockPublishingValidationGossip &&
-			!(errors.Is(err, forkchoice.ErrIgnore) && (retrying || contentsRequired)):
+			!errors.Is(err, forkchoice.ErrIgnore):
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -1370,7 +1397,13 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			gossipValidated = true
 		case !integrationPending && errors.Is(err, forkchoice.ErrIgnore):
 			persisted := a.persistedExecutionPayloadEnvelope(signedEnvelope.Message.BeaconBlockRoot)
-			if !signedExecutionPayloadEnvelopesEqual(persisted, signedEnvelope) {
+			// Preserve an earlier receipt even if the consensus claim is rejected.
+			sameEnvelope := recordMatchingArrival(persisted)
+			if canonical && validation != BlockPublishingValidationGossip && !retrying && !contentsRequired {
+				beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+				return
+			}
+			if !sameEnvelope {
 				if canonical && !envelopeFirst {
 					beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
 					return
@@ -1466,6 +1499,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
+		recordPublished()
 	}
 	switch {
 	case contentsIntegrationFailed:
@@ -1504,15 +1538,6 @@ func (a *ApiHandler) readExecutionPayloadEnvelopeForAdmissionRetry(key execution
 		a.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(key.BeaconBlockRoot, key.BuilderIndex)
 	}
 	return persisted
-}
-
-func signedExecutionPayloadEnvelopesEqual(left, right *cltypes.SignedExecutionPayloadEnvelope) bool {
-	if left == nil || right == nil {
-		return false
-	}
-	leftSSZ, leftErr := left.EncodeSSZ(nil)
-	rightSSZ, rightErr := right.EncodeSSZ(nil)
-	return leftErr == nil && rightErr == nil && bytes.Equal(leftSSZ, rightSSZ)
 }
 
 func (a *ApiHandler) emitFullHeadV2(block *cltypes.SignedBeaconBlock, blockRoot common.Hash) {
@@ -1771,10 +1796,10 @@ func (a *ApiHandler) publishEnvelopeColumns(ctx context.Context, forkDigest comm
 	return fmt.Errorf("%w: %v: %w", errExecutionPayloadColumnPublish, failed, firstErr)
 }
 
-func (a *ApiHandler) processExecutionPayloadEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
+func (a *ApiHandler) processExecutionPayloadEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {
 	finishBlockWork := a.payloadPreparationGate.beginBlockWork()
 	defer finishBlockWork()
-	return a.forkchoiceStore.OnExecutionPayload(ctx, signedEnvelope, true, true)
+	return a.forkchoiceStore.OnExecutionPayloadAt(ctx, signedEnvelope, true, true, receivedAt)
 }
 
 // ---- Execution Payload Bid ----

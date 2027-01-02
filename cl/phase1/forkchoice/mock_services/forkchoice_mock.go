@@ -115,6 +115,7 @@ type ForkChoiceStorageMock struct {
 	executionPayloadMu                                 sync.RWMutex
 	HasEnvelopeFunc                                    func(common.Hash) bool
 	IsEnvelopeRejectedFunc                             func(common.Hash) bool
+	ExecutionPayloadInvalidatedFunc                    func(common.Hash, common.Hash) bool
 	ProcessedPayloads                                  map[common.Hash]struct{}
 	InvalidBlocks                                      map[common.Hash]struct{}
 	ExecutionPayloadReceivedAt                         map[common.Hash]time.Time
@@ -655,13 +656,24 @@ func (f *ForkChoiceStorageMock) QueuePendingExecutionPayloadEnvelope(envelope *c
 	f.PendingEnvelopeRoots[envelope.Message.BeaconBlockRoot] = struct{}{}
 }
 
+func (f *ForkChoiceStorageMock) RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	f.RecordKnownEnvelopeArrival(signed, receivedAt)
+}
+
+func (f *ForkChoiceStorageMock) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	root := signed.Message.BeaconBlockRoot
+	if !f.IsEnvelopeRejected(root) && !f.ExecutionPayloadInvalidated(root, signed.Message.Payload.BlockHash) {
+		f.RecordExecutionPayloadArrival(root, signed.Message.Payload.SlotNumber, receivedAt)
+	}
+}
+
 func (f *ForkChoiceStorageMock) RecordExecutionPayloadArrival(blockRoot common.Hash, _ uint64, receivedAt time.Time) {
 	f.executionPayloadMu.Lock()
 	defer f.executionPayloadMu.Unlock()
 	if f.ExecutionPayloadReceivedAt == nil {
 		f.ExecutionPayloadReceivedAt = make(map[common.Hash]time.Time)
 	}
-	if _, ok := f.ExecutionPayloadReceivedAt[blockRoot]; !ok {
+	if first, ok := f.ExecutionPayloadReceivedAt[blockRoot]; !ok || receivedAt.Before(first) {
 		f.ExecutionPayloadReceivedAt[blockRoot] = receivedAt
 	}
 }
@@ -729,8 +741,8 @@ func (f *ForkChoiceStorageMock) ValidateExecutionPayloadEnvelopeForConsensus(_ c
 	return f.ValidateExecutionPayloadEnvelopeForConsensusErr
 }
 
-func (f *ForkChoiceStorageMock) ExecutionPayloadInvalidated(common.Hash, common.Hash) bool {
-	return false
+func (f *ForkChoiceStorageMock) ExecutionPayloadInvalidated(blockRoot, executionBlockHash common.Hash) bool {
+	return f.ExecutionPayloadInvalidatedFunc != nil && f.ExecutionPayloadInvalidatedFunc(blockRoot, executionBlockHash)
 }
 
 func (f *ForkChoiceStorageMock) ApplyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {

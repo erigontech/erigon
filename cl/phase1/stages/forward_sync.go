@@ -172,15 +172,7 @@ func processDownloadedGloasEnvelope(ctx context.Context, logger log.Logger, stor
 
 func persistedEnvelopeMatches(store forkchoice.ForkChoiceStorage, root common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
 	persisted, err := store.ReadEnvelopeFromDisk(root)
-	if err != nil || persisted == nil || envelope == nil {
-		return false
-	}
-	persistedRoot, err := persisted.HashSSZ()
-	if err != nil {
-		return false
-	}
-	envelopeRoot, err := envelope.HashSSZ()
-	return err == nil && persistedRoot == envelopeRoot
+	return err == nil && persisted.Equal(envelope)
 }
 
 func shouldValidateForwardSyncPayload(cfg *Cfg, shouldInsert bool) bool {
@@ -384,7 +376,9 @@ func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) er
 			logger.Debug("[Caplin] forward sync: tip envelope failed validation", "slot", tip.Block.Slot, "root", root, "err", err)
 			return false, err
 		}
-		cfg.forkChoice.RecordExecutionPayloadArrival(root, tip.Block.Slot, receivedAt)
+		if forkchoice.HoldGossipEnvelope(cfg.forkChoice, tip, envelope) {
+			cfg.forkChoice.RecordValidatedEnvelopeArrival(envelope, receivedAt)
+		}
 		err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, tip.Block, root, envelope, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), true)
 		if errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
 			logger.Debug("[Caplin] forward sync: tip envelope waits for its column data", "slot", tip.Block.Slot, "root", root)
