@@ -2712,6 +2712,21 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	delete(p.byHash, hashStr)
 	p.deletedTxns = append(p.deletedTxns, mt)
 	p.all.delete(mt, reason, p.logger)
+	if mt.subPool&IsLocal != 0 {
+		p.all.descendBelow(mt.TxnSlot.SenderID, nil, func(remaining *metaTxn) bool {
+			if remaining.keyedNonce {
+				return true
+			}
+			if remaining.subPool&IsLocal != 0 {
+				return false
+			}
+			if remaining.precedesLocal {
+				remaining.precedesLocal = false
+				p.updateInSubPool(remaining)
+			}
+			return true
+		})
+	}
 	p.discardReasonsLRU.Add(hashStr, reason)
 	if mt.TxnSlot.HasBlobs() {
 		blobHashes := mt.TxnSlot.GetBlobHashes()
@@ -3178,6 +3193,19 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 	for i, mt := range toDel {
 		p.discardLocked(mt, toDelReasons[i])
 	}
+
+	precedesLocal := false
+	p.all.descendBelow(senderID, nil, func(mt *metaTxn) bool {
+		if mt.keyedNonce {
+			return true
+		}
+		if mt.precedesLocal != precedesLocal {
+			mt.precedesLocal = precedesLocal
+			p.updateInSubPool(mt)
+		}
+		precedesLocal = precedesLocal || mt.subPool&IsLocal != 0
+		return true
+	})
 
 	p.logger.Trace("[txpool] onSenderStateChange", "sender", senderID, "count", p.all.count(senderID), "pending", p.pending.Len(), "baseFee", p.baseFee.Len(), "queued", p.queued.Len())
 }
