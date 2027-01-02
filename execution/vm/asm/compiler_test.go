@@ -20,6 +20,7 @@
 package asm
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -147,15 +148,21 @@ func TestCompilerRejectsUnknownCharacter(t *testing.T) {
 func TestCompilerKeepsErrorOfEarlierLine(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
-		src, first string
+		src  string
+		errs []string
 	}{
-		{"foo\n#\n", "0 syntax error: unexpected foo, expected opcode"},
-		{"push\n#\n", "0 syntax error: unexpected \n, expected number, string or label"},
+		{"foo\n#\n", []string{"0 syntax error: unexpected foo, expected opcode", "0 syntax error: unexpected end of line, expected new line", "1 syntax error: unexpected #, expected label definition or element"}},
+		{"push\n#\n", []string{"0 syntax error: unexpected \n, expected number, string or label", "1 syntax error: unexpected #, expected label definition or element"}},
 	} {
 		c := NewCompiler(false)
 		c.Feed(Lex([]byte(test.src), false))
-		if _, errs := c.Compile(); len(errs) == 0 || errs[0].Error() != test.first {
-			t.Errorf("%q: got errors %q, want the first to be %q", test.src, errs, test.first)
+		_, errs := c.Compile()
+		var got []string
+		for _, err := range errs {
+			got = append(got, err.Error())
+		}
+		if !slices.Equal(got, test.errs) {
+			t.Errorf("%q: got errors %q, want %q", test.src, got, test.errs)
 		}
 	}
 }
