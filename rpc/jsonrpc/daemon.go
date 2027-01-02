@@ -38,6 +38,7 @@ func NewBaseApiConfig(cfg *httpcfg.HttpCfg) *rpccfg.BaseApiConfig {
 		Dirs:              cfg.Dirs,
 		BlockRangeLimit:   cfg.BlockRangeLimit,
 		GetLogsMaxResults: cfg.GetLogsMaxResults,
+		GetLogsMaxBytes:   cfg.GetLogsMaxBytes,
 		LogQueryLimit:     cfg.LogQueryLimit,
 	}
 }
