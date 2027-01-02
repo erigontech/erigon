@@ -131,9 +131,13 @@ func forkTierFor(chainRules *chain.Rules) forkTier {
 	}
 }
 
+func activeSet(chainRules *chain.Rules) *mergedPrecompileSet {
+	return &resolveChainSets(rulesChainID(chainRules))[forkTierFor(chainRules)]
+}
+
 // Precompiles returns the precompiles active under chainRules.
 func Precompiles(chainRules *chain.Rules) PrecompiledContracts {
-	return forkSets[forkTierFor(chainRules)].contracts
+	return activeSet(chainRules).contracts
 }
 
 // PrecompiledContractsHomestead contains the default set of pre-compiled Ethereum
@@ -283,7 +287,7 @@ func init() {
 // ActivePrecompiles returns the addresses of the precompiles enabled with the
 // current configuration.
 func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
-	return forkSets[forkTierFor(rules)].addresses
+	return activeSet(rules).addresses
 }
 
 // RunPrecompiledContract charges the input-dependent gas, runs the precompile,

@@ -16,10 +16,26 @@
 
 package vm
 
-import "github.com/erigontech/erigon/execution/tracing"
+import (
+	"maps"
+
+	"github.com/holiman/uint256"
+
+	"github.com/erigontech/erigon/execution/tracing"
+)
 
 func MemoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) {
 	return memoryGasCost(callContext, newMemSize)
+}
+
+func UnregisterPrecompiles(chainID *uint256.Int) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	if _, exists := chainSetsSnapshot()[*chainID]; exists {
+		next := maps.Clone(chainSetsSnapshot())
+		delete(next, *chainID)
+		chainSets.Store(&next)
+	}
 }
 
 func KeepsFastPath(tracer *tracing.Hooks) bool { return keepsFastPath(tracer) }
