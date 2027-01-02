@@ -45,8 +45,8 @@ precedence, never invent its own).
   - **P2a — computed-BAL hash.** `hash(computedBAL) == header.BlockAccessListHash`
     (`bal.Process`). Catches divergences on `TxOut`-rebuilt paths (balance / nonce / storage).
   - **P2b — seed-resolved divergence (seed violation).** For paths whose computed BAL resolves from
-    the immutable BAL **seed** (code / codeHash / selfDestruct — R16), the computed hash is blind to
-    a divergence, because the seed *is* the provided value. Execution's authoritative (Done) write
+    the immutable BAL **seed** (code / codeHash — R16; no selfDestruct cell is ever seeded), the
+    computed hash is blind to a divergence, because the seed *is* the provided value. Execution's authoritative (Done) write
     diverging from the seed is recorded as a seed violation (`markSeedViolation`) and surfaced here.
     This is the only check that sees a `wrong_code_value`-class divergence. A write whose value
     diverges from the seed reaches its authoritative (Done) state by one of two routes: the finalize

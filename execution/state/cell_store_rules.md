@@ -48,7 +48,8 @@ by a write-side test.
   reader (a write), else the `account` baseline (a read @ origin).
 - **R5 — a read records the source that served it**, and nothing about other
   sources: a cell read records (field-path, tx-version); an `account` read records
-  (account, origin). The recorded source — not a flag — is the discriminator.
+  (account, origin). The discriminator is not the old `fromRecord` *cell* flag (removed);
+  it is the recorded source, carried on the read header as the `recordServed` bool.
 - **R6 — creation is a flag-write, not an `account`-write.** A created account has
   `createContract = true` (write) + value cells for what it sets; `account` stays
   the DB baseline (absent). Its unset fields resolve to the baseline — absent,
@@ -148,10 +149,10 @@ So the resolution splits into two requirements:
   (balance/nonce/code-hash) resolves from an in-block **creation** that sits above its floor cell — the
   creation reset the account, so the field is the created record's, versioned at the creation. The
   frontier normally hides a superseded cell, but a BAL seed cell is Done and immutable (R16), so the
-  frontier cannot hide it; the creation can still share the seed's tx at a higher incarnation. So the
-  supersede test is a **full-version** comparison (tx **and** incarnation), not the tx-only one storage
-  uses — a seed field cell below a same-tx creation must still resolve from the creation, not the seed,
-  or the recorded version binds to an immutable cell the validator can never see move.)*
+  frontier cannot hide it. The supersede test (`createSupersedesField`, called for nonce and code-hash)
+  is a **tx-index** comparison — a field cell at a tx strictly below the creation resolves from the
+  creation, not from the seed, so the recorded version does not bind to an immutable cell the validator
+  can never see move.)*
 - **R4b — value is a reader/view concern.** The *value* at a version is a separate lookup: for a cell,
   the cell payload (R8 binds it to the version); for `origin`, the committed base (R1: immutable, so
   it can never change the version). It is consulted by readers and by value-only views (fee/commitment
@@ -261,11 +262,11 @@ field read records the source that served it (R5) and validates by that source (
 - (a) emit field cells, delete the record-as-source — **infeasible**, breaks BAL. Ruled out.
 - (b) consolidate `fromRecord` behind the store's `Resolve`/`Validate` methods, keeping the
   bool — safe, meets the governance goal.
-- (c) **chosen and landed** — consolidate **and** replace the `fromRecord` bool with
-  validation against the recorded source (what R5 already specifies: "the recorded source — not
-  a flag — is the discriminator"). Realised as `recordOverride`: the cell-less field is served
-  from the `ValuesPath` record and re-validated against it at the recorded version. Removes the
-  flag and makes the discriminator principled, with no write-side
+- (c) **chosen and landed** — consolidate **and** replace the `fromRecord` cell flag with
+  validation against the recorded source (what R5 specifies). Realised as `recordOverride`: the
+  cell-less field is served from the `ValuesPath` record and re-validated against it at the recorded
+  version, with the read-header `recordServed` bool as the discriminator. Removes the cell flag and
+  makes the discriminator principled, with no write-side
   change and no BAL risk.
 
 The characterization anchors (created-account + materialized-record) and the Lean model stand
@@ -430,9 +431,11 @@ tests only for genuine gaps. Representative existing coverage per rule:
   re-execution takes a new incarnation, and a new incarnation **retracts every prior write of that
   txIdx** — a read resolves only cells at the txIdx's current incarnation, so a field the re-run no
   longer writes falls through the version chain to the access-list **seed** (a single origin-level
-  write) or base. This FORBIDS: `DropWrite`/`deleteCell` (deleting a dropped write's cell — a
-  mutation lock-free floor readers race) and `resetToSeed` (re-injecting a BAL-derived value
-  mid-flight — coupling the access list into resolution). Both are unnecessary once the read gates
+  write) or base. This FORBIDS the reader-side-mutation patterns named throughout this file —
+  `DropWrite`/`deleteCell`/`resetToSeed`/`markReadersDirty` are **not functions in the code**;
+  they name the shapes the append-only rule rules out: `DropWrite`/`deleteCell` (deleting a
+  dropped write's cell — a mutation lock-free floor readers race) and `resetToSeed` (re-injecting
+  a BAL-derived value mid-flight — coupling the access list into resolution). Both are unnecessary once the read gates
   on the current incarnation: a dropped write resolves to the access-list seed because the seed is
   a resolvable origin cell, not a splice. Formal: `spec/cellstore/CellStore.lean`
   `AppendOnly.dropped_write_resolves_to_seed` + `no_gate_reads_stale` (the gate is load-bearing) +
