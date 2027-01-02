@@ -1024,6 +1024,22 @@ func TestMemStore_DeleteCurrentAfterDelete(t *testing.T) {
 	}
 }
 
+// newStoreBatch returns a batch of the given kind over an empty Go store.
+func newStoreBatch(t *testing.T, kind string) *MemoryMutation {
+	t.Helper()
+	var batch *MemoryMutation
+	var err error
+	if kind == "mdbx" {
+		batch, err = NewMemoryBatchMDBX(nil, t.TempDir(), log.New())
+	} else {
+		batch, err = NewMemoryBatch(nil)
+	}
+	require.NoError(t, err)
+	t.Cleanup(batch.Close)
+	batch.readTx = newMemStore()
+	return batch
+}
+
 // failingCursor returns the error shape of the MDBX cursors and leaves the wrapped cursor in place.
 type failingCursor struct {
 	kv.RwCursorDupSort
@@ -1055,13 +1071,7 @@ func TestDeleteCurrentAfterCursorError(t *testing.T) {
 		for _, failing := range []string{"cleared", "memory layer", "backing layer"} {
 			for name, move := range moves {
 				t.Run(kind+"/"+failing+"/"+name, func(t *testing.T) {
-					batch, err := NewMemoryBatch(nil)
-					if kind == "mdbx" {
-						batch, err = NewMemoryBatchMDBX(nil, t.TempDir(), log.New())
-					}
-					require.NoError(t, err)
-					defer batch.Close()
-					batch.readTx = newMemStore()
+					batch := newStoreBatch(t, kind)
 					if failing == "cleared" {
 						require.NoError(t, batch.ClearTable(table))
 					}
@@ -1098,14 +1108,15 @@ func TestDeleteCurrentAfterCursorError(t *testing.T) {
 	}
 }
 
-// clearHookTx runs a hook right before the table is cleared.
+// clearHookTx runs hooks right before and right after the table is cleared.
 type clearHookTx struct {
 	kv.RwTx
-	beforeClear func()
+	beforeClear, afterClear func()
 }
 
 func (tx clearHookTx) ClearTable(table string) error {
 	tx.beforeClear()
+	defer tx.afterClear()
 	return tx.RwTx.ClearTable(table)
 }
 
@@ -1113,23 +1124,25 @@ func TestClearTableDropsPositionOfConcurrentSeek(t *testing.T) {
 	const table = kv.HeaderNumber
 	for _, kind := range []string{"memory", "mdbx"} {
 		t.Run(kind, func(t *testing.T) {
-			batch, err := NewMemoryBatch(nil)
-			if kind == "mdbx" {
-				batch, err = NewMemoryBatchMDBX(nil, t.TempDir(), log.New())
-			}
-			require.NoError(t, err)
-			defer batch.Close()
-			batch.readTx = newMemStore()
-			require.NoError(t, batch.Put(table, []byte("A"), []byte("1")))
+			batch := newStoreBatch(t, kind)
+			require.NoError(t, batch.readTx.(*memStore).Put(table, []byte("A"), []byte("old")))
+			require.NoError(t, batch.Put(table, []byte("A"), []byte("new")))
 			c, err := batch.RwCursor(table)
 			require.NoError(t, err)
 			defer c.Close()
+			late, err := batch.RwCursor(table)
+			require.NoError(t, err)
+			defer late.Close()
 
 			memTx := batch.memTx
 			batch.memTx = clearHookTx{memTx, func() {
 				k, _, err := c.First()
 				require.NoError(t, err)
 				require.Equal(t, []byte("A"), k)
+			}, func() {
+				k, v, err := late.First()
+				require.NoError(t, err)
+				require.Nil(t, k, "backing row %s=%s is visible during the clear", k, v)
 			}}
 			require.NoError(t, batch.ClearTable(table))
 			batch.memTx = memTx
@@ -1146,14 +1159,13 @@ func TestClearTableDropsPositionOfConcurrentSeek(t *testing.T) {
 	}
 }
 
-// clearingCursor clears the table after First has read its row.
+// clearingCursor clears the table after a move has read its row.
 type clearingCursor struct {
 	kv.RwCursorDupSort
 	clearTable func() error
 }
 
-func (c clearingCursor) First() ([]byte, []byte, error) {
-	k, v, err := c.RwCursorDupSort.First()
+func (c clearingCursor) clearAfter(k, v []byte, err error) ([]byte, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1161,33 +1173,55 @@ func (c clearingCursor) First() ([]byte, []byte, error) {
 	return k, v, c.clearTable()
 }
 
-func TestClearTableDuringSeekDropsPosition(t *testing.T) {
-	const table = kv.HeaderNumber
-	for _, kind := range []string{"memory", "mdbx"} {
-		t.Run(kind, func(t *testing.T) {
-			batch, err := NewMemoryBatch(nil)
-			if kind == "mdbx" {
-				batch, err = NewMemoryBatchMDBX(nil, t.TempDir(), log.New())
-			}
-			require.NoError(t, err)
-			defer batch.Close()
-			batch.readTx = newMemStore()
-			require.NoError(t, batch.Put(table, []byte("A"), []byte("1")))
-			cur, err := batch.RwCursorDupSort(table)
-			require.NoError(t, err)
-			defer cur.Close()
-			c := cur.(*memoryMutationCursor)
-			c.memCursor = clearingCursor{c.memCursor, func() error { return batch.ClearTable(table) }}
-			k, _, err := c.First()
-			require.NoError(t, err)
-			require.Equal(t, []byte("A"), k)
+func (c clearingCursor) First() ([]byte, []byte, error) {
+	return c.clearAfter(c.RwCursorDupSort.First())
+}
 
-			require.NoError(t, batch.Put(table, []byte("B"), []byte("2")))
-			require.NoError(t, c.DeleteCurrent())
-			v, err := batch.GetOne(table, []byte("B"))
-			require.NoError(t, err)
-			require.Equal(t, []byte("2"), v)
-		})
+func (c clearingCursor) Last() ([]byte, []byte, error) { return c.clearAfter(c.RwCursorDupSort.Last()) }
+
+func (c clearingCursor) Seek(seek []byte) ([]byte, []byte, error) {
+	return c.clearAfter(c.RwCursorDupSort.Seek(seek))
+}
+
+func (c clearingCursor) SeekBothRange(key, value []byte) ([]byte, error) {
+	v, err := c.RwCursorDupSort.SeekBothRange(key, value)
+	_, v, err = c.clearAfter(nil, v, err)
+	return v, err
+}
+
+func TestClearTableDuringSeekDropsPosition(t *testing.T) {
+	const table = kv.TblAccountHistoryVals
+	for _, kind := range []string{"memory", "mdbx"} {
+		for name, move := range map[string]func(c *memoryMutationCursor) ([]byte, []byte, error){
+			"First": (*memoryMutationCursor).First,
+			"Last":  (*memoryMutationCursor).Last,
+			"Seek":  func(c *memoryMutationCursor) ([]byte, []byte, error) { return c.Seek([]byte("A")) },
+			"SeekBothExact": func(c *memoryMutationCursor) ([]byte, []byte, error) {
+				return c.SeekBothExact([]byte("A"), []byte("1"))
+			},
+		} {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				batch := newStoreBatch(t, kind)
+				require.NoError(t, batch.Put(table, []byte("A"), []byte("1")))
+				cur, err := batch.RwCursorDupSort(table)
+				require.NoError(t, err)
+				defer cur.Close()
+				c := cur.(*memoryMutationCursor)
+				c.memCursor = clearingCursor{c.memCursor, func() error { return batch.ClearTable(table) }}
+				k, _, err := move(c)
+				require.NoError(t, err)
+				require.Equal(t, []byte("A"), k)
+
+				require.NoError(t, batch.Put(table, []byte("B"), []byte("2")))
+				require.NoError(t, c.DeleteCurrent())
+				other, err := batch.RwCursorDupSort(table)
+				require.NoError(t, err)
+				defer other.Close()
+				k, v, err := other.First()
+				require.NoError(t, err)
+				require.Equal(t, "B=2", fmt.Sprintf("%s=%s", k, v))
+			})
+		}
 	}
 }
 
@@ -1199,10 +1233,7 @@ func TestDeleteCurrentChecksPositionUnderLock(t *testing.T) {
 		"DeleteCurrentDuplicates": (*memoryMutationCursor).DeleteCurrentDuplicates,
 	} {
 		t.Run(name, func(t *testing.T) {
-			batch, err := NewMemoryBatch(nil)
-			require.NoError(t, err)
-			defer batch.Close()
-			batch.readTx = newMemStore()
+			batch := newStoreBatch(t, "memory")
 			require.NoError(t, batch.Put(table, key, []byte("1")))
 			cur, err := batch.RwCursorDupSort(table)
 			require.NoError(t, err)

@@ -770,9 +770,13 @@ func TestClearTableDropsCursorPosition(t *testing.T) {
 						require.NoError(t, batch.Put(table, []byte(next), []byte("2")))
 						requireNoPosition(t, batch, c, table, next+"=2")
 
-						checkCursorPair(t, c.First, next, "2")
-						require.NoError(t, c.DeleteCurrent())
-						require.Empty(t, tableRows(t, batch, table))
+						for _, move := range []func() ([]byte, []byte, error){c.First, c.Last} {
+							require.NoError(t, batch.ClearTable(table))
+							require.NoError(t, batch.Put(table, []byte(next), []byte("3")))
+							checkCursorPair(t, move, next, "3")
+							require.NoError(t, c.DeleteCurrent())
+							require.Empty(t, tableRows(t, batch, table))
+						}
 					})
 				}
 			}
