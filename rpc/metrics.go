@@ -35,6 +35,8 @@ var (
 	// non-streaming replies never touch the stream, so they are not counted.
 	undeliveredGauge = metrics.GetOrCreateCounter("rpc_undelivered_total")
 	ingressRejected  = metrics.GetOrCreateCounter("rpc_ingress_rejected_total")
+	// A connection closed because too many of its requests were waiting.
+	callQueueRejected = metrics.GetOrCreateCounter("rpc_call_queue_rejected_total")
 )
 
 // PreAllocateRPCMetricLabels pre-allocates labels for all rpc methods inside API List

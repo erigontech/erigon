@@ -75,8 +75,25 @@ func (msg *jsonrpcMessage) isResponse() bool {
 	return msg.hasValidID() && msg.Method == "" && msg.Params == nil && (msg.Result != nil || msg.Error != nil)
 }
 
+// runsNoCall reports whether the handler takes the message without running a call.
+func (msg *jsonrpcMessage) runsNoCall() bool {
+	return msg.isResponse() || msg.isNotification() && strings.HasSuffix(msg.Method, notificationMethodSuffix)
+}
+
 func (msg *jsonrpcMessage) hasValidID() bool {
 	return len(msg.ID) > 0 && msg.ID[0] != '{' && msg.ID[0] != '['
+}
+
+// copiedSize is the size of the fields that are copies and do not point into the message read.
+func (msg *jsonrpcMessage) copiedSize() int {
+	size := len(msg.Version) + len(msg.Method)
+	if msg.Error != nil {
+		size += len(msg.Error.Message)
+		if data, ok := msg.Error.Data.(encodedData); ok {
+			size += cap(data.RawMessage)
+		}
+	}
+	return size
 }
 
 func (msg *jsonrpcMessage) isSubscribe() bool {
@@ -189,6 +206,9 @@ type jsonError struct {
 	Data    any    `json:"data,omitempty"`
 }
 
+// encodedData is error data kept as it was received.
+type encodedData struct{ json.RawMessage }
+
 func (err *jsonError) Error() string {
 	if err.Message == "" {
 		return fmt.Sprintf("json-rpc error %d", err.Code)
@@ -201,7 +221,32 @@ func (err *jsonError) ErrorCode() int {
 }
 
 func (err *jsonError) ErrorData() any {
-	return err.Data
+	encoded, ok := err.Data.(encodedData)
+	if !ok {
+		return err.Data
+	}
+	var data any
+	if json.Unmarshal(encoded.RawMessage, &data) != nil { // valid JSON can hold a number out of range
+		return encoded.RawMessage
+	}
+	return data
+}
+
+// UnmarshalJSON leaves the data encoded, because decoded it can take many times its size.
+func (err *jsonError) UnmarshalJSON(input []byte) error {
+	var decoded struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(input, &decoded); err != nil {
+		return err
+	}
+	*err = jsonError{Code: decoded.Code, Message: decoded.Message}
+	if len(decoded.Data) > 0 && !isJSONNull(decoded.Data) {
+		err.Data = encodedData{decoded.Data}
+	}
+	return nil
 }
 
 func NewJsonError(code int, message string, data any) any {
@@ -259,6 +304,7 @@ type jsonCodec struct {
 	// frame holds nothing.
 	readFrame    func() ([]byte, func(), error)
 	release      func()            // releases the last frame read, until taken
+	lastSize     int               // memory held by the last message read
 	encMu        sync.Mutex        // guards the encoder
 	encode       func(v any) error // encoder to allow multiple transports
 	conn         deadlineCloser
@@ -348,6 +394,7 @@ func (c *jsonCodec) ReadBatch(batchLimit int) (messages []*jsonrpcMessage, batch
 	if err != nil {
 		return nil, false, err
 	}
+	c.lastSize = cap(rawmsg)
 	messages, batch, err = parseMessage(rawmsg, batchLimit)
 	if err != nil {
 		// A batch over the limit keeps its frame until its error, which holds the frame's
@@ -403,6 +450,8 @@ func (c *jsonCodec) takeRelease() func() {
 	c.release = nil
 	return release
 }
+
+func (c *jsonCodec) messageSize() int { return c.lastSize }
 
 func (c *jsonCodec) releaseFrame() {
 	if release := c.takeRelease(); release != nil {

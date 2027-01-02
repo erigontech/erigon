@@ -48,10 +48,11 @@ import (
 )
 
 const (
-	wsPingInterval     = 60 * time.Second
-	wsPingWriteTimeout = 5 * time.Second
-	wsMessageSizeLimit = MaxRequestContentLength
-	heldWriteLimit     = int(64 * datasize.KB) // held bytes past which a coalesced batch writes out early
+	wsPingInterval        = 60 * time.Second
+	wsPingWriteTimeout    = 5 * time.Second
+	wsRefusalWriteTimeout = 100 * time.Millisecond
+	wsMessageSizeLimit    = MaxRequestContentLength
+	heldWriteLimit        = int(64 * datasize.KB) // held bytes past which a coalesced batch writes out early
 )
 
 // WebsocketHandler returns a handler that serves JSON-RPC to WebSocket connections.
@@ -298,6 +299,7 @@ type wsConnAdapter struct {
 	budget   *ingressBudget // the server's, nil on the client side
 	mu       sync.Mutex
 	deadline time.Time
+	refusal  string // why the server closes the connection, if the client is at fault
 }
 
 // hijackRecorder keeps the socket websocket.Accept hijacks, so writes can bound it directly.
@@ -322,12 +324,39 @@ type heldConn struct {
 	mu      sync.Mutex
 	batches int
 	held    *bytes.Buffer
+	ending  bool // nothing is held back anymore
+
+	deadlineMu   sync.Mutex
+	lastDeadline time.Time // no write deadline goes past it, when set
+}
+
+func (c *heldConn) SetWriteDeadline(t time.Time) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if last := c.lastDeadline; !last.IsZero() && (t.IsZero() || t.After(last)) {
+		t = last
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// endWrites writes out what is held, and lets no write last past the deadline.
+func (c *heldConn) endWrites(deadline time.Time) {
+	c.deadlineMu.Lock()
+	c.lastDeadline = deadline
+	c.deadlineMu.Unlock()
+	_ = c.SetWriteDeadline(deadline) // also ends a blocked write, which holds the lock below
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ending = true
+	if c.held != nil {
+		_ = c.flushLocked()
+	}
 }
 
 func (c *heldConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.batches == 0 {
+	if c.batches == 0 || c.ending {
 		return c.Conn.Write(p)
 	}
 	if len(p) >= heldWriteLimit { // holding it saves no socket write, only copies it
@@ -363,10 +392,10 @@ func (c *heldConn) release(deadline time.Time) error {
 	if c.held == nil {
 		return nil
 	}
-	if err := c.Conn.SetWriteDeadline(deadline); err != nil {
+	if err := c.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
-	defer c.Conn.SetWriteDeadline(time.Time{}) //nolint:errcheck
+	defer c.SetWriteDeadline(time.Time{}) //nolint:errcheck
 	return c.flushLocked()
 }
 
@@ -386,6 +415,20 @@ func (h *hijackRecorder) WriteHeaderNow() {
 }
 
 func (a *wsConnAdapter) Close() error {
+	a.mu.Lock()
+	refusal := a.refusal
+	a.mu.Unlock()
+	if refusal != "" {
+		if a.netConn == nil {
+			return a.conn.CloseNow()
+		}
+		// Send the reason, but give the client no time: a write blocked on a client that does not
+		// read ends soon, and the wait for the client's close frame ends at once.
+		now := time.Now()
+		a.netConn.endWrites(now.Add(wsRefusalWriteTimeout))
+		_ = a.netConn.SetReadDeadline(now)
+		return a.conn.Close(websocket.StatusPolicyViolation, refusal)
+	}
 	return a.conn.Close(websocket.StatusNormalClosure, "")
 }
 
@@ -471,8 +514,9 @@ func (a *wsConnAdapter) readFrame() ([]byte, func(), error) {
 
 type websocketCodec struct {
 	*jsonCodec
-	conn *websocket.Conn
-	info PeerInfo
+	conn    *websocket.Conn
+	adapter *wsConnAdapter
+	info    PeerInfo
 
 	pingTimer *time.Timer
 }
@@ -491,6 +535,7 @@ func newWebsocketCodec(conn *websocket.Conn, netConn *heldConn, budget *ingressB
 	wc := &websocketCodec{
 		jsonCodec: newFuncCodec(adapter, adapter.encode, nil, adapter.readFrame),
 		conn:      conn,
+		adapter:   adapter,
 		info: PeerInfo{
 			Transport:  "ws",
 			RemoteAddr: remoteAddr,
@@ -514,6 +559,14 @@ func newWebsocketCodec(conn *websocket.Conn, netConn *heldConn, budget *ingressB
 func (wc *websocketCodec) Close() {
 	wc.jsonCodec.Close()
 	wc.pingTimer.Stop()
+}
+
+// refuse closes the connection. A codec with the hijacked socket also tells the client why.
+func (wc *websocketCodec) refuse(reason string) {
+	wc.adapter.mu.Lock()
+	wc.adapter.refusal = reason
+	wc.adapter.mu.Unlock()
+	wc.Close()
 }
 
 func (wc *websocketCodec) peerInfo() PeerInfo {

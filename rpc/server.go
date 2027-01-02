@@ -47,10 +47,12 @@ type Server struct {
 
 	batchConcurrency    uint
 	disableStreaming    bool
-	traceRequests       bool // Whether to print requests at INFO level
-	debugSingleRequest  bool // Whether to print requests at INFO level
-	batchLimit          int  // Maximum number of requests in a batch
-	subscriptionLimit   int  // Maximum number of concurrent subscriptions per connection; 0 = unlimited
+	traceRequests       bool  // Whether to print requests at INFO level
+	debugSingleRequest  bool  // Whether to print requests at INFO level
+	batchLimit          int   // Maximum number of requests in a batch
+	subscriptionLimit   int   // Maximum number of concurrent subscriptions per connection; 0 = unlimited
+	callLimit           int64 // Calls one connection may have in flight, see maxCallsInFlight
+	queueLimit          int64 // Bytes of requests one connection may have waiting, see maxQueuedBytes
 	logger              log.Logger
 	rpcSlowLogThreshold time.Duration
 	ingress             ingressBudget
@@ -68,6 +70,8 @@ func NewServer(batchConcurrency uint, traceRequests, debugSingleRequest, disable
 		services: serviceRegistry{logger: logger}, idgen: randomIDGenerator(), codecs: mapset.NewSet[ServerCodec](), batchConcurrency: batchConcurrency,
 		disableStreaming: disableStreaming, traceRequests: traceRequests, debugSingleRequest: debugSingleRequest, logger: logger, rpcSlowLogThreshold: rpcSlowLogThreshold,
 		subscriptionLimit: rpccfg.DefaultSubscriptionLimit,
+		callLimit:         maxCallsInFlight,
+		queueLimit:        maxQueuedBytes,
 		ingress:           ingressBudget{limit: defaultIngressBudget},
 		bodyLimit:         MaxRequestContentLength,
 	}
@@ -91,9 +95,10 @@ func (s *Server) SetBatchLimit(limit int) {
 	s.batchLimit = limit
 }
 
-// SetBodyLimit sets the largest HTTP request body this server reads.
+// SetBodyLimit sets the largest HTTP request body or WebSocket message this server reads.
 func (s *Server) SetBodyLimit(limit int64) {
 	s.bodyLimit = limit
+	s.queueLimit = queuedMessages * limit
 }
 
 // SetTrustContentLength lets a declared HTTP body size allocate the whole read buffer before
@@ -180,24 +185,32 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 	}
 
 	h := s.newConnHandler(context.WithValue(connCtx, peerInfoContextKey{}, codec.peerInfo()), codec)
+	queue := &callQueue{maxInFlight: s.callLimit, maxBytes: s.queueLimit, connClosed: codec.closed()}
+	ws, isWebsocket := codec.(*websocketCodec)
+	if !isWebsocket {
+		// Many users can share such a connection through a proxy: slow it down, do not close it.
+		queue.room = make(chan struct{}, 1)
+	}
 	for {
 		msgs, batch, err := readBatch(codec, s.batchLimit, s.logger)
-		if tooLarge, ok := errors.AsType[*batchTooLargeError](err); ok {
-			h.handleBatchTooLarge(tooLarge, codec.takeRelease())
-			continue
+		tooLarge, isTooLarge := errors.AsType[*batchTooLargeError](err)
+		if err == nil || isTooLarge {
+			err = queue.add(h.queuedRequest(codec, msgs, batch, tooLarge))
 		}
 		if err != nil {
+			queue.close()
+			if errors.Is(err, errCallQueueFull) {
+				callQueueRejected.Inc()
+				h.log().Debug("Closing RPC connection", "err", err)
+				// The client may not read, and a call blocked on its answer ends only with the connection.
+				// Close it before the calls are canceled: a canceled batch would send only a part of its answers.
+				ws.refuse(err.Error())
+			}
 			// The connection is gone, so there is no point in finishing calls that
 			// are still being served on it. Cancel them before waiting for them.
 			h.cancelRoot()
 			h.close(err, nil)
 			return
-		}
-		release := codec.takeRelease()
-		if batch {
-			h.handleBatch(msgs, release)
-		} else {
-			h.handleMsg(msgs[0], nil, release)
 		}
 	}
 }

@@ -87,6 +87,8 @@ func (hc *httpConn) ReadBatch(int) ([]*jsonrpcMessage, bool, error) {
 
 func (hc *httpConn) takeRelease() func() { return nil }
 
+func (hc *httpConn) messageSize() int { return 0 }
+
 func (hc *httpConn) Close() {
 	hc.closeOnce.Do(func() { close(hc.closeCh) })
 }

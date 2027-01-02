@@ -194,15 +194,15 @@ var inOrderMethods = map[string]struct{}{
 	"testing_commitBlockV1":      {},
 }
 
-// hasInOrderCall also counts subscribe calls, each of which adds to the batch's notifiers that
-// two goroutines must not append to at once, and unsubscribe calls.
 func hasInOrderCall(calls []*jsonrpcMessage) bool {
-	for _, msg := range calls {
-		if _, ok := inOrderMethods[msg.Method]; ok || msg.isSubscribe() || msg.isUnsubscribe() || strings.HasPrefix(msg.Method, "engine_") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(calls, (*jsonrpcMessage).runsInOrder)
+}
+
+// runsInOrder is also true for subscribe calls, each of which adds to the batch's notifiers that
+// two goroutines must not append to at once, and for unsubscribe calls.
+func (msg *jsonrpcMessage) runsInOrder() bool {
+	_, ok := inOrderMethods[msg.Method]
+	return ok || msg.isSubscribe() || msg.isUnsubscribe() || strings.HasPrefix(msg.Method, "engine_")
 }
 
 // answerBatchCall runs one call of a batch and returns its answer, or nil when it needs none.
