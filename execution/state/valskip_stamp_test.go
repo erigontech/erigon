@@ -85,6 +85,26 @@ func TestQuietBelow_SeedPutBackByADroppedWriteBlocks(t *testing.T) {
 	require.False(t, vm.QuietBelow(2, stamp), "putting the seed back changes the cell a reader of tx 1 saw")
 }
 
+func TestQuietBelow_StorageSeedPutBackByADroppedWriteBlocks(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0xab"))
+	slot := accounts.InternKey(common.HexToHash("0x02"))
+	const k = 1
+	vm := NewVersionMap(types.BlockAccessList{{
+		Address: addr.Value(),
+		StorageChanges: []types.SlotChanges{{
+			Slot:    slot,
+			Changes: []*types.StorageChange{{Index: k + 1, Value: *uint256.NewInt(7)}},
+		}},
+	}})
+	vm.InitStamps(8)
+	vm.WriteStorage(addr, slot, Version{TxIndex: k, Incarnation: 1}, *uint256.NewInt(8), false)
+	stamp := vm.WriteSeq()
+
+	vm.DropWrite(addr, StoragePath, slot, Version{TxIndex: k, Incarnation: 1})
+	require.False(t, vm.QuietBelow(k+1, stamp), "putting the storage seed back changes the cell a reader of tx k saw")
+}
+
 func newStampedMap(n int) *VersionMap {
 	vm := NewVersionMap(nil)
 	vm.InitStamps(n)
@@ -211,17 +231,33 @@ func TestValSkip_StorageOnlyPromotionOnLifecycleEntryBumps(t *testing.T) {
 		"validated": func(vm *VersionMap, ws *WriteSet) { vm.MarkWritesValidated(ws, nil) },
 		"complete":  func(vm *VersionMap, ws *WriteSet) { vm.MarkWritesComplete(ws) },
 	}
+	lifecycle := map[string]func(*VersionMap){
+		"incarnation":    func(vm *VersionMap) { flushPath(vm, addr, 1, IncarnationPath) },
+		"createContract": func(vm *VersionMap) { flushPath(vm, addr, 1, CreateContractPath) },
+		"selfDestruct":   func(vm *VersionMap) { flushPath(vm, addr, 1, SelfDestructPath) },
+		"selfDestruct=false": func(vm *VersionMap) {
+			vm.FlushWrites(newWriteSet(&VersionedWrite[bool]{
+				WriteHeader: WriteHeader{Address: addr, Version: Version{TxIndex: 1}, Path: SelfDestructPath},
+				Val:         false,
+			}), false)
+		},
+	}
 	for name, promote := range promotions {
-		vm := newStampedMap(32)
-		flushPath(vm, addr, 1, SelfDestructPath)
-		ws := newWriteSet(&VersionedWrite[uint256.Int]{
-			WriteHeader: WriteHeader{Address: addr, Key: slot, Version: Version{TxIndex: 3}, Path: StoragePath},
-			Val:         *uint256.NewInt(1),
-		})
-		vm.FlushWrites(ws, false)
-		stamp := vm.WriteSeq()
-		promote(vm, ws)
-		require.False(t, vm.QuietBelow(5, stamp), "%s: a storage-only promotion on an entry with lifecycle cells must bump", name)
+		for cell, flush := range lifecycle {
+			t.Run(name+", "+cell, func(t *testing.T) {
+				vm := newStampedMap(32)
+				flush(vm)
+				ws := newWriteSet(&VersionedWrite[uint256.Int]{
+					WriteHeader: WriteHeader{Address: addr, Key: slot, Version: Version{TxIndex: 3}, Path: StoragePath},
+					Val:         *uint256.NewInt(1),
+				})
+				vm.FlushWrites(ws, false)
+				stamp := vm.WriteSeq()
+				promote(vm, ws)
+				require.False(t, vm.QuietBelow(5, stamp), "a storage-only promotion on an entry with lifecycle cells must bump")
+				require.True(t, vm.QuietBelow(5, vm.WriteSeq()), "the promotion must close its stamp bracket")
+			})
+		}
 	}
 }
 
@@ -375,4 +411,42 @@ func TestQuietBelow_StampsSizedForLastIndex(t *testing.T) {
 	vm.mutBegin(last)
 	vm.mutEnd(last)
 	require.True(t, vm.QuietBelow(last, stamp), "a write by L does not block reader L")
+}
+
+func TestValSkip_OriginThenLowerWriteOnCreatedAccount(t *testing.T) {
+	t.Parallel()
+	c := accounts.InternAddress(common.HexToAddress("0xc0df"))
+	slot := accounts.InternKey(common.HexToHash("0x02"))
+	vm := newStampedMap(5)
+
+	creator := newNoMaterializeTx(vm, 0)
+	require.NoError(t, creator.CreateAccount(c, false))
+	created := creator.Writes()
+	vm.FlushWrites(created, false)
+
+	originPublisher := newNoMaterializeTx(vm, 3)
+	_, err := originPublisher.GetState(c, slot)
+	require.NoError(t, err)
+	vm.MarkWritesValidated(created, nil)
+
+	reader := newNoMaterializeTx(vm, 2)
+	_, err = reader.GetState(c, slot)
+	require.NoError(t, err)
+	reads := reader.Reads()
+	tr, ok := reads.GetStorage(c, slot)
+	require.True(t, ok)
+	require.Equal(t, StorageRead, tr.Source)
+	require.Equal(t, UnknownVersion, tr.Version)
+	stamp := vm.WriteSeq()
+	require.Equal(t, VersionValid, validateReads(vm, reader, 2))
+
+	originPublisher.PublishOrigins()
+	_, ok = vm.LoadOriginStorage(c, slot)
+	require.True(t, ok)
+	require.True(t, vm.QuietBelow(2, stamp))
+	require.Equal(t, VersionValid, validateReads(vm, reader, 2))
+
+	vm.WriteStorage(c, slot, Version{TxIndex: 1}, *uint256.NewInt(9), true)
+	require.False(t, vm.QuietBelow(2, stamp))
+	require.Equal(t, VersionInvalid, validateReads(vm, reader, 2))
 }

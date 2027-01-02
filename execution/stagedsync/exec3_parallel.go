@@ -1061,6 +1061,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						"tasks", len(blockExecutor.tasks), "exec", blockExecutor.cntExec,
 						"spec", blockExecutor.cntSpecExec,
 						"valFail", blockExecutor.cntValidationFail,
+						"valSkip", blockExecutor.cntValidationSkip,
 						"spineUsPerIter", fmt.Sprintf("%.1f", float64(npProc.Nanoseconds())/float64(max(1, blockExecutor.cntExec))/1e3))
 					npWait, npProc = 0, 0
 				}
@@ -1787,6 +1788,7 @@ func (be *blockExecutor) taskIndexOf(versionTxIndex int) int {
 // re-exec; blocker is the highest stale writer to wait for, and scanned=false means
 // a check that names no writer stopped the scan, so the re-run waits for tx-1.
 func (be *blockExecutor) selfLoopEvaluate(tv *exec.TxTask, result *exec.TxResult) (valid bool, target int, blocker int, scanned bool) {
+	result.ValStamp = be.blockState.VersionMap.WriteSeq()
 	stale, blocker, scanned := be.staleReadSet(tv.TxIndex, result.TxIn)
 	if stale {
 		if blocker == -1 && scanned {
@@ -2455,7 +2457,7 @@ type blockExecutor struct {
 	profile bool
 
 	// Stats for debugging purposes
-	cntExec, cntSpecExec, cntValidationFail int
+	cntExec, cntSpecExec, cntValidationFail, cntValidationSkip int
 
 	// finalizedResults stores the finalized execResult snapshot per TX, so the
 	// publish loop can't see a different incarnation if be.results[tx] is overwritten
@@ -2536,6 +2538,8 @@ type blockExecutor struct {
 	// each task exactly once. Touched only on the exec-loop goroutine.
 	selfLoopDispatched map[int]bool
 }
+
+var validationSkipHook func(int)
 
 // readyForDepOrderValidation decides whether tx may be validated out of contiguous
 // order: exec-complete and not already validated. The self-loop worker only sends a
@@ -3141,6 +3145,20 @@ func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, 
 	return v != state.VersionValid, blocker, v == state.VersionValid || v == state.VersionStale
 }
 
+func (be *blockExecutor) arrivalValid(txIdx int, valStamp uint64) (bool, int) {
+	if !be.blockState.VersionMap.QuietBelow(txIdx, valStamp) {
+		return be.validateWithBlocker(txIdx)
+	}
+	be.cntValidationSkip++
+	if validationSkipHook != nil {
+		validationSkipHook(txIdx)
+	}
+	if dbg.AssertEnabled && !be.validateNow(txIdx) && be.blockState.VersionMap.QuietBelow(txIdx, valStamp) {
+		panic(fmt.Sprintf("validation skip oracle: tx %d skipped arrival validation but is stale", txIdx))
+	}
+	return true, -1
+}
+
 // runDepOrderValidation is the dependency-ordered validation pass. It finalizes the
 // contiguous validated-but-not-finalized prefix, then validates the dependency-ready
 // txs out of order, committing each or cascading a re-validation of successors on
@@ -3166,9 +3184,7 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			txResult := be.results[tx]
 			txVersion := txResult.TxTask.Version()
 
-			// Validation is unconditional: a verdict also depends on the unstamped origin layer, so a quiet
-			// write stamp does not imply an unchanged read set.
-			valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
+			valid, blocker := be.arrivalValid(txVersion.TxIndex, txResult.ValStamp)
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader
@@ -3592,6 +3608,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		be.poolTasks = make([]*poolTask, len(be.tasks))
 		be.pool = pe.pool
 		be.runInc = make([]atomic.Int64, len(be.tasks))
+		be.blockState.VersionMap.InitStamps(be.tasks[len(be.tasks)-1].Version().TxIndex)
 		be.noDeferredCredits = make([]atomic.Bool, len(be.tasks))
 		for i := range be.runInc {
 			be.runInc[i].Store(-1)

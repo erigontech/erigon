@@ -2476,25 +2476,33 @@ func balanceFlag(t *testing.T, vm *VersionMap, addr accounts.Address, txIdx int)
 
 func TestMarkWritesValidatedDoesNotWaitForTheEntryLock(t *testing.T) {
 	t.Parallel()
-	vm := NewVersionMap(nil)
-	addr := accounts.InternAddress(common.HexToAddress("0x10"))
-	ws := flushPath(vm, addr, 3, BalancePath)
-	e := vm.load(addr)
-	e.mu.Lock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		vm.MarkWritesValidated(ws, nil)
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		e.mu.Unlock()
-		<-done
-		t.Fatal("the mark waited for the entry lock")
+	for name, stamped := range map[string]bool{"unstamped": false, "stamped": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			vm := NewVersionMap(nil)
+			if stamped {
+				vm.InitStamps(8)
+			}
+			addr := accounts.InternAddress(common.HexToAddress("0x10"))
+			ws := flushPath(vm, addr, 3, BalancePath)
+			e := vm.load(addr)
+			e.mu.Lock()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				vm.MarkWritesValidated(ws, nil)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				e.mu.Unlock()
+				<-done
+				t.Fatal("the mark waited for the entry lock")
+			}
+			e.mu.Unlock()
+			require.Equal(t, FlagValidated, balanceFlag(t, vm, addr, 3))
+		})
 	}
-	e.mu.Unlock()
-	require.Equal(t, FlagValidated, balanceFlag(t, vm, addr, 3))
 }
 
 func TestMarkWritesValidatedLocksADestructedAccount(t *testing.T) {
@@ -2555,6 +2563,18 @@ func TestMarkWritesValidatedPanicsOnANewerIncarnation(t *testing.T) {
 	vm.FlushWrites(balanceWrite(addr, Version{TxIndex: 3, Incarnation: 1}, 2), false)
 	require.Panics(t, func() { vm.MarkWritesValidated(stale, nil) })
 	require.Equal(t, FlagEstimate, balanceFlag(t, vm, addr, 3))
+}
+
+func TestMarkWritesValidatedPanicClosesStampBracket(t *testing.T) {
+	t.Parallel()
+	vm := NewVersionMap(nil)
+	vm.InitStamps(8)
+	addr := accounts.InternAddress(common.HexToAddress("0x17"))
+	first := balanceWrite(addr, Version{TxIndex: 3}, 1)
+	vm.FlushWrites(first, false)
+	vm.FlushWrites(balanceWrite(addr, Version{TxIndex: 3, Incarnation: 1}, 2), false)
+	require.Panics(t, func() { vm.MarkWritesValidated(first, nil) })
+	require.True(t, vm.QuietBelow(4, vm.WriteSeq()))
 }
 
 func TestMarkWritesMarksAWriteSetMergedBeforeItsFlush(t *testing.T) {
@@ -2937,6 +2957,49 @@ func TestFieldReadOfADroppedCellIsInvalid(t *testing.T) {
 			require.Equal(t, VersionValid, vm.ValidateReadSet(2, reads, validateEqualVersion, false, ""))
 		})
 	}
+}
+
+func TestValSkip_AccountOriginAfterIncarnationRead(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	base := newAccountStateReader(addr)
+	vm := NewVersionMap(types.BlockAccessList{{
+		Address:        addr.Value(),
+		BalanceChanges: []*types.BalanceChange{{Index: 2}},
+		NonceChanges:   []*types.NonceChange{{Index: 3, Value: 3}},
+	}})
+	require.NoError(t, vm.SeedEmptyRemovals(true, false, base))
+	vm.InitStamps(5)
+
+	toucher := newAmsterdamIBS(base, vm, 2)
+	defer toucher.Close()
+	require.NoError(t, toucher.AddBalance(addr, uint256.Int{}, tracing.BalanceChangeUnspecified))
+	toucher.EndTransaction()
+	writes := finalizedWrites(t, toucher, amsterdamRules)
+	defer writes.ReleaseAndReset()
+	vm.FlushWrites(writes, false)
+	vm.MarkWritesValidated(writes, nil)
+
+	creator := newAmsterdamIBS(base, vm, 4)
+	defer creator.Close()
+	require.NoError(t, creator.CreateAccount(addr, true))
+	reads := creator.Reads()
+	inc, ok := reads.GetIncarnation(addr)
+	require.True(t, ok)
+	require.Equal(t, StorageRead, inc.Source)
+	require.Equal(t, UnknownVersion, inc.Version)
+	stamp := vm.WriteSeq()
+	require.Equal(t, VersionValid, validateReads(vm, creator, 4))
+
+	publisher := newAmsterdamIBS(base, vm, 1)
+	defer publisher.Close()
+	_, err := publisher.GetNonce(addr)
+	require.NoError(t, err)
+	publisher.PublishOrigins()
+	_, published := vm.LoadOriginAccount(addr)
+	require.True(t, published)
+	require.True(t, vm.QuietBelow(4, stamp))
+	require.Equal(t, VersionValid, validateReads(vm, creator, 4))
 }
 
 // A nonce written before the deletion belongs to the removed account and does not keep it alive.
