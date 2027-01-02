@@ -76,7 +76,7 @@ func TestGloasVoteOfAnEmptyFirstSlotAtTheEndOfTheRing(t *testing.T) {
 		Target: solid.Checkpoint{Epoch: voteSlot / reader.cfg.SlotsPerEpoch, Root: empty},
 	}
 
-	_, err := reader.getAttestationParticipationFlagIndicies(mockGetValFn(map[string]map[string][]byte{kv.BlockRoot: table}), clparams.GloasVersion, stateSlot, data, stateSlot-voteSlot, true, true)
+	_, err := reader.getAttestationParticipationFlagIndicies(mockGetValFn(map[string]map[string][]byte{kv.BlockRoot: table}), clparams.GloasVersion, stateSlot, data, stateSlot-voteSlot, true)
 	require.NoError(t, err)
 }
 
@@ -94,7 +94,7 @@ func TestGloasSameSlotAttestationRejectsNonzeroIndex(t *testing.T) {
 		Target:          solid.Checkpoint{Root: root},
 	}
 
-	_, err := reader.getAttestationParticipationFlagIndicies(getter, clparams.GloasVersion, 1, data, 1, false, true)
+	_, err := reader.getAttestationParticipationFlagIndicies(getter, clparams.GloasVersion, 1, data, 1, false)
 	require.ErrorContains(t, err, "committee index is not zero")
 }
 
@@ -118,12 +118,12 @@ func TestGloasSameSlotAttestationAfterGenesisSlot(t *testing.T) {
 	t.Run("rejects nonzero index", func(t *testing.T) {
 		data := data
 		data.CommitteeIndex = 1
-		_, err := reader.getAttestationParticipationFlagIndicies(getter, clparams.GloasVersion, 2, data, 1, false, true)
+		_, err := reader.getAttestationParticipationFlagIndicies(getter, clparams.GloasVersion, 2, data, 1, false)
 		require.ErrorContains(t, err, "committee index is not zero")
 	})
 
 	t.Run("ignores parent payload availability", func(t *testing.T) {
-		flags, err := reader.getAttestationParticipationFlagIndicies(getter, clparams.GloasVersion, 2, data, 1, true, true)
+		flags, err := reader.getAttestationParticipationFlagIndicies(getter, clparams.GloasVersion, 2, data, 1, true)
 		require.NoError(t, err)
 		require.Contains(t, flags, cfg.TimelyHeadFlagIndex)
 	})
@@ -153,7 +153,7 @@ func TestPayloadMatchAppliesFromGloas(t *testing.T) {
 		{clparams.GloasVersion, false},
 	} {
 		t.Run(tc.version.String(), func(t *testing.T) {
-			flags, err := reader.getAttestationParticipationFlagIndicies(getter, tc.version, 2, data, 1, true, true)
+			flags, err := reader.getAttestationParticipationFlagIndicies(getter, tc.version, 2, data, 1, true)
 			require.NoError(t, err)
 			require.Equal(t, tc.timelyHead, slices.Contains(flags, cfg.TimelyHeadFlagIndex))
 		})

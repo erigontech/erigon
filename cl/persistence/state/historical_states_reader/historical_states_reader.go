@@ -1063,21 +1063,46 @@ func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGette
 	return matching, minInclusionDelays, nil
 }
 
-// readParticipations shuffles active indicies and returns the participation flags for the given epoch.
+// ReadParticipations shuffles active indicies and returns the participation flags of the epoch of the slot and of the
+// epoch before it.
 func (r *HistoricalStatesReader) ReadParticipations(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ParticipationBitList, *solid.ParticipationBitList, error) {
-	var beginSlot uint64
-	epoch, prevEpoch := r.computeRelevantEpochs(slot)
-	beginSlot = prevEpoch * r.cfg.SlotsPerEpoch
+	return r.readParticipations(tx, kvGetter, slot, true, true)
+}
 
-	currentActiveIndicies, err := state_accessors.ReadActiveIndicies(kvGetter, epoch*r.cfg.SlotsPerEpoch)
-	if err != nil {
-		return nil, nil, err
+// ReadCurrentParticipation is ReadParticipations for only the epoch of the slot. It does not read the blocks or the
+// active indicies of the epoch before it.
+func (r *HistoricalStatesReader) ReadCurrentParticipation(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ParticipationBitList, error) {
+	current, _, err := r.readParticipations(tx, kvGetter, slot, true, false)
+	return current, err
+}
+
+// ReadPreviousParticipation is ReadParticipations for only the epoch before the epoch of the slot. It does not read the
+// active indicies of the epoch of the slot.
+func (r *HistoricalStatesReader) ReadPreviousParticipation(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ParticipationBitList, error) {
+	_, previous, err := r.readParticipations(tx, kvGetter, slot, false, true)
+	return previous, err
+}
+
+func (r *HistoricalStatesReader) readParticipations(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, needCurrent, needPrevious bool) (*solid.ParticipationBitList, *solid.ParticipationBitList, error) {
+	epoch, prevEpoch := r.computeRelevantEpochs(slot)
+	beginSlot := prevEpoch * r.cfg.SlotsPerEpoch
+	if !needPrevious { // a block cannot have attestations for a later epoch
+		beginSlot = epoch * r.cfg.SlotsPerEpoch
 	}
-	var previousActiveIndicies []uint64
-	if epoch == 0 {
+
+	// Attestations of an epoch without active indicies are skipped below.
+	var currentActiveIndicies, previousActiveIndicies []uint64
+	var err error
+	if needCurrent {
+		currentActiveIndicies, err = state_accessors.ReadActiveIndicies(kvGetter, epoch*r.cfg.SlotsPerEpoch)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if prevEpoch == epoch {
 		previousActiveIndicies = currentActiveIndicies
-	} else {
-		previousActiveIndicies, err = state_accessors.ReadActiveIndicies(kvGetter, (epoch-1)*r.cfg.SlotsPerEpoch)
+	} else if needPrevious {
+		previousActiveIndicies, err = state_accessors.ReadActiveIndicies(kvGetter, prevEpoch*r.cfg.SlotsPerEpoch)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1175,7 +1200,7 @@ func (r *HistoricalStatesReader) ReadParticipations(tx kv.Tx, kvGetter state_acc
 			if err != nil {
 				return nil, nil, err
 			}
-			participationFlagsIndicies, err := r.getAttestationParticipationFlagIndicies(kvGetter, block.Version(), i, *data, i-data.Slot, parentPayloadAvailable, true)
+			participationFlagsIndicies, err := r.getAttestationParticipationFlagIndicies(kvGetter, block.Version(), i, *data, i-data.Slot, parentPayloadAvailable)
 			if err != nil {
 				return nil, nil, err
 			}

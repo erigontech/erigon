@@ -407,6 +407,14 @@ func TestAttestationRewardsWithoutCurrentActiveIndices(t *testing.T) {
 				requireStatus(t, err, http.StatusNotFound)
 				return nil
 			}))
+			for _, table := range []string{kv.ActiveValidatorIndicies, kv.EpochData} {
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					return tx.Put(table, base_encoding.Encode64ToBytes4(epoch*slots), []byte("corrupt"))
+				}))
+				status, got = dutiesSpecStatusRequest(t, h, http.MethodPost, path, "")
+				require.Equal(t, http.StatusOK, status, "%s: %s", table, got)
+				require.Equal(t, want, got, table)
+			}
 		})
 	}
 }
