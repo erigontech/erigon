@@ -19,16 +19,20 @@ package forkchoice
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func TestKzgCommitmentValidationErrorIsPermanent(t *testing.T) {
@@ -70,6 +74,51 @@ func TestOnBlockBlobMismatchSchedulesPurge(t *testing.T) {
 	setBlockHash()
 	reject()
 	require.Equal(t, []common.Hash{payload.BlockHash}, purges.hashes)
+}
+
+func TestOnBlockRecordsBlobMismatchAsFailedTransition(t *testing.T) {
+	blocks, anchor, _ := tests.GetElectraRandom()
+	_, blobBlock := kzgCommitmentFixture(t, 1, 1)
+	for _, tc := range []struct {
+		name         string
+		transactions [][]byte
+		commitments  []*cltypes.KZGCommitment
+		checkData    bool
+		cause        error
+		recorded     bool
+	}{
+		{name: "commitment without blob transaction", commitments: []*cltypes.KZGCommitment{{1}}, cause: misc.ErrMismatchBlobHashes, recorded: true},
+		{name: "blob transaction without commitment", transactions: blobBlock.Body.ExecutionPayload.Transactions.UnderlyngReference(), checkData: true, cause: misc.ErrMismatchBlobHashes, recorded: true},
+		{name: "undecodable transaction", transactions: [][]byte{{types.BlobTxType}}, commitments: []*cltypes.KZGCommitment{{1}}, cause: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newOverlapTestStore(t, anchor, newReturningEngine(t, execution_client.PayloadStatusValidated, nil), false)
+			block := cloneOverlapFixture(t, blocks[0])
+			block.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions(tc.transactions)
+			block.Block.Body.BlobKzgCommitments.Clear()
+			for _, commitment := range tc.commitments {
+				block.Block.Body.BlobKzgCommitments.Append(commitment)
+			}
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			tickOverlapStore(test, block)
+
+			for range 2 {
+				err := test.store.OnBlock(t.Context(), block, true, false, tc.checkData)
+				require.ErrorIs(t, err, ErrBlockInvalid)
+				require.ErrorIs(t, err, tc.cause)
+			}
+			head, _, err := test.store.GetHead(nil)
+			require.NoError(t, err)
+			require.Equal(t, test.graph.AnchorRoot(), head)
+			require.Equal(t, tc.recorded, test.graph.IsBlockInvalid(root))
+			require.Equal(t, tc.recorded, test.store.FailedStateTransition(root))
+			require.Equal(t, tc.recorded, test.store.IsPayloadProcessed(root))
+
+			require.NoError(t, test.graph.Prune(block.Block.Slot+1))
+			require.False(t, test.graph.IsBlockInvalid(root))
+		})
+	}
 }
 
 // A response's decoded schema comes from the peer-chosen fork digest, so it is

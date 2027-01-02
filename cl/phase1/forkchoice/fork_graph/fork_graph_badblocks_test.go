@@ -137,6 +137,9 @@ func TestForkGraphPrunesMarkedInvalidHeaderBySlot(t *testing.T) {
 	header, ok := graph.GetHeader(anchorRoot)
 	require.True(t, ok)
 
+	graph.MarkBlobHashMismatch(anchorRoot, header.Slot)
+	require.False(t, graph.IsBlockInvalid(anchorRoot), "a stored block passed its state transition")
+
 	graph.MarkHeaderAsInvalid(anchorRoot)
 	require.True(t, graph.IsBlockInvalid(anchorRoot))
 	require.False(t, graph.FailedStateTransition(anchorRoot), "a stored block passed its state transition")
@@ -309,6 +312,28 @@ func TestForkGraphBelowBoundaryCommitKeepsBlockInvalid(t *testing.T) {
 	require.False(t, sawValid.Load())
 }
 
+func TestForkGraphBlobHashMismatchAndPayloadVerdictInAnyOrder(t *testing.T) {
+	const slot = 10
+	root := common.Hash{1}
+	for _, mismatchFirst := range []bool{false, true} {
+		graph := &forkGraphDisk{}
+		if mismatchFirst {
+			graph.MarkBlobHashMismatch(root, slot)
+			graph.MarkHeaderAsInvalid(root)
+		} else {
+			graph.MarkHeaderAsInvalid(root)
+			graph.MarkBlobHashMismatch(root, slot)
+		}
+		require.True(t, graph.FailedStateTransition(root))
+		require.True(t, graph.IsPayloadProcessed(root))
+
+		require.NoError(t, graph.Prune(slot))
+		require.True(t, graph.IsBlockInvalid(root))
+		require.NoError(t, graph.Prune(slot+1))
+		require.False(t, graph.IsBlockInvalid(root), "the entry must keep the slot of the block")
+	}
+}
+
 func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
 	disk := &forkGraphDisk{}
 	root := common.Hash{1}
@@ -323,6 +348,11 @@ func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
 	}
 	for range 10_000 {
 		withVerdict(markFailed)
+		require.True(t, disk.FailedStateTransition(root))
+		require.True(t, disk.IsPayloadProcessed(root))
+		disk.badBlocks.Delete(root)
+
+		withVerdict(func() { disk.MarkBlobHashMismatch(root, 1) })
 		require.True(t, disk.FailedStateTransition(root))
 		require.True(t, disk.IsPayloadProcessed(root))
 		disk.badBlocks.Delete(root)
