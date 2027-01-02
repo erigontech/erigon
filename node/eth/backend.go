@@ -316,17 +316,6 @@ func New(
 		opt(&options)
 	}
 
-	var kzgWarmupDone chan struct{}
-	if config.WarmupKzgCtxOnInit {
-		kzgWarmupDone = make(chan struct{})
-		go func() {
-			defer close(kzgWarmupDone)
-			t := time.Now()
-			kzg.InitKZGCtx()
-			logger.Info("KZG crypto context ready", "took", time.Since(t))
-		}()
-	}
-
 	dirs := stack.Config().Dirs
 
 	tmpdir := dirs.Tmp
@@ -399,7 +388,6 @@ func New(
 		minedBlockObservers:       event.NewObservers[*types.Block](),
 		logger:                    logger,
 		readAheader:               exec.NewBlockReadAheader(),
-		kzgWarmupDone:             kzgWarmupDone,
 		stopNode: func() error {
 			return stack.Close()
 		},
@@ -417,6 +405,16 @@ func New(
 			backend.blockSnapshots.Close()
 		}
 	}()
+
+	if config.WarmupKzgCtxOnInit {
+		backend.kzgWarmupDone = make(chan struct{})
+		go func() {
+			defer close(backend.kzgWarmupDone)
+			t := time.Now()
+			kzg.InitKZGCtx()
+			logger.Info("KZG crypto context ready", "took", time.Since(t))
+		}()
+	}
 
 	// Seed erigondb.toml with the first-start commitment regime (--commitment.plainValues)
 	// before genesis-root computation. On a legacy datadir GenesisToBlock resolves erigondb
