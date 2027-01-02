@@ -40,6 +40,8 @@ type Compiler struct {
 
 	pc, pos int
 
+	lastLine int // index of the last lineStart token
+
 	debug bool
 }
 
@@ -64,6 +66,8 @@ func (c *Compiler) Feed(ch <-chan token) {
 	var prev token
 	for i := range ch {
 		switch i.typ {
+		case lineStart:
+			c.lastLine = len(c.tokens)
 		case number:
 			num := math.MustParseBig256(i.text).Bytes()
 			if len(num) == 0 {
@@ -104,7 +108,7 @@ func (c *Compiler) Compile() (string, []error) {
 	// the stack has been exhausted.
 	for c.pos < len(c.tokens) {
 		if err := c.compileLine(); err != nil {
-			errors = append(errors, err)
+			errors = append(errors, c.lineError(err))
 		}
 	}
 
@@ -121,6 +125,19 @@ func (c *Compiler) Compile() (string, []error) {
 	return bin.String(), errors
 }
 
+// lineError returns the error of an invalid statement that is later on the failed
+// line, if there is one, and err if not. The lexer stops at an invalid statement,
+// so it can only be the token before eof, on the last line.
+func (c *Compiler) lineError(err error) error {
+	i := len(c.tokens) - 2
+	if c.pos <= c.lastLine || c.pos > i || c.tokens[i].typ != invalidStatement {
+		return err
+	}
+	t := c.tokens[i]
+	c.pos = len(c.tokens)
+	return compileErr(t, t.text, lineEnd.String())
+}
+
 // next returns the next token and increments the
 // position.
 func (c *Compiler) next() token {
@@ -133,6 +150,10 @@ func (c *Compiler) next() token {
 // "push 1", "jump @label".
 func (c *Compiler) compileLine() error {
 	n := c.next()
+	// A line that failed can end on eof, and it already has its error.
+	if n.typ == eof {
+		return nil
+	}
 	if n.typ != lineStart {
 		return compileErr(n, n.typ.String(), lineStart.String())
 	}

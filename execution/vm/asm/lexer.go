@@ -219,6 +219,9 @@ func lexLine(l *lexer) stateFn {
 		case r == '"':
 			return lexInsideString
 		default:
+			if l.pos > l.start {
+				l.emit(invalidStatement)
+			}
 			return nil
 		}
 	}
@@ -250,9 +253,10 @@ func lexLabel(l *lexer) stateFn {
 func lexInsideString(l *lexer) stateFn {
 	if l.acceptRunUntil('"') {
 		l.emit(stringValue)
+		return lexLine
 	}
-
-	return lexLine
+	l.emit(invalidStatement)
+	return nil
 }
 
 func lexNumber(l *lexer) stateFn {
