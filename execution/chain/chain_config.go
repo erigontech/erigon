@@ -80,6 +80,9 @@ type Config struct {
 	OsakaTime     *uint64 `json:"osakaTime,omitempty"`
 	AmsterdamTime *uint64 `json:"amsterdamTime,omitempty"`
 	BogotaTime    *uint64 `json:"bogotaTime,omitempty"`
+	// HezeELTime is the activation timestamp of the Heze EL companion fork (EIP-8483 PQ
+	// registration). Placeholder name until the companion fork is officially named.
+	HezeELTime *uint64 `json:"hezeElTime,omitempty"`
 
 	// ZeroNonceStorageAccounts lists this chain's accounts with zero nonce, empty code
 	// and non-empty storage immediately before the Bogota hardfork (EIP-8253).
@@ -122,6 +125,10 @@ type Config struct {
 
 	// (Optional) EIP-8282: The Builder Exit Addresses
 	BuilderExitContract *common.Address `json:"builderExitContractAddress,omitempty"`
+
+	// (Optional) EIP-8483: The validator and builder PQ registration addresses
+	ValidatorPQRegistrationContract *common.Address `json:"validatorPQRegistrationContractAddress,omitempty"`
+	BuilderPQRegistrationContract   *common.Address `json:"builderPQRegistrationContractAddress,omitempty"`
 
 	DefaultBlockGasLimit *uint64 `json:"defaultBlockGasLimit,omitempty"`
 
@@ -413,6 +420,11 @@ func (c *Config) IsBogota(time uint64) bool {
 	return isForked(c.BogotaTime, time)
 }
 
+// IsHezeEL returns whether time is at or after the Heze EL companion fork (EIP-8483).
+func (c *Config) IsHezeEL(time uint64) bool {
+	return isForked(c.HezeELTime, time)
+}
+
 // IsPrague returns whether time is either equal to the Prague fork time or greater.
 func (c *Config) IsPrague(time uint64) bool {
 	return isForked(c.PragueTime, time)
@@ -507,6 +519,10 @@ func (c *Config) SecondsPerSlot() uint64 {
 
 func (c *Config) SystemContracts(time uint64) map[string]accounts.Address {
 	contracts := map[string]accounts.Address{}
+	if c.IsBogota(time) {
+		contracts["BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = c.GetBuilderPQRegistrationContract()
+		contracts["VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = c.GetValidatorPQRegistrationContract()
+	}
 	if c.IsAmsterdam(time) {
 		contracts["BUILDER_DEPOSIT_CONTRACT_ADDRESS"] = c.GetBuilderDepositContract()
 		contracts["BUILDER_EXIT_CONTRACT_ADDRESS"] = c.GetBuilderExitContract()
@@ -523,40 +539,47 @@ func (c *Config) SystemContracts(time uint64) map[string]accounts.Address {
 	return contracts
 }
 
+func configuredContractAddress(override *common.Address, fallback accounts.Address) accounts.Address {
+	if override != nil {
+		return accounts.InternAddress(*override)
+	}
+	return fallback
+}
+
 // GetWithdrawalRequestContract returns the configured EIP-7002 withdrawal request contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetWithdrawalRequestContract() accounts.Address {
-	if c.WithdrawalRequestContract != nil {
-		return accounts.InternAddress(*c.WithdrawalRequestContract)
-	}
-	return params.WithdrawalRequestAddress
+	return configuredContractAddress(c.WithdrawalRequestContract, params.WithdrawalRequestAddress)
 }
 
 // GetConsolidationRequestContract returns the configured EIP-7251 consolidation request contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetConsolidationRequestContract() accounts.Address {
-	if c.ConsolidationRequestContract != nil {
-		return accounts.InternAddress(*c.ConsolidationRequestContract)
-	}
-	return params.ConsolidationRequestAddress
+	return configuredContractAddress(c.ConsolidationRequestContract, params.ConsolidationRequestAddress)
 }
 
 // GetBuilderDepositContract returns the configured EIP-8282 builder deposit contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetBuilderDepositContract() accounts.Address {
-	if c.BuilderDepositContract != nil {
-		return accounts.InternAddress(*c.BuilderDepositContract)
-	}
-	return params.BuilderDepositAddress
+	return configuredContractAddress(c.BuilderDepositContract, params.BuilderDepositAddress)
 }
 
 // GetBuilderExitContract returns the configured EIP-8282 builder exit contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetBuilderExitContract() accounts.Address {
-	if c.BuilderExitContract != nil {
-		return accounts.InternAddress(*c.BuilderExitContract)
-	}
-	return params.BuilderExitAddress
+	return configuredContractAddress(c.BuilderExitContract, params.BuilderExitAddress)
+}
+
+// GetValidatorPQRegistrationContract returns the configured EIP-8483 validator PQ registration
+// contract address, falling back to the default if not set in the chain config.
+func (c *Config) GetValidatorPQRegistrationContract() accounts.Address {
+	return configuredContractAddress(c.ValidatorPQRegistrationContract, params.ValidatorPQRegistrationAddress)
+}
+
+// GetBuilderPQRegistrationContract returns the configured EIP-8483 builder PQ registration
+// contract address, falling back to the default if not set in the chain config.
+func (c *Config) GetBuilderPQRegistrationContract() accounts.Address {
+	return configuredContractAddress(c.BuilderPQRegistrationContract, params.BuilderPQRegistrationAddress)
 }
 
 // CheckCompatible checks whether scheduled fork transitions have been imported
@@ -647,6 +670,7 @@ func (c *Config) forkTimestamps() []forkTimestamp {
 		{name: "bpo5Time", what: "BPO5 fork timestamp", timestamp: c.Bpo5Time, predecessor: "bpo4Time"},
 		{name: "amsterdamTime", what: "Amsterdam fork timestamp", timestamp: c.AmsterdamTime, predecessor: "osakaTime"},
 		{name: "bogotaTime", what: "Bogota fork timestamp", timestamp: c.BogotaTime, predecessor: "amsterdamTime"},
+		{name: "hezeElTime", what: "Heze EL companion fork timestamp", timestamp: c.HezeELTime, predecessor: "amsterdamTime"},
 		{name: "balancerTime", what: "Balancer fork timestamp", timestamp: c.BalancerTime, predecessor: "pragueTime"},
 	}
 }

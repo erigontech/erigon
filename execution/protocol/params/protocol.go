@@ -303,6 +303,22 @@ var BuilderExitAddress = accounts.InternAddress(
 	common.HexToAddress("0x000064D678505AD48F8CCB093BC65613800E8282"),
 )
 
+// EIP-8483 - The validator and builder PQ registration addresses, deployed
+// through the EIP-7997 CREATE2 factory.
+var ValidatorPQRegistrationAddress = accounts.InternAddress(
+	common.HexToAddress("0x8b60B223EedAaffD3d87794C0233a8cB540a8483"),
+)
+
+var BuilderPQRegistrationAddress = accounts.InternAddress(
+	common.HexToAddress("0xfdA7E1f25B9142e1E4E3e2B01cF8Be40620b8483"),
+)
+
+// EIP-8483 - The leanXMSS verifier the registration contracts call. Their
+// bytecode hardcodes this address.
+var LeanXMSSVerifierAddress = accounts.InternAddress(
+	common.HexToAddress("0xF6CC809047689a1aDf3cee4F53D6F1aA980c8483"),
+)
+
 // See EIP-7840: Add blob schedule to EL config files
 type BlobConfig struct {
 	BaseFeeUpdateFraction uint64 `json:"baseFeeUpdateFraction"`

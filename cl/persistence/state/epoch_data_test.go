@@ -122,7 +122,7 @@ func TestValidateEpochDataWordRejectsMalformedFrames(t *testing.T) {
 		require.Error(t, ValidateEpochDataWord(encode(t), clparams.FuluVersion, nil))
 	})
 	t.Run("unsupported version", func(t *testing.T) {
-		require.Error(t, ValidateEpochDataWord(encode(t), clparams.HezeVersion+1, &cfg))
+		require.Error(t, ValidateEpochDataWord(encode(t), clparams.HighestStateVersion+1, &cfg))
 	})
 }
 

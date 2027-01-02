@@ -550,6 +550,28 @@ func TestGasPriceBaseFeeFromTipHead(t *testing.T) {
 	require.Equal(t, want, (*uint256.Int)(price))
 }
 
+func TestEthConfigPQRegistrationContracts(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = common.NewUint64(10)
+	validator, builder := common.Address{0xa1}, common.Address{0xb1}
+	cfg.ValidatorPQRegistrationContract = &validator
+	cfg.BuilderPQRegistrationContract = &builder
+
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(cfg))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	beforeBogota := hexutil.Uint64(9)
+	resp, err := api.Config(t.Context(), &beforeBogota)
+	require.NoError(t, err)
+	require.NotNil(t, resp.Next)
+	for key, want := range map[string]common.Address{
+		"VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS": validator,
+		"BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS":   builder,
+	} {
+		require.NotContains(t, resp.Current.SystemContracts, key)
+		require.Equal(t, want, resp.Next.SystemContracts[key], key)
+	}
+}
+
 func TestEthConfig(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")

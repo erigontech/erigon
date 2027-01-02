@@ -34,7 +34,7 @@ const (
 	// maxPendingGloasSidecars caps the number of sidecars queued for later processing
 	maxPendingGloasSidecars = 4096
 	// maxPendingGloasVerificationsPerPass bounds the KZG work of one retry pass: the columns of one mainnet block.
-	// The relay queue has the same size, so it can hold the relays of a whole pass.
+	// It equals the relay burst limit, so the relay queue can hold the relays of a whole pass.
 	maxPendingGloasVerificationsPerPass = gossipmgr.RelayQueueSize
 )
 

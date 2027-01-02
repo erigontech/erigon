@@ -144,6 +144,11 @@ func (b *BeaconState) baseOffsetSSZ() uint32 {
 		size += uint32((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch) * uint32(cfg.PtcSize) * 8               // ptc_window (Vector[Vector[uint64, PTC_SIZE]])
 	}
 
+	if b.version.IsHezeLineage() {
+		size -= 72 + 4 + 8 + 8 // eth1_data, eth1_data_votes offset, eth1_deposit_index, deposit_requests_start_index
+		size += 4 + 4          // validator_pq_registrations, builder_pq_registrations offsets
+	}
+
 	return size
 }
 
@@ -155,8 +160,11 @@ func (b *BeaconState) EncodeSSZ(buf []byte) ([]byte, error) {
 func (b *BeaconState) getSchema() []any {
 	s := []any{
 		&b.genesisTime, b.genesisValidatorsRoot[:], &b.slot, b.fork, b.latestBlockHeader, b.blockRoots, b.stateRoots, b.historicalRoots,
-		b.eth1Data, b.eth1DataVotes, &b.eth1DepositIndex, b.validators, b.balances, b.randaoMixes, b.slashings,
 	}
+	if !b.version.IsHezeLineage() {
+		s = append(s, b.eth1Data, b.eth1DataVotes, &b.eth1DepositIndex)
+	}
+	s = append(s, b.validators, b.balances, b.randaoMixes, b.slashings)
 	if b.version == clparams.Phase0Version {
 		return append(s, b.previousEpochAttestations, b.currentEpochAttestations, &b.justificationBits, &b.previousJustifiedCheckpoint, &b.currentJustifiedCheckpoint,
 			&b.finalizedCheckpoint)
@@ -176,7 +184,10 @@ func (b *BeaconState) getSchema() []any {
 	}
 	if b.version >= clparams.ElectraVersion {
 		// Electra fields
-		s = append(s, &b.depositRequestsStartIndex, &b.depositBalanceToConsume, &b.exitBalanceToConsume, &b.earliestExitEpoch, &b.consolidationBalanceToConsume,
+		if !b.version.IsHezeLineage() {
+			s = append(s, &b.depositRequestsStartIndex)
+		}
+		s = append(s, &b.depositBalanceToConsume, &b.exitBalanceToConsume, &b.earliestExitEpoch, &b.consolidationBalanceToConsume,
 			&b.earliestConsolidationEpoch, b.pendingDeposits, b.pendingPartialWithdrawals, b.pendingConsolidations)
 	}
 	if b.version >= clparams.FuluVersion {
@@ -184,6 +195,9 @@ func (b *BeaconState) getSchema() []any {
 	}
 	if b.version >= clparams.GloasVersion {
 		s = append(s, b.builders, &b.nextWithdrawalBuilderIndex, b.executionPayloadAvailability, b.builderPendingPayments, b.builderPendingWithdrawals, b.latestExecutionPayloadBid, b.payloadExpectedWithdrawals, b.ptcWindow)
+	}
+	if b.version.IsHezeLineage() {
+		s = append(s, b.validatorPQRegistrations, b.builderPQRegistrations)
 	}
 	return s
 }
@@ -215,6 +229,12 @@ func (b *BeaconState) DecodeSSZ(buf []byte, version int) error {
 		b.payloadExpectedWithdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(b.beaconConfig.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ())
 		b.ptcWindow = solid.NewUint64VectorOfVectors(int((2+b.beaconConfig.MinSeedLookahead)*b.beaconConfig.SlotsPerEpoch), int(b.beaconConfig.PtcSize))
 	}
+	b.validatorPQPositions = nil
+	b.validatorPQRemoved = false
+	if b.version.IsHezeLineage() {
+		b.validatorPQRegistrations = solid.NewValidatorPQRegistrationList(b.beaconConfig.ValidatorRegistryLimit)
+		b.builderPQRegistrations = solid.NewBuilderPQRegistrationList(b.beaconConfig.BuilderRegistryLimit)
+	}
 	if err := ssz2.UnmarshalSSZ(buf, version, b.getSchema()...); err != nil {
 		return err
 	}
@@ -229,7 +249,9 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 	size = int(b.baseOffsetSSZ())
 	// Add the variable-size field data (only fields where Static() == false).
 	size += b.historicalRoots.EncodingSizeSSZ()
-	size += b.eth1DataVotes.EncodingSizeSSZ()
+	if !b.version.IsHezeLineage() {
+		size += b.eth1DataVotes.EncodingSizeSSZ()
+	}
 	size += b.validators.EncodingSizeSSZ()
 	size += b.balances.Length() * 8
 	if b.version == clparams.Phase0Version {
@@ -256,6 +278,10 @@ func (b *BeaconState) EncodingSizeSSZ() (size int) {
 		size += b.builderPendingWithdrawals.EncodingSizeSSZ()
 		size += b.latestExecutionPayloadBid.EncodingSizeSSZ()
 		size += b.payloadExpectedWithdrawals.EncodingSizeSSZ()
+	}
+	if b.version.IsHezeLineage() {
+		size += b.validatorPQRegistrations.EncodingSizeSSZ()
+		size += b.builderPQRegistrations.EncodingSizeSSZ()
 	}
 	return
 }

@@ -207,6 +207,10 @@ func validateEnvelopeAgainstBlockStateFree(
 	if envelope.ExecutionRequests == nil {
 		return errors.New("envelope missing execution_requests")
 	}
+	if envelope.ExecutionRequests.Version() != block.Version() {
+		return fmt.Errorf("envelope execution requests version %d does not match block version %d",
+			envelope.ExecutionRequests.Version(), block.Version())
+	}
 	requestsRoot, err := envelope.ExecutionRequests.HashSSZ()
 	if err != nil {
 		return fmt.Errorf("failed to hash execution_requests: %w", err)

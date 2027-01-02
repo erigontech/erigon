@@ -92,7 +92,7 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		// available. This is more reliable than deriving the version from the slot
 		// when running against devnets whose custom config may not be fully loaded.
 		if hdr := resp.Header.Get("Eth-Consensus-Version"); hdr != "" {
-			if hdrVersion := cycleDetectVersion(hdr); hdrVersion != stateVersion {
+			if hdrVersion, ok := cycleDetectVersion(hdr); ok && hdrVersion != stateVersion {
 				log.Info("[Checkpoint Sync] Overriding config-derived version with Eth-Consensus-Version header",
 					"configVersion", stateVersion, "headerVersion", hdrVersion)
 				stateVersion = hdrVersion
@@ -220,25 +220,11 @@ func normalizeCheckpointURL(uri string) string {
 }
 
 // cycleDetectVersion maps the Eth-Consensus-Version header to a clparams version.
-func cycleDetectVersion(header string) clparams.StateVersion {
-	switch strings.ToLower(header) {
-	case "phase0":
-		return clparams.Phase0Version
-	case "altair":
-		return clparams.AltairVersion
-	case "bellatrix":
-		return clparams.BellatrixVersion
-	case "capella":
-		return clparams.CapellaVersion
-	case "deneb":
-		return clparams.DenebVersion
-	case "electra":
-		return clparams.ElectraVersion
-	case "fulu":
-		return clparams.FuluVersion
-	case "gloas", "glamsterdam":
-		return clparams.GloasVersion
-	default:
-		return clparams.GloasVersion // Assume latest
+func cycleDetectVersion(header string) (clparams.StateVersion, bool) {
+	name := strings.ToLower(header)
+	if name == "glamsterdam" {
+		return clparams.GloasVersion, true
 	}
+	version, err := clparams.StringToClVersion(name)
+	return version, err == nil
 }
