@@ -25,13 +25,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -298,18 +304,13 @@ func (b valueFastJSON) MarshalFastJSONTo(w *jsonstream.Stream) error {
 	return nil
 }
 
-func TestNotifyUsesFastJSON(t *testing.T) {
-	t.Parallel()
-
-	for payload, want := range map[any]string{streamedPayload{}: `"0xab"`, (*valueFastJSON)(nil): "null", &valueFastJSON{data: []byte{0xab}}: `"0xab"`} {
-		n := &RemoteNotifier{sub: &Subscription{ID: "0x1"}}
-		if err := n.Notify("0x1", payload); err != nil {
-			t.Fatal(err)
-		}
-		if len(n.buffer) != 1 || string(n.buffer[0]) != want {
-			t.Fatalf("%T: want %s, got %#v", payload, want, n.buffer)
-		}
-	}
+// newActiveNotifier returns a notifier of subscription 0x9a whose ID the client already has.
+func newActiveNotifier(conn jsonWriter, namespace string) *RemoteNotifier {
+	n := newRemoteNotifier(&handler{conn: conn}, namespace)
+	n.prefix = notificationPrefix(namespace, "0x9a")
+	n.sub = &Subscription{ID: "0x9a"}
+	n.activate()
+	return n
 }
 
 type wireOnly struct{ v int }
@@ -343,8 +344,8 @@ func TestNotificationMatchesMarshalledMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 		w := &captureWriter{}
-		n := &RemoteNotifier{h: &handler{conn: w}, prefix: notificationPrefix(namespace, "0x9a"), activated: true}
-		if err := n.send(result); err != nil {
+		n := newActiveNotifier(w, namespace)
+		if err := n.Notify("0x9a", result); err != nil {
 			t.Fatal(err)
 		}
 		if got := w.got; !bytes.Equal(got, want) {
@@ -360,9 +361,9 @@ type emptyStreamed struct{}
 func (emptyStreamed) MarshalFastJSONTo(*jsonstream.Stream) error { return nil }
 
 func TestNotifyStreamsTheNotification(t *testing.T) {
-	for payload, result := range map[any]string{streamedPayload{}: `"0xab"`, 7: `7`, (*valueFastJSON)(nil): `null`, emptyStreamed{}: `null`, common.Hash{0xab}: `"0xab00000000000000000000000000000000000000000000000000000000000000"`} {
+	for payload, result := range map[any]string{streamedPayload{}: `"0xab"`, 7: `7`, (*valueFastJSON)(nil): `null`, &valueFastJSON{data: []byte{0xab}}: `"0xab"`, emptyStreamed{}: `null`, common.Hash{0xab}: `"0xab00000000000000000000000000000000000000000000000000000000000000"`} {
 		w := &captureWriter{}
-		n := &RemoteNotifier{h: &handler{conn: w}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}, activated: true}
+		n := newActiveNotifier(w, "eth")
 		if err := n.Notify("0x9a", payload); err != nil {
 			t.Fatal(err)
 		}
@@ -375,7 +376,7 @@ func TestNotifyStreamsTheNotification(t *testing.T) {
 // A pending-tx hash is sent to every subscriber, so it must not go through reflection:
 // only the any box and the envelope's rawResponse box may allocate.
 func TestNotifyHashSkipsReflection(t *testing.T) {
-	n := &RemoteNotifier{h: &handler{conn: discardWriter{}}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}, activated: true}
+	n := newActiveNotifier(discardWriter{}, "eth")
 	h := common.Hash{0xab}
 	allocs := testing.AllocsPerRun(100, func() {
 		if err := n.Notify("0x9a", h); err != nil {
@@ -384,21 +385,6 @@ func TestNotifyHashSkipsReflection(t *testing.T) {
 	})
 	if !race.Enabled && allocs > 2 { // the race detector allocates inside sync.Pool
 		t.Fatalf("Notify(hash) allocates %.0f times, want at most 2", allocs)
-	}
-}
-
-// A notification buffered before activation carries a result too.
-func TestBufferedNotificationOfEmptyMarshallerCarriesNull(t *testing.T) {
-	w := &captureWriter{}
-	n := &RemoteNotifier{h: &handler{conn: w}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}}
-	if err := n.Notify("0x9a", emptyStreamed{}); err != nil {
-		t.Fatal(err)
-	}
-	if err := n.activate(); err != nil {
-		t.Fatal(err)
-	}
-	if want := `{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"0x9a","result":null}}`; string(w.got) != want {
-		t.Fatalf("notification = %s, want %s", w.got, want)
 	}
 }
 
@@ -419,13 +405,20 @@ func (discardWriter) WriteJSON(context.Context, any) error { return nil }
 func (discardWriter) closed() <-chan any                   { return nil }
 func (discardWriter) remoteAddr() string                   { return "" }
 
+type encodedPayload []byte
+
+func (p encodedPayload) MarshalFastJSONTo(w *jsonstream.Stream) error {
+	w.WriteRawBytes(p)
+	return nil
+}
+
 // Every subscriber gets the same encoded result, so wrapping it for one subscriber must not
 // allocate its size: at 2000 subscribers a block's receipts would be allocated 2000 times.
 func TestNotifySendDoesNotAllocateResult(t *testing.T) {
-	result := json.RawMessage(`"` + strings.Repeat("x", 160*1024) + `"`)
-	n := &RemoteNotifier{h: &handler{conn: discardWriter{}}, prefix: notificationPrefix("eth", "0x9a"), activated: true}
+	result := encodedPayload(`"` + strings.Repeat("x", 160*1024) + `"`)
+	n := newActiveNotifier(discardWriter{}, "eth")
 	send := func() {
-		if err := n.send(result); err != nil {
+		if err := n.Notify("0x9a", result); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -637,20 +630,396 @@ func TestSubscriptionLimitFreesSlotOfFailedSubscribeWithinBatch(t *testing.T) {
 	}
 }
 
-type failingWriter struct {
-	discardWriter
-	err error
+// eventsService sends count notifications to each subscriber and counts those Notify took.
+type eventsService struct {
+	count    int
+	padding  string // sent with each event
+	coalesce bool
+	notified atomic.Int64
+	ended    atomic.Bool
 }
 
-func (w failingWriter) WriteJSON(context.Context, any) error { return w.err }
+func (s *eventsService) Events(ctx context.Context) (*Subscription, error) {
+	notifier, supported := NotifierFromContext(ctx)
+	if !supported {
+		return nil, ErrNotificationsUnsupported
+	}
+	sub := notifier.CreateSubscription()
+	send := func() {
+		for i := range s.count {
+			var event any = i
+			if s.padding != "" {
+				event = s.padding
+			}
+			if notifier.Notify(sub.ID, event) != nil {
+				return
+			}
+			s.notified.Add(1)
+		}
+	}
+	go func() {
+		defer s.ended.Store(true)
+		if s.coalesce {
+			_ = CoalesceNotifications(notifier, send)
+		} else {
+			send()
+		}
+	}()
+	return sub, nil
+}
 
-func TestFailedActivateStopsBuffering(t *testing.T) {
+func serveEvents(ctx context.Context, t *testing.T, count int, coalesce bool, wrap func(net.Conn) Conn) (*eventsService, net.Conn) {
+	service, _, conn := serveEventsOn(ctx, t, count, coalesce, func(c net.Conn) ServerCodec { return NewCodec(wrap(c)) })
+	return service, conn
+}
+
+func serveEventsOn(ctx context.Context, t *testing.T, count int, coalesce bool, newCodec func(net.Conn) ServerCodec) (*eventsService, *Server, net.Conn) {
+	logger := log.New()
+	logger.SetHandler(log.DiscardHandler())
+	server := newTestServer(logger)
+	service := &eventsService{count: count, coalesce: coalesce}
+	require.NoError(t, server.RegisterName("events", service))
+	clientConn, serverConn := net.Pipe()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		server.ServeCodecWithContext(ctx, newCodec(serverConn))
+	}()
+	t.Cleanup(func() {
+		clientConn.Close()
+		<-served
+	})
+	return service, server, clientConn
+}
+
+const (
+	subscribeEvents = `{"jsonrpc":"2.0","id":1,"method":"events_subscribe","params":["events"]}`
+	sleepOneMinute  = `{"jsonrpc":"2.0","id":2,"method":"test_sleep","params":[60000000000]}`
+)
+
+// Until the client has its subscription ID, events must wait at their source, whose queue is
+// bounded, and not pile up in the notifier.
+func TestNotifyWaitsForSubscriptionAnswer(t *testing.T) {
 	t.Parallel()
-	want := errors.New("write timeout")
-	n := &RemoteNotifier{h: &handler{conn: failingWriter{err: want}}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}}
+	for name, test := range map[string]struct {
+		request  string
+		coalesce bool
+	}{
+		"client does not read the answer":          {request: subscribeEvents, coalesce: true},
+		"slow call in the same batch":              {request: "[" + subscribeEvents + "," + sleepOneMinute + "]", coalesce: true},
+		"slow call, notifications sent one by one": {request: "[" + subscribeEvents + "," + sleepOneMinute + "]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const count = 100
+				service, conn := serveEvents(t.Context(), t, count, test.coalesce, func(c net.Conn) Conn { return c })
+				_, err := conn.Write([]byte(test.request))
+				require.NoError(t, err)
 
-	require.NoError(t, n.Notify("0x9a", "before activation"))
-	require.ErrorIs(t, n.activate(), want)
-	require.ErrorIs(t, n.Notify("0x9a", "after the failed flush"), want)
-	require.Empty(t, n.buffer)
+				synctest.Wait()
+				require.Zero(t, service.notified.Load(), "notifications accepted before the subscription was answered")
+
+				in := json.NewDecoder(conn)
+				var answer json.RawMessage
+				require.NoError(t, in.Decode(&answer))
+				answers, _, err := parseMessage(answer, 0)
+				require.NoError(t, err)
+				require.Equal(t, "1", string(answers[0].ID))
+				var id string
+				require.NoError(t, json.Unmarshal(answers[0].Result, &id))
+				require.NotEmpty(t, id)
+				for i := range count {
+					_, event, err := readAndValidateMessage(in)
+					require.NoError(t, err)
+					require.NotNil(t, event)
+					require.Equal(t, id, event.ID)
+					require.Equal(t, fmt.Sprint(i), string(event.Result))
+				}
+			})
+		})
+	}
+}
+
+// slowBatchCodec gives other writers time to go before a batch answer.
+type slowBatchCodec struct{ ServerCodec }
+
+func (c slowBatchCodec) WriteJSON(ctx context.Context, v any) error {
+	if _, ok := v.(rawBatch); ok {
+		time.Sleep(time.Second)
+	}
+	return c.ServerCodec.WriteJSON(ctx, v)
+}
+
+func TestNotifyWaitsUntilTheBatchAnswerIsWritten(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		_, _, conn := serveEventsOn(t.Context(), t, 1, false, func(c net.Conn) ServerCodec { return slowBatchCodec{NewCodec(c)} })
+		_, err := conn.Write([]byte("[" + subscribeEvents + "]"))
+		require.NoError(t, err)
+		in := json.NewDecoder(conn)
+		var answers []jsonrpcMessage
+		require.NoError(t, in.Decode(&answers), "the event came before the answer")
+		_, event, err := readAndValidateMessage(in)
+		require.NoError(t, err)
+		require.NotNil(t, event)
+	})
+}
+
+// Events that wait for their subscription's answer must not hold back other answers on the connection.
+func TestWaitingNotificationsDoNotHoldOtherAnswers(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		_, conn := serveEvents(t.Context(), t, 1, true, func(c net.Conn) Conn { return &heldConn{Conn: c} })
+		_, err := conn.Write([]byte("[" + subscribeEvents + "," + sleepOneMinute + "]"))
+		require.NoError(t, err)
+		synctest.Wait()
+
+		_, err = conn.Write([]byte(`{"jsonrpc":"2.0","id":3,"method":"rpc_modules"}`))
+		require.NoError(t, err)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+		var msg jsonrpcMessage
+		require.NoError(t, json.NewDecoder(conn).Decode(&msg))
+		require.Equal(t, "3", string(msg.ID))
+	})
+}
+
+// A client that misses a notification must not stay connected and wait for events that never come.
+func TestFailedNotificationClosesTheConnection(t *testing.T) {
+	t.Parallel()
+	held := func(c net.Conn) Conn { return &heldConn{Conn: c} }
+	for name, test := range map[string]struct {
+		size     int
+		coalesce bool
+		wrap     func(net.Conn) Conn
+	}{
+		"held until the last flush": {size: 100, coalesce: true, wrap: held},
+		"too large to hold":         {size: heldWriteLimit, coalesce: true, wrap: held},
+		"sent alone":                {size: 100, wrap: held},
+		"plain codec":               {size: 100, wrap: func(c net.Conn) Conn { return c }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				service, conn := serveEvents(t.Context(), t, 1, test.coalesce, test.wrap)
+				service.padding = strings.Repeat("x", test.size)
+				_, err := conn.Write([]byte(subscribeEvents))
+				require.NoError(t, err)
+				answer, _, err := readAndValidateMessage(json.NewDecoder(conn))
+				require.NoError(t, err)
+				require.NotNil(t, answer)
+
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(defaultWriteTimeout+2*time.Second)))
+				time.Sleep(defaultWriteTimeout + time.Second)
+				require.True(t, service.ended.Load())
+				_, err = io.ReadAll(conn)
+				require.NoError(t, err, "the connection is still open")
+			})
+		})
+	}
+}
+
+// failingDeadlineConn fails the setDeadlines-th deadline set after it is armed.
+type failingDeadlineConn struct {
+	net.Conn
+	armed        atomic.Bool
+	setDeadlines atomic.Int64
+}
+
+func (c *failingDeadlineConn) SetWriteDeadline(deadline time.Time) error {
+	if c.armed.Load() && c.setDeadlines.Add(-1) == 0 {
+		return errors.New("cannot set the deadline")
+	}
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func TestFailedWriteDeadlineClosesTheConnection(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		coalesce bool
+		failAt   int64
+	}{
+		"last flush": {coalesce: true, failAt: 2}, // the first one is set when the notification is held
+		"sent alone": {failAt: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				failing := &failingDeadlineConn{}
+				failing.setDeadlines.Store(test.failAt)
+				_, conn := serveEvents(t.Context(), t, 1, test.coalesce, func(c net.Conn) Conn {
+					failing.Conn = c
+					return &heldConn{Conn: failing}
+				})
+				_, err := conn.Write([]byte(subscribeEvents))
+				require.NoError(t, err)
+				synctest.Wait()
+				failing.armed.Store(true)
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+				answer, _, err := readAndValidateMessage(json.NewDecoder(conn))
+				require.NoError(t, err)
+				require.NotNil(t, answer)
+
+				_, err = io.ReadAll(conn)
+				require.NoError(t, err, "the connection is still open")
+			})
+		})
+	}
+}
+
+// The connection can outlive the context it was served with, and its client still gets the answer.
+func TestCanceledContextDoesNotEndAnAnsweredSubscription(t *testing.T) {
+	t.Parallel()
+	for name, coalesce := range map[string]bool{"coalesced": true, "one by one": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				_, conn := serveEvents(ctx, t, 1, coalesce, func(c net.Conn) Conn { return c })
+				_, err := conn.Write([]byte("[" + subscribeEvents + "," + sleepOneMinute + "]"))
+				require.NoError(t, err)
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+
+				in := json.NewDecoder(conn)
+				var answers []jsonrpcMessage
+				require.NoError(t, in.Decode(&answers))
+				require.Equal(t, "1", string(answers[0].ID))
+				require.Nil(t, answers[0].Error)
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+				_, event, err := readAndValidateMessage(in)
+				require.NoError(t, err)
+				require.NotNil(t, event)
+			})
+		})
+	}
+}
+
+func TestDisconnectReleasesWaitingNotifications(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct{ coalesce, contextEnded bool }{
+		"coalesced":                   {coalesce: true},
+		"one by one":                  {},
+		"after the context has ended": {contextEnded: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				service, conn := serveEvents(ctx, t, 1, test.coalesce, func(c net.Conn) Conn { return c })
+				_, err := conn.Write([]byte("[" + subscribeEvents + "," + sleepOneMinute + "]"))
+				require.NoError(t, err)
+				if test.contextEnded {
+					synctest.Wait()
+					cancel()
+				}
+				synctest.Wait()
+				require.False(t, service.ended.Load())
+
+				conn.Close()
+				synctest.Wait()
+				require.True(t, service.ended.Load(), "the sender still waits for the slow call")
+				require.Zero(t, service.notified.Load())
+			})
+		})
+	}
+}
+
+func TestServerStopReleasesWaitingNotificationsAfterCancel(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		service, server, conn := serveEventsOn(ctx, t, 1, false, func(c net.Conn) ServerCodec { return NewCodec(c) })
+		_, err := conn.Write([]byte("[" + subscribeEvents + "," + sleepOneMinute + "]"))
+		require.NoError(t, err)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		require.False(t, service.ended.Load())
+
+		server.Stop()
+		synctest.Wait()
+		require.True(t, service.ended.Load(), "the sender still waits for the slow call")
+		require.Zero(t, service.notified.Load())
+	})
+}
+
+// Other calls share the connection, so a call that has no time left to be sent must not close it.
+func TestExpiredCallKeepsTheConnection(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		logger := log.New()
+		logger.SetHandler(log.DiscardHandler())
+		server := newTestServer(logger)
+		client := DialInProc(server, logger)
+		defer client.Close()
+		inFlight := make(chan error, 1)
+		go func() { inFlight <- client.CallContext(t.Context(), nil, "test_sleep", 2*time.Second) }()
+		synctest.Wait()
+
+		expired, cancel := context.WithDeadline(t.Context(), time.Now())
+		defer cancel()
+		for range 100 { // the client can also see the deadline before it writes
+			require.ErrorIs(t, client.CallContext(expired, nil, "test_sleep", time.Duration(0)), context.DeadlineExceeded)
+		}
+		require.NoError(t, client.CallContext(t.Context(), nil, "test_sleep", time.Duration(0)))
+		require.NoError(t, <-inFlight)
+	})
+}
+
+type closeCountingConn struct {
+	net.Conn
+	closes atomic.Int64
+}
+
+func (c *closeCountingConn) Close() error {
+	c.closes.Add(1)
+	return c.Conn.Close()
+}
+
+func TestFailedWriteClosesTheCodecOnce(t *testing.T) {
+	t.Parallel()
+	client, server := net.Pipe()
+	client.Close()
+	conn := &closeCountingConn{Conn: server}
+	codec := NewCodec(conn)
+	require.Error(t, codec.WriteJSON(t.Context(), rawResponse("1")))
+	select {
+	case <-codec.closed():
+	default:
+		t.Error("the codec is still open")
+	}
+	codec.Close()
+	require.EqualValues(t, 1, conn.closes.Load())
+}
+
+func TestFailedWebsocketWriteDeadlineClosesTheConnection(t *testing.T) {
+	t.Parallel()
+	writeErr := make(chan error, 1)
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			writeErr <- err
+			return
+		}
+		failing := &failingDeadlineConn{}
+		failing.setDeadlines.Store(1)
+		failing.armed.Store(true)
+		codec := newWebsocketCodec(conn, &heldConn{Conn: failing}, nil, wsMessageSizeLimit, "", nil, "")
+		writeErr <- codec.WriteJSON(r.Context(), rawResponse("1"))
+		<-r.Context().Done()
+	}))
+	defer httpServer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpServer.URL, "http"), nil) //nolint:bodyclose
+	require.NoError(t, err)
+	defer conn.CloseNow() //nolint:errcheck
+	require.ErrorContains(t, <-writeErr, "cannot set the deadline")
+	_, _, err = conn.Read(ctx)
+	require.Error(t, err)
+	require.NoError(t, ctx.Err(), "the connection is still open")
 }

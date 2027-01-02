@@ -180,6 +180,7 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 	}
 
 	h := s.newConnHandler(context.WithValue(connCtx, peerInfoContextKey{}, codec.peerInfo()), codec)
+	h.connEnded = make(chan struct{})
 	for {
 		msgs, batch, err := readBatch(codec, s.batchLimit, s.logger)
 		if tooLarge, ok := errors.AsType[*batchTooLargeError](err); ok {
@@ -189,7 +190,7 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 		if err != nil {
 			// The connection is gone, so there is no point in finishing calls that
 			// are still being served on it. Cancel them before waiting for them.
-			h.cancelRoot()
+			h.endConn()
 			h.close(err, nil)
 			return
 		}

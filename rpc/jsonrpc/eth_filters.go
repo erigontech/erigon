@@ -17,7 +17,9 @@
 package jsonrpc
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/erigontech/erigon/common/dbg"
@@ -161,14 +163,12 @@ func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.Logs
 	return res.Logs, nil
 }
 
-// subscribeRPC runs the shared subscription skeleton: subscription creation and a
-// goroutine that pumps items from the source channel into notify until the channel
-// closes or the client goes away. Callers guard their own preconditions before calling.
+// subscribeRPC creates a subscription and sends its events.
 // subscribe runs synchronously, before the subscription exists, so an item produced
-// while the client is still receiving its subscription ID queues instead of being lost;
-// it returns the item channel plus an unsubscribe func. notify receives an emit func
-// that sends a payload to the client, logging on failure.
-func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func(), error), notify func(emit func(payload any), item T), closedWarn string) (*rpc.Subscription, error) {
+// while the client is still receiving its subscription ID queues in the channel, and is
+// lost only when the channel is full; it returns the item channel plus an unsubscribe func.
+// notify sends the payloads of an item with emit, and returns at the first error of emit.
+func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func(), error), notify func(emit func(payload any) error, item T) error, closedWarn string) (*rpc.Subscription, error) {
 	notifier, supported := rpc.NotifierFromContext(ctx)
 	if !supported {
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
@@ -184,10 +184,8 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 		defer dbg.LogPanic()
 		defer unsubscribe()
 
-		emit := func(payload any) {
-			if err := notifier.Notify(rpcSub.ID, payload); err != nil {
-				log.Warn("[rpc] error while notifying subscription", "err", err)
-			}
+		emit := func(payload any) error {
+			return notifyOrSkip(notifier, rpcSub.ID, payload, log.Root())
 		}
 		for {
 			select {
@@ -196,14 +194,16 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 					log.Warn(closedWarn)
 					return
 				}
+				var notifyErr error
 				err := rpc.CoalesceNotifications(notifier, func() {
-					notify(emit, item)
-					for range len(ch) {
-						notify(emit, <-ch)
+					notifyErr = notify(emit, item)
+					for n := len(ch); n > 0 && notifyErr == nil; n-- {
+						notifyErr = notify(emit, <-ch)
 					}
 				})
-				if err != nil {
-					log.Warn("[rpc] notification batch write failed, connection closed", "err", err)
+				if err := cmp.Or(notifyErr, err); err != nil {
+					log.Warn("[rpc] notification failed, subscription stopped", "err", err)
+					return
 				}
 			case <-rpcSub.Err():
 				return
@@ -212,6 +212,17 @@ func subscribeRPC[T any](ctx context.Context, subscribe func() (<-chan T, func()
 	}()
 
 	return rpcSub, nil
+}
+
+// notifyOrSkip sends payload to the client. A payload that cannot be encoded is logged and
+// skipped, so it does not end the subscription.
+func notifyOrSkip(notifier rpc.Notifier, id rpc.ID, payload any, logger log.Logger) error {
+	err := notifier.Notify(id, payload)
+	if errors.Is(err, rpc.ErrNotificationEncoding) {
+		logger.Warn("[rpc] notification skipped", "err", err)
+		return nil
+	}
+	return err
 }
 
 type fastMarshaler interface {
@@ -260,10 +271,11 @@ func (api *APIImpl) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
 			}
 			return headers, func() { api.filters.UnsubscribeHeads(id) }, nil
 		},
-		func(emit func(payload any), h *rpchelper.Shared[*types.Header]) {
-			if h != nil && h.Value != nil {
-				emit(sharedJSON[*types.Header, *types.Header]{h, headerValue})
+		func(emit func(payload any) error, h *rpchelper.Shared[*types.Header]) error {
+			if h == nil || h.Value == nil {
+				return nil
 			}
+			return emit(sharedJSON[*types.Header, *types.Header]{h, headerValue})
 		},
 		"[rpc] new heads channel was closed")
 }
@@ -290,16 +302,22 @@ func (api *APIImpl) subscribePendingTransactions(ctx context.Context, chanSize i
 			}
 			return txsCh, func() { api.filters.UnsubscribePendingTxs(id) }, nil
 		},
-		func(emit func(payload any), txs []types.Transaction) {
+		func(emit func(payload any) error, txs []types.Transaction) error {
 			for _, t := range txs {
-				if t != nil {
-					if fullTx {
-						emit(newRPCPendingTransaction(t))
-					} else {
-						emit(t.Hash())
-					}
+				if t == nil {
+					continue
+				}
+				var payload any
+				if fullTx {
+					payload = newRPCPendingTransaction(t)
+				} else {
+					payload = t.Hash()
+				}
+				if err := emit(payload); err != nil {
+					return err
 				}
 			}
+			return nil
 		},
 		"[rpc] new pending transactions channel was closed")
 }
@@ -317,10 +335,11 @@ func (api *APIImpl) Logs(ctx context.Context, crit filters.FilterCriteria) (*rpc
 			}
 			return logs, func() { api.filters.UnsubscribeLogs(id) }, nil
 		},
-		func(emit func(payload any), h *types.Log) {
-			if h != nil {
-				emit(h)
+		func(emit func(payload any) error, h *types.Log) error {
+			if h == nil {
+				return nil
 			}
+			return emit(h)
 		},
 		"[rpc] log channel was closed")
 }
@@ -342,10 +361,11 @@ func (api *APIImpl) TransactionReceipts(ctx context.Context, crit *filters.Recei
 			}
 			return receipts, func() { api.filters.UnsubscribeReceipts(id) }, nil
 		},
-		func(emit func(payload any), r *rpchelper.Shared[[]*remoteproto.SubscribeReceiptsReply]) {
-			if r != nil && len(r.Value) > 0 {
-				emit(sharedJSON[[]*remoteproto.SubscribeReceiptsReply, ethutils.RPCReceipts]{r, subscribeReceiptsValue})
+		func(emit func(payload any) error, r *rpchelper.Shared[[]*remoteproto.SubscribeReceiptsReply]) error {
+			if r == nil || len(r.Value) == 0 {
+				return nil
 			}
+			return emit(sharedJSON[[]*remoteproto.SubscribeReceiptsReply, ethutils.RPCReceipts]{r, subscribeReceiptsValue})
 		},
 		"[rpc] receipts channel was closed")
 }

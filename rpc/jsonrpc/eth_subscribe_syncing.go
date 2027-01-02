@@ -87,9 +87,10 @@ func NewEthSyncingSubscriptionAPI(filters *rpchelper.Filters, logger log.Logger)
 }
 
 // Syncing implements eth_subscribe "syncing". The first message is the last
-// known sync state, then every SYNCING event pushed by the node follows. The
-// payload is a syncingResult object when syncing, or the boolean false when
-// not.
+// known sync state, if the node has pushed one, then the SYNCING events pushed
+// by the node follow; when the client is slow, the oldest waiting ones are
+// dropped. The payload is a syncingResult object when syncing, or the boolean
+// false when not.
 func (api *EthSyncingSubscriptionAPI) Syncing(ctx context.Context) (*rpc.Subscription, error) {
 	if api.filters == nil {
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
@@ -115,8 +116,9 @@ func (api *EthSyncingSubscriptionAPI) Syncing(ctx context.Context) (*rpc.Subscri
 				if !ok {
 					return
 				}
-				if err := notifier.Notify(rpcSub.ID, syncingPayload(reply)); err != nil {
-					api.logger.Warn("[rpc] error while notifying syncing subscription", "err", err)
+				if err := notifyOrSkip(notifier, rpcSub.ID, syncingPayload(reply), api.logger); err != nil {
+					api.logger.Warn("[rpc] notification failed, syncing subscription stopped", "err", err)
+					return
 				}
 			case <-rpcSub.Err():
 				return

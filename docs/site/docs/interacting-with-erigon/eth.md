@@ -479,9 +479,16 @@ Besides the standard kinds `"newHeads"`, `"logs"`, `"newPendingTransactions"` an
 `"newPendingTransactionsWithBody"`, which pushes full pending transactions, as
 `"newPendingTransactions"` does with `true` as its second parameter.
 
-Each subscription buffers its notifications. Except for `syncing`, a client that does
-not read them fast enough loses the notifications that arrive while its buffer is full;
-for example, `newPendingTransactions` buffers 256.
+Each subscription buffers its events. Except for `syncing`, a client that does not read
+its notifications fast enough loses the events that arrive while its buffer is full; for
+example, `newHeads` buffers 32 block headers and `newPendingTransactions` buffers 256
+groups of transactions, where a group holds the transactions that the pool announced together.
+
+Notifications start only after the server has answered the `eth_subscribe` request. In a batch the
+answers are sent together, so a slow call next to `eth_subscribe` delays them, and events
+can be lost in the same way. Send `eth_subscribe` outside a batch to avoid this. Always give the
+request an `id`: without one it gets no answer, but notifications can still start. Each of them has
+the subscription ID, but the client cannot tell which request it belongs to.
 
 ### eth\_capabilities
 

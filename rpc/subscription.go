@@ -20,26 +20,28 @@
 package rpc
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	crand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/pool"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 var (
 	// ErrNotificationsUnsupported is returned when the connection doesn't support notifications
 	ErrNotificationsUnsupported = errors.New("notifications not supported")
+	// ErrNotificationEncoding is returned by Notify when the payload cannot be encoded. Nothing was
+	// sent, and later notifications can still reach the client.
+	ErrNotificationEncoding = errors.New("cannot encode notification")
 	// ErrSubscriptionNotFound is returned when the notification for the given id is not found
 	ErrSubscriptionNotFound = errors.New("subscription not found")
 	// ErrFilterNotFound is returned when the filter for the given id is not found
@@ -93,13 +95,21 @@ func ContextWithNotifier(ctx context.Context, n Notifier) context.Context {
 // Notifier is used by Server callbacks to send notifications.
 type Notifier interface {
 	CreateSubscription() *Subscription
+	// Notify may block until the callback that creates the subscription has returned and its request
+	// is done, so that callback must not call it.
 	Notify(id ID, data any) error
 	Closed() <-chan any
 }
 
-// CoalesceNotifications runs send so the notifications it sends leave the socket together.
+// CoalesceNotifications runs send so the notifications it sends leave the socket together. It first
+// waits until the subscribe request is done, and returns an error without running send when the
+// connection ends during that wait.
 func CoalesceNotifications(n Notifier, send func()) error {
 	if rn, ok := n.(*RemoteNotifier); ok {
+		// While the socket is held, a wait would hold back the other answers on it too.
+		if err := rn.waitActivated(); err != nil {
+			return err
+		}
 		if c, ok := rn.h.conn.(interface{ coalesce(func()) error }); ok {
 			return c.coalesce(send)
 		}
@@ -147,11 +157,7 @@ func (n *LocalNotifier) Notify(id ID, data any) error {
 	if lv, ok := data.(localValuer); ok {
 		data = lv.LocalValue()
 	}
-	if n.sub == nil {
-		panic("can't Notify before subscription is created")
-	} else if n.sub.ID != id {
-		panic("Notify with wrong ID")
-	}
+	n.sub.check(id)
 
 	select {
 	case <-n.closec:
@@ -173,15 +179,17 @@ type RemoteNotifier struct {
 
 	mu           sync.Mutex
 	sub          *Subscription
-	buffer       []json.RawMessage
 	callReturned bool
-	activated    bool
+
+	activated chan struct{} // closed by activate
+}
+
+func newRemoteNotifier(h *handler, namespace string) *RemoteNotifier {
+	return &RemoteNotifier{h: h, namespace: namespace, activated: make(chan struct{})}
 }
 
 // CreateSubscription returns a new subscription that is coupled to the
-// RPC connection. By default subscriptions are inactive and notifications
-// are dropped until the subscription is marked as active. This is done
-// by the RPC server after the subscription ID is send to the client.
+// RPC connection. Notifications wait until the subscribe request is done.
 func (n *RemoteNotifier) CreateSubscription() *Subscription {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -197,30 +205,27 @@ func (n *RemoteNotifier) CreateSubscription() *Subscription {
 }
 
 // Notify sends a notification to the client with the given data as payload.
-// If an error occurs the RPC connection is closed and the error is returned.
+// It waits until the subscribe request is done, and fails when the connection ends first.
 func (n *RemoteNotifier) Notify(id ID, data any) error {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	if n.sub == nil {
-		panic("can't Notify before subscription is created")
-	} else if n.sub.ID != id {
-		panic("Notify with wrong ID")
+	sub := n.sub
+	n.mu.Unlock()
+	sub.check(id)
+	// Wait before encoding: an event waits as the value its subscribers share, not as a copy of its own.
+	if err := n.waitActivated(); err != nil {
+		return err
 	}
+
 	// The whole notification is encoded into one pooled stream: a result of its own would be
 	// allocated and copied once per subscriber.
 	s := jsonstream.Get(nil)
 	defer jsonstream.Put(s)
 	s.WriteRawBytes(n.prefix)
 	if err := writeNotificationResult(s, data); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNotificationEncoding, err)
 	}
 	if len(s.Buffer()) == len(n.prefix) {
 		s.WriteNil() // a notification carries a result even when the marshaller wrote none, as a response does
-	}
-	if !n.activated {
-		n.buffer = append(n.buffer, bytes.Clone(s.Buffer()[len(n.prefix):]))
-		return nil
 	}
 	s.WriteRaw("}}")
 	return n.h.conn.WriteJSON(context.Background(), rawResponse(s.Buffer()))
@@ -261,34 +266,25 @@ func (n *RemoteNotifier) takeSubscription() *Subscription {
 	return n.sub
 }
 
-// activate is called after the subscription ID was sent to client. Notifications are
-// buffered before activation. This prevents notifications being sent to the client before
-// the subscription ID is sent to the client.
-func (n *RemoteNotifier) activate() error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	// Set first: after a failed flush, later notifications must reach the writer and fail, not buffer.
-	n.activated = true
-	buffer := n.buffer
-	n.buffer = nil
-	for _, data := range buffer {
-		if err := n.send(data); err != nil {
-			return err
-		}
-	}
-	return nil
+// activate lets the notifications through. It is called once the subscribe request is done: its
+// answer was sent, could not be sent, or was not asked for. The client could not match a
+// notification that comes before the answer to its subscription.
+func (n *RemoteNotifier) activate() {
+	close(n.activated)
 }
 
-func (n *RemoteNotifier) send(data json.RawMessage) error {
-	// A pooled buffer, not a fresh one: every subscriber of an event gets the same result, and a
-	// buffer per send would allocate its size once per subscriber.
-	buf := pool.GetBuffer()
-	defer pool.PutBuffer(buf)
-	buf.Write(n.prefix)
-	buf.Write(data)
-	buf.WriteString("}}")
-	return n.h.conn.WriteJSON(context.Background(), rawResponse(buf.Bytes()))
+func (n *RemoteNotifier) waitActivated() error {
+	select {
+	case <-n.activated: // every notification but the first ones: cheaper than the select below
+		return nil
+	default:
+	}
+	select {
+	case <-n.activated:
+		return nil
+	case <-n.h.connEnded:
+		return errDead
+	}
 }
 
 // notificationPrefix is the part of a notification before its result, fixed for a subscription.
@@ -305,6 +301,14 @@ type Subscription struct {
 	ID        ID
 	namespace string
 	err       chan error // closed on unsubscribe
+}
+
+func (s *Subscription) check(id ID) {
+	if s == nil {
+		panic("can't Notify before subscription is created")
+	} else if s.ID != id {
+		panic("Notify with wrong ID")
+	}
 }
 
 // Err returns a channel that is closed when the client send an unsubscribe request.
