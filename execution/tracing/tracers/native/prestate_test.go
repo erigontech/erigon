@@ -64,52 +64,81 @@ func (m *postTxIBS) Exist(accounts.Address) (bool, error)             { return f
 func (m *postTxIBS) HasSelfdestructed(accounts.Address) (bool, error) { return false, nil }
 func (m *postTxIBS) GetRefund() uint64                                { return 0 }
 
-// readErrIBS fails every balance read with balanceErr and every storage read with stateErr.
-type readErrIBS struct {
+// failNthIBS fails only the read with number fail. Every account has a delegation as its code.
+type failNthIBS struct {
 	postTxIBS
-	balanceErr, stateErr error
+	reads, fail int
 }
 
-func (m *readErrIBS) GetBalance(accounts.Address) (uint256.Int, error) {
-	return uint256.Int{}, m.balanceErr
-}
+var errNthRead = errors.New("state read failed")
 
-func (m *readErrIBS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
-	return uint256.Int{}, m.stateErr
-}
-
-// A failed state read stops the trace with the read error instead of reporting zero values.
-func TestPrestateTracerStopsOnStateReadError(t *testing.T) {
-	t.Parallel()
-	readErr := errors.New("state read failed")
-	from := accounts.InternAddress(common.HexToAddress("0x1000"))
-	contract := accounts.InternAddress(common.HexToAddress("0x2000"))
-	for _, tc := range []struct {
-		name     string
-		config   string
-		failRead func(*readErrIBS) // runs after the storage access, before the end of the transaction
-		ibs      readErrIBS
-	}{
-		{name: "account", config: `{}`, ibs: readErrIBS{balanceErr: readErr}},
-		{name: "storage", config: `{}`, ibs: readErrIBS{stateErr: readErr}},
-		{name: "post state", config: `{"diffMode":true}`, failRead: func(m *readErrIBS) { m.balanceErr = readErr }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ibs := tc.ibs
-			tracer, err := newPrestateTracer(nil, json.RawMessage(tc.config))
-			require.NoError(t, err)
-			tx := types.NewTransaction(0, contract.Value(), new(uint256.Int), 100_000, new(uint256.Int), nil)
-			tracer.OnTxStart(&tracing.VMContext{ChainConfig: &chain.Config{}, TransactionState: &ibs}, tx, from)
-			tracer.OnStorageAccess(contract, accounts.InternKey(common.Hash{31: 1}))
-			if tc.failRead != nil {
-				tc.failRead(&ibs)
-			}
-			tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
-			_, err = tracer.GetResult()
-			require.ErrorIs(t, err, readErr)
-		})
+func (m *failNthIBS) read() error {
+	if m.reads++; m.reads == m.fail {
+		return errNthRead
 	}
+	return nil
+}
+
+func (m *failNthIBS) GetBalance(accounts.Address) (uint256.Int, error) {
+	return uint256.Int{7}, m.read()
+}
+
+func (m *failNthIBS) GetNonce(accounts.Address) (uint64, error) { return 3, m.read() }
+
+func (m *failNthIBS) GetCode(accounts.Address) ([]byte, error) {
+	return types.AddressToDelegation(accounts.InternAddress(common.HexToAddress("0xdddd"))), m.read()
+}
+
+func (m *failNthIBS) GetCodeHash(accounts.Address) (accounts.CodeHash, error) {
+	return accounts.EmptyCodeHash, m.read()
+}
+
+func (m *failNthIBS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
+	return uint256.Int{1}, m.read()
+}
+
+func (m *failNthIBS) HasSelfdestructed(accounts.Address) (bool, error) { return false, m.read() }
+
+func TestPrestateTracerStopsOnEveryStateReadError(t *testing.T) {
+	from := accounts.InternAddress(common.HexToAddress("0x1000"))
+	to := accounts.InternAddress(common.HexToAddress("0x2000"))
+	target := common.HexToAddress("0x3000")
+	trace := func(tx types.Transaction, fail int) (int, error) {
+		ibs := &failNthIBS{fail: fail}
+		tracer, err := newPrestateTracer(nil, json.RawMessage(`{"diffMode":true}`))
+		require.NoError(t, err)
+		tracer.OnTxStart(&tracing.VMContext{ChainConfig: &chain.Config{PragueTime: common.NewUint64(0)}, TransactionState: ibs}, tx, from)
+		tracer.OnEnterV2(1, byte(vm.CALL), from, to, false, nil, mdgas.MdGas{}, uint256.Int{}, nil)
+		tracer.OnStorageAccess(to, accounts.InternKey(common.Hash{31: 1}))
+		tracer.OnStorageAccess(accounts.InternAddress(common.HexToAddress("0x4000")), accounts.InternKey(common.Hash{31: 1}))
+		tracer.OnOpcodeV2(0, byte(vm.CREATE), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{addr: to}, nil, 1, nil)
+		tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
+		tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+		_, err = tracer.GetResult()
+		return ibs.reads, err
+	}
+	for name, tx := range map[string]types.Transaction{
+		"call":   types.NewTransaction(0, to.Value(), new(uint256.Int), 100_000, new(uint256.Int), nil),
+		"create": types.NewContractCreation(0, new(uint256.Int), 100_000, new(uint256.Int), nil),
+		"frame":  &types.FrameTransaction{SenderAddress: from.Value(), Frames: []types.Frame{{Target: &target}}},
+	} {
+		reads, err := trace(tx, 0)
+		require.NoError(t, err)
+		for n := 1; n <= reads; n++ {
+			_, err := trace(tx, n)
+			require.ErrorIs(t, err, errNthRead, "%s: read %d of %d", name, n, reads)
+		}
+	}
+}
+
+// A later read can fail too after the trace stops; the first error is the one reported.
+func TestPrestateTracerStopKeepsTheFirstReason(t *testing.T) {
+	tracer := newTestPrestateTracer(prestateTracerConfig{})
+	first := errors.New("first read failed")
+	tracer.Stop(first)
+	tracer.Stop(errors.New("second read failed"))
+	_, err := tracer.GetResult()
+	require.ErrorIs(t, err, first)
 }
 
 func newTestPrestateTracer(cfg prestateTracerConfig) *prestateTracer {

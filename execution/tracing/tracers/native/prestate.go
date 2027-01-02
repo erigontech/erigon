@@ -173,8 +173,7 @@ func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 	}
 	for addr, account := range t.pre {
 		selfdestructed, err := t.env.TransactionState.HasSelfdestructed(addr)
-		if err != nil {
-			t.Stop(err)
+		if t.readFailed(err) {
 			return
 		}
 		account.selfdestructed = selfdestructed
@@ -474,7 +473,8 @@ func (t *prestateTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
 
 // Stop terminates execution of the tracer at the first opportune moment.
 func (t *prestateTracer) Stop(err error) {
-	t.reason.Store(&err)
+	// Keep the first reason: a later read can fail too after the trace stops.
+	t.reason.CompareAndSwap(nil, &err)
 	t.interrupt.Store(true)
 }
 
