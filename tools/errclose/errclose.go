@@ -186,13 +186,15 @@ func closedByTest(pass *analysis.Pass, call *ast.CallExpr) bool {
 	})
 }
 
-// rootVar is x of x, x.f and x.f[i].
+// rootVar is x of x, (x), x.f and x.f[i].
 func rootVar(pass *analysis.Pass, e ast.Expr) *types.Var {
 	for {
 		switch x := e.(type) {
 		case *ast.Ident:
 			v, _ := pass.TypesInfo.ObjectOf(x).(*types.Var)
 			return v
+		case *ast.ParenExpr:
+			e = x.X
 		case *ast.SelectorExpr:
 			e = x.X
 		case *ast.IndexExpr:
@@ -272,6 +274,13 @@ type state struct {
 	guard *types.Var
 }
 
+// guardedBy records a deferred close. closed is true when it has no guard, or a second one: then assume that they cover every return.
+func (st *state) guardedBy(guard *types.Var) (closed bool) {
+	closed = guard == nil || st.guard != nil && st.guard != guard
+	st.guard = guard
+	return closed
+}
+
 // leak returns the first error return that o reaches while still open.
 func (o *open) leak(start *cfg.Block, from int) *ast.ReturnStmt {
 	st := state{errOfOpen: true}
@@ -280,8 +289,7 @@ func (o *open) leak(start *cfg.Block, from int) *ast.ReturnStmt {
 		if !ok || d.Pos() > o.stmt.Pos() || !contains(d, o.closes) {
 			return false
 		}
-		st.guard = o.guardOf(d)
-		return st.guard == nil
+		return st.guardedBy(o.guardOf(d))
 	})
 	if closed {
 		return nil
@@ -297,11 +305,11 @@ func (o *open) leak(start *cfg.Block, from int) *ast.ReturnStmt {
 			if n == o.stmt {
 				return nil
 			}
-			if d, ok := n.(*ast.DeferStmt); ok {
-				if guard := o.guardOf(d); guard != nil {
-					st.guard = guard
-					continue
+			if d, ok := n.(*ast.DeferStmt); ok && contains(d, o.closes) {
+				if st.guardedBy(o.guardOf(d)) {
+					return nil
 				}
+				continue
 			}
 			if o.handsOver(n) {
 				return nil
@@ -456,6 +464,11 @@ func (o *open) handsOver(n ast.Node) bool {
 	})
 }
 
+func (o *open) releases(n ast.Node) bool {
+	call, ok := n.(*ast.CallExpr)
+	return ok && releases.MatchString(calleeName(o.pass, call))
+}
+
 // closes reports whether n is a call that closes a holder, or what the open call took: agg.Close() after db := New(agg).
 func (o *open) closes(n ast.Node) bool {
 	call, ok := n.(*ast.CallExpr)
@@ -465,7 +478,11 @@ func (o *open) closes(n ast.Node) bool {
 	if id, ok := call.Fun.(*ast.Ident); ok && o.holders[rootVar(o.pass, id)] {
 		return true
 	}
-	if !releases.MatchString(calleeName(o.pass, call)) {
+	if lit, ok := call.Fun.(*ast.FuncLit); ok {
+		// func(d *DB) { d.Close() }(db)
+		return slices.ContainsFunc(call.Args, func(a ast.Expr) bool { return o.mentions(a, o.holders) }) && contains(lit.Body, o.releases)
+	}
+	if !o.releases(call) {
 		return false
 	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)

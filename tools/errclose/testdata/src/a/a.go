@@ -655,3 +655,84 @@ func LeaksPastReversedGuard() (*Service, error) {
 	}
 	return &Service{db: db}, nil
 }
+
+func ClosesAfterNilCheckInParens() (*Service, error) {
+	db, err := OpenDB()
+	if (err) != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Service{db: db}, nil
+}
+
+func ClosesInTwoGuards() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
+	var otherErr error
+	defer func() {
+		if otherErr != nil {
+			db.Close()
+		}
+	}()
+	if err = check(); err != nil {
+		return nil, err
+	}
+	if otherErr = check(); otherErr != nil {
+		return nil, otherErr
+	}
+	return &Service{db: db}, nil
+}
+
+func ClosesInTwoEarlierGuards() (*Service, error) {
+	var db *DB
+	var err, otherErr error
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
+	defer func() {
+		if otherErr != nil {
+			db.Close()
+		}
+	}()
+	db, err = OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	if err = check(); err != nil {
+		return nil, err
+	}
+	if otherErr = check(); otherErr != nil {
+		return nil, otherErr
+	}
+	return &Service{db: db}, nil
+}
+
+func ClosesTheArgumentOfADeferredFunc() (*DB, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func(d *DB) { d.Close() }(db)
+	return nil, check()
+}
+
+func LeaksTheArgumentOfADeferredFunc() (*DB, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func(d *DB) { _ = d.Ping() }(db)
+	return nil, check() // want `db \(line \d+\) stays open when this error returns: close it first`
+}
