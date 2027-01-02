@@ -1840,7 +1840,8 @@ func (ts *TransactionState) SetState(addr accounts.Address, key accounts.Storage
 		fmt.Printf("%d (%d.%d) SetState %x, %x=%s\n", ts.blockNum, ts.txIndex, ts.version, addr, key, value.Hex())
 	}
 	vw, written := ts.writes.GetStorage(addr, key)
-	prev, source, commited := uint256.Int{}, WriteSetRead, false
+	var prev uint256.Int
+	source, commited := WriteSetRead, false
 	if written {
 		prev = vw.Val
 	} else {
