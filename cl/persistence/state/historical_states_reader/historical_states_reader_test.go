@@ -216,6 +216,12 @@ func TestReadHistoricalStateGloasParticipation(t *testing.T) {
 				require.NoError(t, err)
 				require.Equalf(t, expected[block.Block.Slot].CurrentEpochParticipation().Bytes(), got.CurrentEpochParticipation().Bytes(), "current participation at slot %d", block.Block.Slot)
 				require.Equalf(t, expected[block.Block.Slot].PreviousEpochParticipation().Bytes(), got.PreviousEpochParticipation().Bytes(), "previous participation at slot %d", block.Block.Slot)
+				current, err := hr.ReadCurrentParticipation(tx, tx.GetOne, block.Block.Slot)
+				require.NoError(t, err)
+				require.Equalf(t, expected[block.Block.Slot].CurrentEpochParticipation().Bytes(), current.Bytes(), "only the current participation at slot %d", block.Block.Slot)
+				previous, err := hr.ReadPreviousParticipation(tx, tx.GetOne, block.Block.Slot)
+				require.NoError(t, err)
+				require.Equalf(t, expected[block.Block.Slot].PreviousEpochParticipation().Bytes(), previous.Bytes(), "only the previous participation at slot %d", block.Block.Slot)
 				root, err := got.HashSSZ()
 				require.NoError(t, err)
 				require.Equal(t, block.Block.StateRoot, common.Hash(root))
@@ -257,6 +263,32 @@ func TestReadParticipationsReturnsBlockRootError(t *testing.T) {
 	getter := state_accessors.GetValFnTxAndSnapshot(tx, nil)
 	_, _, err = hr.ReadParticipations(tx, getter, 3)
 	require.ErrorContains(t, err, "invalid block root length")
+}
+
+func TestReadParticipationsInAGenesisEpochAfterZero(t *testing.T) {
+	gloas := tests.GetGloasFixture("finality_no_updates_at_genesis", false, 0)
+	db, blocks, expected, newReader, reader := replayGloasFixture(t, gloas, true, true)
+	hr, cfg := newReader(reader), gloas.Config
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	lastSlot := blocks[len(blocks)-1].Block.Slot
+	slot := cfg.RoundSlotToEpoch(lastSlot) - 1 // the last slot of an epoch, so that it has flags
+	cfg.GenesisEpoch = slot / cfg.SlotsPerEpoch
+	require.NotZero(t, cfg.GenesisEpoch)
+	require.NoError(t, tx.Delete(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4((cfg.GenesisEpoch-1)*cfg.SlotsPerEpoch)))
+	want := expected[slot].CurrentEpochParticipation().Bytes()
+	require.NotEmpty(t, bytes.Trim(want, "\x00"))
+
+	current, _, err := hr.ReadParticipations(tx, tx.GetOne, slot)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	require.Equal(t, want, current.Bytes())
+	current, err = hr.ReadCurrentParticipation(tx, tx.GetOne, slot)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	require.Equal(t, want, current.Bytes())
 }
 
 func TestReadHistoricalStateMissingActiveIndices(t *testing.T) {
