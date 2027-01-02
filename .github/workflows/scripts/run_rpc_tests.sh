@@ -24,6 +24,14 @@ RPC_VERSION="$2"
 DISABLED_TESTS="$3"
 WORKSPACE="${4:-/tmp}"
 RESULT_DIR="$5"
+# Resolve both paths from the caller's directory before entering the checkout.
+unset CDPATH
+mkdir -p -- "$WORKSPACE"
+WORKSPACE=$(cd -- "$WORKSPACE" && pwd)
+if [ -n "$RESULT_DIR" ]; then
+  mkdir -p -- "$RESULT_DIR"
+  RESULT_DIR=$(cd -- "$RESULT_DIR" && pwd)
+fi
 TEST_TYPE="$6"
 REFERENCE_HOST="$7"
 COMPARE_ERROR_MESSAGE="$8"
@@ -94,7 +102,6 @@ else
   rm -rf "$WORKSPACE/rpc-tests" >/dev/null 2>&1
   git -c advice.detachedHead=false clone --depth 1 --branch "$RPC_VERSION" https://github.com/erigontech/rpc-tests "$WORKSPACE/rpc-tests" >/dev/null 2>&1
 fi
-cd "$WORKSPACE/rpc-tests"
 
 # Remove the local results directory if any
 cd "$WORKSPACE/rpc-tests/integration"
@@ -103,7 +110,8 @@ mkdir -p ./"$CHAIN"/results
 
 # Determine the output log path
 if [ -n "$RESULT_DIR" ]; then
-  mkdir -p "$RESULT_DIR"
+  # A reused output directory must never supply a previous run's report.
+  rm -f "$RESULT_DIR/results/test_report.json"
   LOG_FILE="$RESULT_DIR/output.log"
 else
   LOG_FILE="$WORKSPACE/rpc-tests/integration/$CHAIN/results/output.log"
@@ -117,15 +125,21 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
   echo "test_executed=true" >> "$GITHUB_OUTPUT"
 fi
 
-set +e # Retry test failures only
+results="$WORKSPACE/rpc-tests/integration/$CHAIN/results"
 retries=0
 attempt=0
 while true; do
    attempt=$((attempt + 1))
    echo "" | tee -a "$LOG_FILE"
    echo "Attempt $attempt" | tee -a "$LOG_FILE"
+   # A failed launch can leave the preceding attempt's report in place.
+   rm -f "$results/test_report.json"
+   set +e
    ./build/bin/rpc_int --blockchain "$CHAIN" --port 8545 --engine-port 8545 --continue --display-only-fail --verbose 1 $OPTIONAL_FLAGS --exclude-api-list "$DISABLED_TESTS" | tee -a "$LOG_FILE"
    RUN_TESTS_EXIT_CODE=${PIPESTATUS[0]}
+   set -e
+   # rpc_int can remove this directory and exit before recreating it.
+   mkdir -p "$results"
 
    if [ "$RUN_TESTS_EXIT_CODE" -eq 0 ]; then
         break
@@ -138,21 +152,24 @@ while true; do
 
    # rpc_int wipes the results dir at startup, so save this attempt's artifacts before retrying.
    if [ -n "$RESULT_DIR" ]; then
-        cp -R "$WORKSPACE/rpc-tests/integration/$CHAIN/results" "$RESULT_DIR/results_attempt_$attempt"
+        saved="$RESULT_DIR/results_attempt_$attempt"
+        mkdir -p "$saved"
+        rm -f "$saved/test_report.json"
+        cp -R "$results/." "$saved/"
    fi
 done
 
-set -e # Re-enable exit on error after test run
-
-# Save any results to the requested result directory if provided
-if [ -n "$RESULT_DIR" ]; then
-  results="$WORKSPACE/rpc-tests/integration/$CHAIN/results"
-  cp -R "$results" "$RESULT_DIR/"
-  # A previous run may have left a report in the destination.
-  if [ -n "${GITHUB_OUTPUT:-}" ] && [ -s "$results/test_report.json" ]; then
-    echo "report_ready=true" >> "$GITHUB_OUTPUT"
+# A runner can return success even when it failed to write the report.
+if [ ! -s "$results/test_report.json" ]; then
+  rm -f "$results/test_report.json"
+  if [ "$RUN_TESTS_EXIT_CODE" -eq 0 ]; then
+    echo "Missing or empty RPC test report" | tee -a "$LOG_FILE" >&2
+    RUN_TESTS_EXIT_CODE=1
   fi
-  # Clean up the local result directory
+fi
+
+if [ -n "$RESULT_DIR" ] && [ ! "$results" -ef "$RESULT_DIR/results" ]; then
+  cp -R "$results" "$RESULT_DIR/"
   rm -rf "$results"
 fi
 
