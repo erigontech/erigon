@@ -103,6 +103,7 @@ func TestPayloadAttestationResponsesUseForkOfSlot(t *testing.T) {
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now()).AnyTimes()
 	clock.EXPECT().GetCurrentEpoch().Return(uint64(2)).AnyTimes()
+	clock.EXPECT().Now().Return(time.Now().Add(time.Hour)).AnyTimes()
 	handler.ethClock = clock
 
 	get := func(path string) string {
@@ -659,6 +660,7 @@ func TestGetPayloadAttestationDataUsesEnvelopeReceiptDeadline(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			clock := eth_clock.NewMockEthereumClock(ctrl)
 			clock.EXPECT().GetSlotTime(slot).Return(slotStart).AnyTimes()
+			clock.EXPECT().Now().Return(slotStart.Add(time.Minute)).AnyTimes()
 			handler.ethClock = clock
 
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/payload_attestation_data?slot=64", http.NoBody)
@@ -674,6 +676,191 @@ func TestGetPayloadAttestationDataUsesEnvelopeReceiptDeadline(t *testing.T) {
 			require.Equal(t, !test.noBlobData, response.Data.BlobDataAvailable, "the blob data flag must not depend on the envelope")
 		})
 	}
+}
+
+func TestGetPayloadAttestationDataUsesBlockOfRequestedSlot(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	const (
+		requestedSlot = uint64(64)
+		headSlot      = uint64(65)
+	)
+	headRoot := common.HexToHash("0x1234")
+	slotRoot := common.HexToHash("0x5678")
+	fcu.HeadSlotVal = headSlot
+	fcu.HeadVal = headRoot
+	fcu.Ancestors = map[uint64]forkchoice.ForkChoiceNode{requestedSlot: {Root: slotRoot}}
+	fcu.Headers = map[common.Hash]*cltypes.BeaconBlockHeader{slotRoot: {Slot: requestedSlot}}
+	fcu.RecordExecutionPayloadArrival(headRoot, headSlot, time.Unix(0, 0))
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/payload_attestation_data?slot=64", http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var response struct {
+		Data cltypes.PayloadAttestationData `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Equal(t, slotRoot, response.Data.BeaconBlockRoot)
+	require.False(t, response.Data.PayloadPresent)
+}
+
+func TestGetPayloadAttestationDataReturnsNoContentForEmptySlotOnHeadChain(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	const (
+		requestedSlot = uint64(64)
+		headSlot      = uint64(65)
+	)
+	headRoot := common.HexToHash("0x1234")
+	previousRoot := common.HexToHash("0x9abc")
+	fcu.HeadSlotVal = headSlot
+	fcu.HeadVal = headRoot
+	fcu.Ancestors = map[uint64]forkchoice.ForkChoiceNode{requestedSlot: {Root: previousRoot}}
+	fcu.Headers = map[common.Hash]*cltypes.BeaconBlockHeader{previousRoot: {Slot: requestedSlot - 1}}
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/payload_attestation_data?slot=64", http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+}
+
+func TestGetPayloadAttestationDataReturnsNoContentWithoutAncestor(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	fcu.HeadSlotVal = 65
+	fcu.HeadVal = common.HexToHash("0x1234")
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/payload_attestation_data?slot=64", http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+}
+
+func TestGetPayloadAttestationDataWaitsForTheBlobDeadline(t *testing.T) {
+	const slot = uint64(64)
+	slotStart := time.Unix(1_700_000_000, 0)
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	root := common.HexToHash("0x1234")
+	fcu.HeadSlotVal = slot
+	fcu.HeadVal = root
+	var calls atomic.Int32
+	fcu.IsBlobDataAvailableFn = func(blockRoot common.Hash) bool {
+		return blockRoot == root && calls.Add(1) > 1
+	}
+
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetSlotTime(slot).Return(slotStart).AnyTimes()
+	due := time.Duration(handler.beaconChainCfg.PayloadAttestationDueMs()) * time.Millisecond
+	clock.EXPECT().Now().Return(slotStart.Add(due - 20*time.Millisecond)).AnyTimes()
+	handler.ethClock = clock
+
+	start := time.Now()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/payload_attestation_data?slot=64", http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.GreaterOrEqual(t, time.Since(start), 15*time.Millisecond)
+	var response struct {
+		Data cltypes.PayloadAttestationData `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Data.BlobDataAvailable)
+}
+
+func TestGetPayloadAttestationDataReportsUnavailableBlobAfterTheDeadline(t *testing.T) {
+	const slot = uint64(64)
+	slotStart := time.Unix(1_700_000_000, 0)
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	root := common.HexToHash("0x1234")
+	fcu.HeadSlotVal = slot
+	fcu.HeadVal = root
+	fcu.IsBlobDataAvailableFn = func(common.Hash) bool { return false }
+
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetSlotTime(slot).Return(slotStart).AnyTimes()
+	due := time.Duration(handler.beaconChainCfg.PayloadAttestationDueMs()) * time.Millisecond
+	clock.EXPECT().Now().Return(slotStart.Add(due - 20*time.Millisecond)).AnyTimes()
+	handler.ethClock = clock
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/payload_attestation_data?slot=64", http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var response struct {
+		Data cltypes.PayloadAttestationData `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.False(t, response.Data.BlobDataAvailable)
+}
+
+func TestGetPayloadAttestationDataRecomputesPayloadPresentAfterWaiting(t *testing.T) {
+	const slot = uint64(64)
+	slotStart := time.Unix(1_700_000_000, 0)
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	root := common.HexToHash("0x1234")
+	fcu.HeadSlotVal = slot
+	fcu.HeadVal = root
+	fcu.IsBlobDataAvailableFn = func(blockRoot common.Hash) bool {
+		fcu.RecordExecutionPayloadArrival(blockRoot, slot, slotStart.Add(time.Second))
+		return true
+	}
+
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetSlotTime(slot).Return(slotStart).AnyTimes()
+	payloadDue := time.Duration(handler.beaconChainCfg.BpsToMs(handler.beaconChainCfg.PayloadDueBps)) * time.Millisecond
+	clock.EXPECT().Now().Return(slotStart.Add(payloadDue - 20*time.Millisecond)).AnyTimes()
+	handler.ethClock = clock
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/validator/payload_attestation_data?slot=64", http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var response struct {
+		Data cltypes.PayloadAttestationData `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Data.PayloadPresent)
+}
+
+func TestGetPayloadAttestationDataStopsWaitingOnCanceledContext(t *testing.T) {
+	const slot = uint64(64)
+	slotStart := time.Unix(1_700_000_000, 0)
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	root := common.HexToHash("0x1234")
+	fcu.HeadSlotVal = slot
+	fcu.HeadVal = root
+	fcu.IsBlobDataAvailableFn = func(common.Hash) bool { return false }
+
+	ctrl := gomock.NewController(t)
+	clock := eth_clock.NewMockEthereumClock(ctrl)
+	clock.EXPECT().GetSlotTime(slot).Return(slotStart).AnyTimes()
+	due := time.Duration(handler.beaconChainCfg.PayloadAttestationDueMs()) * time.Millisecond
+	clock.EXPECT().Now().Return(slotStart.Add(due - time.Second)).AnyTimes()
+	handler.ethClock = clock
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	start := time.Now()
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/eth/v1/validator/payload_attestation_data?slot=64", http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+
+	require.NotEqual(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Less(t, time.Since(start), 500*time.Millisecond)
 }
 
 func TestGetPayloadAttestationDataSupportsSSZ(t *testing.T) {

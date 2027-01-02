@@ -300,24 +300,68 @@ func (a *ApiHandler) GetEthV1ValidatorPayloadAttestationData(w http.ResponseWrit
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
 	}
 
-	// The PTC attests to the current slot's block
-	if slot != headSlot {
+	blockRoot, ok := a.blockRootForPayloadAttestation(slot, headRoot, headSlot)
+	if !ok {
 		return beaconhttp.NewNoContentResponse(), nil
 	}
 
+	slotStart := a.ethClock.GetSlotTime(slot)
 	payloadDueMs := a.beaconChainCfg.BpsToMs(a.beaconChainCfg.PayloadDueBps)
-	payloadDeadline := a.ethClock.GetSlotTime(slot).Add(time.Duration(payloadDueMs) * time.Millisecond)
-	payloadPresent := a.forkchoiceStore.ExecutionPayloadReceivedBefore(headRoot, payloadDeadline)
+	payloadDeadline := slotStart.Add(time.Duration(payloadDueMs) * time.Millisecond)
+	attestationDue := slotStart.Add(time.Duration(a.beaconChainCfg.PayloadAttestationDueMs()) * time.Millisecond)
+	payloadPresent := a.forkchoiceStore.ExecutionPayloadReceivedBefore(blockRoot, payloadDeadline)
 
 	// Check blob data availability independently via PeerDAS.
-	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(headRoot)
+	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(blockRoot)
+
+	// A missing payload or blob data can still arrive before its deadline, so a false
+	// is final only after the last pending deadline. Wait for it before answering.
+	now := a.ethClock.Now()
+	waitUntil := time.Time{}
+	if !payloadPresent && now.Before(payloadDeadline) {
+		waitUntil = payloadDeadline
+	}
+	if !blobDataAvailable && now.Before(attestationDue) && attestationDue.After(waitUntil) {
+		waitUntil = attestationDue
+	}
+	if waitUntil.After(now) {
+		timer := time.NewTimer(waitUntil.Sub(now))
+		select {
+		case <-r.Context().Done():
+			timer.Stop()
+			return nil, r.Context().Err()
+		case <-timer.C:
+		}
+		payloadPresent = a.forkchoiceStore.ExecutionPayloadReceivedBefore(blockRoot, payloadDeadline)
+		blobDataAvailable = a.forkchoiceStore.IsBlobDataAvailable(blockRoot)
+	}
 
 	return newBeaconResponse(&cltypes.PayloadAttestationData{
-		BeaconBlockRoot:   headRoot,
+		BeaconBlockRoot:   blockRoot,
 		Slot:              slot,
 		PayloadPresent:    payloadPresent,
 		BlobDataAvailable: blobDataAvailable,
 	}).WithVersion(a.beaconChainCfg.GetCurrentStateVersion(epoch)), nil
+}
+
+// blockRootForPayloadAttestation returns the block root of slot on the selected head's chain.
+// A block of another slot, or an empty slot, is reported as no block seen for the requested slot.
+func (a *ApiHandler) blockRootForPayloadAttestation(slot uint64, headRoot common.Hash, headSlot uint64) (common.Hash, bool) {
+	if slot == headSlot {
+		return headRoot, true
+	}
+	if slot > headSlot {
+		return common.Hash{}, false
+	}
+	ancestor := a.forkchoiceStore.Ancestor(headRoot, slot)
+	if ancestor.Root == (common.Hash{}) {
+		return common.Hash{}, false
+	}
+	header, ok := a.forkchoiceStore.GetHeader(ancestor.Root)
+	if !ok || header.Slot != slot {
+		return common.Hash{}, false
+	}
+	return ancestor.Root, true
 }
 
 // ---- Payload Attestation Pool ----
