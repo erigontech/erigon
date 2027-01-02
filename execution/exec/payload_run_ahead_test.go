@@ -227,7 +227,7 @@ func TestRunAheadFindsColdKeysInOneRound(t *testing.T) {
 			codeReads := 0
 			tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.CodeDomain, onRead: func([]byte, kv.GetLatestOptions) { codeReads++ }}
 			require.NoError(t, tracked.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-				rounds, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
+				rounds, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue, nil)
 				require.Equal(t, 2, rounds, "the second round must find no new key")
 				return err
 			}))
@@ -294,70 +294,25 @@ func TestRunAheadReplacesGuessedCode(t *testing.T) {
 	require.True(t, ok, "only the real code reads slot 1")
 }
 
-func ownSlotContracts(base common.Address, plain int) []runAheadContract {
+func ownSlotContracts() []runAheadContract {
+	base := runAheadClone(0)
 	contracts := []runAheadContract{{addr: mempoolWarmupTo, code: countDown(func(p *program.Program) {
 		p.Push(32).Op(vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.DUP6).Push(base).Op(vm.ADD, vm.GAS, vm.CALL).AssertEq(1)
 		p.Op(vm.RETURNDATASIZE).AssertEq(32).Op(vm.PUSH0, vm.MLOAD).AssertEq(1)
 	})}}
 	for i := range runAheadItems {
-		addr := base
-		addr[19] = byte(i + 1)
-		contract := runAheadContract{addr: addr}
-		p := program.New()
-		if i < runAheadItems-plain {
-			p.Push(i + 1).Op(vm.SLOAD).AssertEq(uint64(i+2)<<8 | 1)
-			contract.slots = [][]byte{mempoolWarmupSlot(byte(i + 1))}
-		}
-		contract.code = p.Push(1).Op(vm.PUSH0, vm.MSTORE).Return(0, 32).Bytes()
-		contracts = append(contracts, contract)
+		code := program.New().Push(i+1).Op(vm.SLOAD).AssertEq(uint64(i+2)<<8|1).Push(1).Op(vm.PUSH0, vm.MSTORE).Return(0, 32).Bytes()
+		contracts = append(contracts, runAheadContract{addr: runAheadClone(i + 1), code: code, slots: [][]byte{mempoolWarmupSlot(byte(i + 1))}})
 	}
 	return contracts
 }
 
 func TestRunAheadGoesOnAfterAGuessReverts(t *testing.T) {
-	contracts := ownSlotContracts(runAheadClone(0), 0)
+	contracts := ownSlotContracts()
 	db, bra, stateCache := newRunAheadDB(t, contracts)
 	warmPayload(t, db, bra, 10_000_000)
 	loaded, total := loadedRunAheadSlots(stateCache, contracts)
 	require.Equal(t, total, loaded, "a guess that reverts one call must not hide the slots of the calls after it")
-}
-
-func TestRunAheadGoesOnWhileCalldataAddressesLoad(t *testing.T) {
-	contracts := ownSlotContracts(common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a00"), 16)
-	caller := &contracts[0]
-	caller.code = append(caller.code[:len(caller.code)-1], byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.STOP))
-	caller.slots = [][]byte{mempoolWarmupSlot(0)}
-	db, bra, stateCache := newRunAheadDB(t, contracts)
-	var data []byte
-	for _, contract := range contracts[1:] {
-		data = append(data, common.LeftPadBytes(contract.addr[:], 32)...)
-	}
-	header, body := runAheadPayload(t, 10_000_000, data...)
-	header.Coinbase = mempoolWarmupTo
-	queue := make(chan runAheadKey, runAheadQueue)
-	loaderErr := make(chan error, 1)
-	called := make(chan struct{})
-	endOfCalls := sync.OnceFunc(func() { close(called) })
-	go func() {
-		select {
-		case <-called:
-		case <-time.After(20 * time.Second):
-		}
-		var loaded atomic.Int64
-		loaderErr <- bra.loadRunAheadKeys(t.Context(), db, queue, &loaded)
-		for k := range queue {
-			k.loads.Done()
-		}
-	}()
-	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.StorageDomain, onRead: func([]byte, kv.GetLatestOptions) { endOfCalls() }}
-	require.NoError(t, tracked.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-		_, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
-		return err
-	}))
-	close(queue)
-	require.NoError(t, <-loaderErr)
-	loaded, total := loadedRunAheadSlots(stateCache, contracts)
-	require.Equal(t, total, loaded, "the slots of an account that was still loading in the first round")
 }
 
 func TestRunAheadKeepsARevertWithoutGuesses(t *testing.T) {
@@ -393,28 +348,7 @@ func TestRunAheadKeepsARevertInARoundAfterGuesses(t *testing.T) {
 	require.Equal(t, total, loaded, "the first round follows a forgiven call, the last round a failed one")
 }
 
-func TestRunAheadEndsAfterARoundWithoutGuesses(t *testing.T) {
-	db, bra, _ := newRunAheadDB(t, []runAheadContract{{addr: mempoolWarmupTo, code: []byte{byte(vm.STOP)}}})
-	addr := common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a12")
-	header, body := runAheadPayload(t, 10_000_000, common.LeftPadBytes(addr[:], 32)...)
-	queue := make(chan runAheadKey, 1)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for k := range queue {
-			k.loads.Done()
-		}
-	}()
-	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-		rounds, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
-		require.Equal(t, 1, rounds)
-		return err
-	}))
-	close(queue)
-	<-done
-}
-
-func TestRunAheadAsksForAddressesInCalldata(t *testing.T) {
+func TestRunAheadHintsAddressesInCalldata(t *testing.T) {
 	word := func(tail ...byte) []byte { return common.LeftPadBytes(tail, 32) }
 	first := common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a12")
 	second := common.HexToAddress("0x9008d19f58aabd9ed0d60971565aa8510560ab41")
@@ -437,29 +371,68 @@ func TestRunAheadAsksForAddressesInCalldata(t *testing.T) {
 		{"more than the bound", repeated, many[:1024]},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db, bra, _ := newRunAheadDB(t, slotLoopContracts())
+			db, bra, _ := newRunAheadDB(t, []runAheadContract{{addr: mempoolWarmupTo, code: []byte{byte(vm.STOP)}}})
 			header, body := runAheadPayload(t, 10_000_000, tc.data...)
-			queue := make(chan runAheadKey, runAheadQueue)
-			var asked []common.Address
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				for k := range queue {
-					if k.domain == kv.AccountsDomain {
-						asked = append(asked, common.Address(k.key))
-					}
-					k.loads.Done()
-				}
-			}()
+			hints := make(chan runAheadKey, runAheadHints)
 			require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-				_, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
+				rounds, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], nil, hints)
+				require.Equal(t, 1, rounds, "the run must not wait for a hint")
 				return err
 			}))
-			close(queue)
-			<-done
-			require.Equal(t, tc.want, asked)
+			close(hints)
+			var hinted []common.Address
+			for k := range hints {
+				require.Equal(t, kv.AccountsDomain, k.domain)
+				hinted = append(hinted, common.Address(k.key))
+			}
+			require.Equal(t, tc.want, hinted)
 		})
 	}
+}
+
+func TestRunAheadLoadsHintsOnlyWhenIdle(t *testing.T) {
+	contracts := cloneLoopContracts()
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	queue, hints := make(chan runAheadKey, runAheadQueue), make(chan runAheadKey, runAheadHints)
+	var loads sync.WaitGroup
+	for _, contract := range contracts[1:] {
+		loads.Add(1)
+		queue <- runAheadKey{domain: kv.StorageDomain, key: append(contract.addr[:], contract.slots[0]...), loads: &loads}
+		hints <- runAheadKey{domain: kv.AccountsDomain, key: contract.addr[:]}
+	}
+	close(queue)
+	var loaded atomic.Int64
+	require.NoError(t, bra.loadRunAheadKeys(t.Context(), db, queue, hints, &loaded))
+	require.EqualValues(t, runAheadItems, loaded.Load(), "every asked key")
+	require.Len(t, hints, runAheadItems, "no hint while keys wait")
+
+	queue = make(chan runAheadKey)
+	loaderErr := make(chan error, 1)
+	go func() { loaderErr <- bra.loadRunAheadKeys(t.Context(), db, queue, hints, &loaded) }()
+	require.Eventually(t, func() bool { return loaded.Load() == 2*runAheadItems }, 20*time.Second, time.Millisecond)
+	close(queue)
+	require.NoError(t, <-loaderErr)
+	for _, contract := range contracts[1:] {
+		code, ok := stateCache.View(nil).GetCodeByAddressHash(contract.addr[:])
+		require.True(t, ok, "code of %x", contract.addr)
+		require.Equal(t, contract.code, code)
+	}
+}
+
+func TestRunAheadDropsAHintItsLoaderCannotRead(t *testing.T) {
+	db, bra, _ := newRunAheadDB(t, slotLoopContracts())
+	queue, hints := make(chan runAheadKey, 1), make(chan runAheadKey, 1)
+	hints <- runAheadKey{domain: kv.AccountsDomain, key: mempoolWarmupTo[:]}
+	refused := errors.New("no read transaction")
+	failing := &mempoolWarmupReadDB{TemporalRoDB: db, onBegin: func(context.Context) error {
+		close(queue)
+		return refused
+	}}
+	var loaded atomic.Int64
+	require.NotPanics(t, func() {
+		require.ErrorIs(t, bra.loadRunAheadKeys(t.Context(), failing, queue, hints, &loaded), refused)
+	})
+	require.Zero(t, loaded.Load())
 }
 
 func TestRunAheadStopsAfterFourRounds(t *testing.T) {
@@ -603,7 +576,7 @@ func TestRunAheadCancelStopsRunningTransaction(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	timer := time.AfterFunc(50*time.Millisecond, cancel)
 	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-		_, err := bra.runHeavyTxn(ctx, tx, header, body.Transactions[0], nil)
+		_, err := bra.runHeavyTxn(ctx, tx, header, body.Transactions[0], nil, nil)
 		require.ErrorIs(t, err, context.Canceled)
 		return nil
 	}))

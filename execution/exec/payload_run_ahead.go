@@ -69,6 +69,45 @@ type runAheadKey struct {
 	loads  *sync.WaitGroup
 }
 
+func (k runAheadKey) done() {
+	if k.loads != nil {
+		k.loads.Done()
+	}
+}
+
+func nextRunAheadKey(queue, hints <-chan runAheadKey) (k runAheadKey, ok bool) {
+	select {
+	case k, ok = <-queue:
+		return k, ok
+	default:
+	}
+	select {
+	case k, ok = <-queue:
+	case k, ok = <-hints:
+	}
+	return k, ok
+}
+
+func hintCalldataAddresses(data []byte, hints chan<- runAheadKey) {
+	seen := map[common.Address]struct{}{}
+	for i := 0; i+32 <= len(data); i += 4 {
+		padding, addr := data[i:i+12], data[i+12:i+32]
+		padded := binary.BigEndian.Uint64(padding) == 0 && binary.BigEndian.Uint32(padding[8:]) == 0
+		if !padded || binary.BigEndian.Uint32(addr) == 0 || binary.BigEndian.Uint64(addr[8:]) == 0 {
+			continue
+		}
+		if _, ok := seen[common.Address(addr)]; ok {
+			continue
+		}
+		seen[common.Address(addr)] = struct{}{}
+		select {
+		case hints <- runAheadKey{domain: kv.AccountsDomain, key: addr}:
+		default:
+			return
+		}
+	}
+}
+
 type runAheadGetter struct {
 	*cachePopulatingGetter
 	ctx   context.Context
@@ -112,16 +151,6 @@ func (g *runAheadGetter) ask(domain kv.Domain, key []byte) {
 	g.asked[string(key)] = struct{}{}
 	g.loads.Add(1)
 	g.queue <- runAheadKey{domain: domain, key: bytes.Clone(key), loads: &g.loads}
-}
-
-func (g *runAheadGetter) askCalldataAddresses(data []byte) {
-	for i := 0; i+32 <= len(data) && len(g.asked) < runAheadHints; i += 4 {
-		padding, addr := data[i:i+12], data[i+12:i+32]
-		padded := binary.BigEndian.Uint64(padding) == 0 && binary.BigEndian.Uint32(padding[8:]) == 0
-		if padded && binary.BigEndian.Uint32(addr) != 0 && binary.BigEndian.Uint64(addr[8:]) != 0 {
-			g.ask(kv.AccountsDomain, addr)
-		}
-	}
 }
 
 func (g *runAheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -188,6 +217,7 @@ func (bra *BlockReadAheader) runHeavyTxns(ctx context.Context, db kv.TemporalRoD
 	}
 	start := time.Now()
 	queue := make(chan runAheadKey, runAheadQueue)
+	hints := make(chan runAheadKey, runAheadHints)
 	var next, rounds, loaded atomic.Int64
 	ctx = kv.WithNonBlockingAcquire(ctx)
 	runners, runCtx := errgroup.WithContext(ctx)
@@ -198,7 +228,7 @@ func (bra *BlockReadAheader) runHeavyTxns(ctx context.Context, db kv.TemporalRoD
 					if err := runCtx.Err(); err != nil {
 						return err
 					}
-					n, err := bra.runHeavyTxn(runCtx, tx, header, heavy[i], queue)
+					n, err := bra.runHeavyTxn(runCtx, tx, header, heavy[i], queue, hints)
 					rounds.Add(int64(n))
 					if err != nil {
 						return err
@@ -218,10 +248,10 @@ func (bra *BlockReadAheader) runHeavyTxns(ctx context.Context, db kv.TemporalRoD
 	alive.Store(int64(len(errs)))
 	for i := range errs {
 		loaders.Go(func() {
-			errs[i] = bra.loadRunAheadKeys(ctx, db, queue, &loaded)
+			errs[i] = bra.loadRunAheadKeys(ctx, db, queue, hints, &loaded)
 			if alive.Add(-1) == 0 {
 				for k := range queue {
-					k.loads.Done()
+					k.done()
 				}
 			}
 		})
@@ -234,8 +264,8 @@ func (bra *BlockReadAheader) runHeavyTxns(ctx context.Context, db kv.TemporalRoD
 	return err
 }
 
-func (bra *BlockReadAheader) loadRunAheadKeys(ctx context.Context, db kv.TemporalRoDB, queue chan runAheadKey, loaded *atomic.Int64) error {
-	k, ok := <-queue
+func (bra *BlockReadAheader) loadRunAheadKeys(ctx context.Context, db kv.TemporalRoDB, queue chan runAheadKey, hints <-chan runAheadKey, loaded *atomic.Int64) error {
+	k, ok := nextRunAheadKey(queue, hints)
 	if !ok {
 		return nil
 	}
@@ -244,15 +274,15 @@ func (bra *BlockReadAheader) loadRunAheadKeys(ctx context.Context, db kv.Tempora
 		select {
 		case queue <- k:
 		default:
-			k.loads.Done()
+			k.done()
 		}
 		return err
 	}
 	defer tx.Rollback()
 	getter := readAheadGetter(tx, bra.stateCache, true)
-	for ; ok; k, ok = <-queue {
+	for ; ok; k, ok = nextRunAheadKey(queue, hints) {
 		err := loadRunAheadKey(ctx, getter, k)
-		k.loads.Done()
+		k.done()
 		if err != nil {
 			return err
 		}
@@ -280,7 +310,7 @@ func copyTxn(txn types.Transaction) (types.Transaction, error) {
 	return types.DecodeTransaction(encoded.Bytes())
 }
 
-func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, header *types.Header, txn types.Transaction, queue chan<- runAheadKey) (rounds int, err error) {
+func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, header *types.Header, txn types.Transaction, queue, hints chan<- runAheadKey) (rounds int, err error) {
 	txn, err = copyTxn(txn)
 	if err != nil {
 		return 0, nil
@@ -304,20 +334,19 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 	}
 	msg.SetCheckNonce(false)
 	gp := protocol.NewGasPool(0, 0)
-	getter.askCalldataAddresses(txn.GetData())
-	asked := 0
+	hintCalldataAddresses(txn.GetData(), hints)
 	for rounds < runAheadRounds {
 		rounds++
+		asked := len(getter.asked)
 		getter.startRound()
 		ts.Reset()
 		gp.Reset(header.GasLimit, txn.GetBlobGas())
 		if err := applyWarmupMessage(ctx, evm, ts, msg, gp); err != nil {
 			return rounds, err
 		}
-		if !getter.guessing || len(getter.asked) == asked {
+		if len(getter.asked) == asked {
 			break
 		}
-		asked = len(getter.asked)
 		getter.loads.Wait()
 	}
 	return rounds, nil
