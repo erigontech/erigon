@@ -18,6 +18,8 @@ DISABLED_TEST_LIST=(
   trace_rawTransaction
   engine_
   # these tests/apis are disabled because some methods are not implmented on grpc
+  debug_intermediateRoots
+  eth_getAccount/
   eth_getProof
   eth_simulateV1
   # Temporary disable required block 24298763
