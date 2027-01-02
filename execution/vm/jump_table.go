@@ -105,6 +105,7 @@ func validateAndFillMaxStack(jt *JumpTable) {
 
 func newBogotaInstructionSet() JumpTable {
 	instructionSet := newAmsterdamInstructionSet()
+	instructionSet[VOUCH] = operation{execute: opVouch, constantGas: params.WarmStorageReadCostEIP2929, numPop: 2}
 	instructionSet[SETSELFDELEGATE] = operation{execute: opSetSelfDelegate, constantGas: params.WarmStorageReadCostEIP2929, dynamicGas: gasSetSelfDelegate, numPop: 1}
 	instructionSet[APPROVE] = operation{execute: opApprove, dynamicGas: gasReturn, memorySize: memoryReturn, numPop: 3}
 	instructionSet[TXPARAM] = operation{execute: opTxParam, constantGas: 2, numPop: 1, numPush: 1}
@@ -112,6 +113,7 @@ func newBogotaInstructionSet() JumpTable {
 	instructionSet[FRAMEDATACOPY] = operation{execute: opFrameDataCopy, constantGas: 3, dynamicGas: gasCallDataCopy, memorySize: memoryCallDataCopy, numPop: 4}
 	instructionSet[FRAMEPARAM] = operation{execute: opFrameParam, constantGas: 2, numPop: 2, numPush: 1}
 	instructionSet[HASCLAIM] = operation{execute: opHasClaim, constantGas: 3, dynamicGas: gasHasClaim, memorySize: memoryHasClaim, numPop: 3, numPush: 1}
+	instructionSet[SELFDESTRUCT].execute = opSendall // EIP-4758
 	validateAndFillMaxStack(&instructionSet)
 	return instructionSet
 }

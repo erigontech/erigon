@@ -223,6 +223,19 @@ func opTstore(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, nil
 }
 
+// opVouch implements the EIP-8565 VOUCH opcode. It is TSTORE for the dedicated
+// vouch store: only the ecRecover precompile reads it, so no TLOAD or
+// DELEGATECALL library can observe or forge a vouch.
+func opVouch(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+	if evm.readOnly {
+		return pc, nil, ErrWriteProtection
+	}
+	key := scope.Stack.pop()
+	val := scope.Stack.pop()
+	evm.TransactionState().SetVouch(scope.Contract.Address(), (*state.TransientKey)(key), val)
+	return pc, nil, nil
+}
+
 // opBaseFee implements BASEFEE opcode
 func opBaseFee(pc uint64, evm *EVM, callContext *CallContext) (uint64, []byte, error) {
 	baseFee := evm.Context.BaseFee

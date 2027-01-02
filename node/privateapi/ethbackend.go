@@ -658,12 +658,14 @@ func (s *EthBackendServer) validateFrameTransaction(ctx context.Context, frame *
 			Address:     gointerfaces.ConvertAddressToH160(signer.Address),
 			CodeAllowed: signer.CodeAllowed,
 			Canonical:   signer.Canonical,
+			Paymaster:   signer.Paymaster,
 		}
 	}
 	return &remoteproto.FrameValidationReply{
 		Valid: true, Payer: gointerfaces.ConvertAddressToH160(result.Payer),
 		MaxCost: gointerfaces.ConvertUint256IntToH256(&result.MaxCost), PayerBalance: gointerfaces.ConvertUint256IntToH256(&result.PayerBalance),
-		Deadline: result.Deadline, CreationNonces: creationNonces,
+		Paymaster: result.Paymaster,
+		Deadline:  result.Deadline, CreationNonces: creationNonces,
 		Dependencies: common.SliceMap(result.Dependencies, toH160),
 		Signers:      signers,
 	}, nil

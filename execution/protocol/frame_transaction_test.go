@@ -1281,6 +1281,42 @@ func signedEcrecoverInput(t testing.TB, key *ecdsa.PrivateKey, digest common.Has
 	return input
 }
 
+func TestFrameTransactionEcrecoverVouchLifetime(t *testing.T) {
+	t.Parallel()
+	evm, tx := frameTestEnv(t)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	input := signedEcrecoverInput(t, key, common.Hash{})
+	slot := crypto.Keccak256(input)
+
+	// Both frames use the same contract to call ECRECOVER and log its exact output.
+	reader := common.HexToAddress("0x2000")
+	recoverAndLog := program.New().Mstore(input, 0).
+		StaticCall(nil, 1, 0, len(input), 0, 32).AssertEq(1).
+		Op(vm.RETURNDATASIZE).Push0().Op(vm.LOG0)
+	vouchAndCall := program.New().Vouch(slot, 1).Call(nil, reader, 0, 0, 0, 0, 0).AssertEq(1)
+	approve := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(reader), recoverAndLog.Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(signer), vouchAndCall.Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), approve.Bytes(), tracing.CodeChangeUnspecified))
+
+	budget := mdgas.MdGas{Execution: 50_000}
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
+		{Mode: types.FrameSender, Target: &signer, Limits: budget},
+		{Mode: types.FrameSender, Target: &reader, Limits: budget},
+	}
+	result, err := applyFrameTest(t, evm, tx)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	require.Len(t, result.FrameReceipts[1].Logs, 1)
+	require.EqualValues(t, common.LeftPadBytes(signer[:], 32), result.FrameReceipts[1].Logs[0].Data, "the vouch must apply in the frame that wrote it")
+	require.Len(t, result.FrameReceipts[2].Logs, 1)
+	require.EqualValues(t, common.LeftPadBytes(signer[:], 32), result.FrameReceipts[2].Logs[0].Data, "the vouch is tx-scoped and must still apply in a later frame")
+}
+
 func TestFrameTransactionCodeDepositBudget(t *testing.T) {
 	t.Parallel()
 	evm, tx := frameTestEnv(t)
