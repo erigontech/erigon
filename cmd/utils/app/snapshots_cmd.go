@@ -2868,15 +2868,17 @@ func doDiff(ctx context.Context, cliCtx *cli.Command) error {
 	i := 0
 	srcG, dstG := src.MakeGetter(), dst.MakeGetter()
 	var srcBuf, dstBuf []byte
-	for srcG.HasNext() {
+	for srcG.HasNext() && dstG.HasNext() {
 		i++
 		srcBuf, _ = srcG.Next(srcBuf[:0])
 		dstBuf, _ = dstG.Next(dstBuf[:0])
 
 		if !bytes.Equal(srcBuf, dstBuf) {
-			log.Error(fmt.Sprintf("found difference: %d, %x, %x\n", i, srcBuf, dstBuf))
-			return nil
+			return fmt.Errorf("segments differ at word %d: src=%x dst=%x", i, srcBuf, dstBuf)
 		}
+	}
+	if srcG.HasNext() || dstG.HasNext() {
+		return fmt.Errorf("segment lengths differ at word %d", i+1)
 	}
 	return nil
 }

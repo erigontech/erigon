@@ -1223,7 +1223,7 @@ func TestStorageRangeAt(t *testing.T) {
 		require.NoError(t, err)
 		addr := common.HexToAddress("0x537e697c7ab75a26f9ecf0ce810e3154dfcaaf55")
 		expect := StorageRangeResult{storageMap{}, nil}
-		result, err := api.StorageRangeAt(m.Ctx, block4.Hash(), 0, addr, nil, 100)
+		result, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(block4.Hash(), true), 0, addr, nil, 100)
 		require.NoError(t, err)
 		require.Equal(t, expect, result)
 	})
@@ -1244,7 +1244,7 @@ func TestStorageRangeAt(t *testing.T) {
 		}
 		expect := StorageRangeResult{storageMap{keys[0]: storage[keys[0]]}, nil}
 
-		result, err := api.StorageRangeAt(m.Ctx, block4.Hash(), 0, addr, nil, 100)
+		result, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(block4.Hash(), true), 0, addr, nil, 100)
 		require.NoError(t, err)
 		require.Equal(t, expect, result)
 	})
@@ -1280,14 +1280,14 @@ func TestStorageRangeAt(t *testing.T) {
 			nil,
 		}
 
-		result, err := api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, 100)
+		result, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, 100)
 		require.NoError(t, err)
 		if !reflect.DeepEqual(result, expect) {
 			t.Fatalf("wrong result:\ngot %s\nwant %s", dumper.Sdump(result), dumper.Sdump(&expect))
 		}
 
 		// limited — default Erigon mode returns nextKey as raw key
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, 2)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, 2)
 		require.NoError(t, err)
 		expect = StorageRangeResult{storageMap{keys[0]: storage[keys[0]], keys[2]: storage[keys[2]]}, &keys[5]}
 		if !reflect.DeepEqual(result, expect) {
@@ -1295,7 +1295,7 @@ func TestStorageRangeAt(t *testing.T) {
 		}
 
 		// start from something, limited
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, expect.NextKey[:], 2)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, expect.NextKey[:], 2)
 		require.NoError(t, err)
 		expect = StorageRangeResult{storageMap{keys[4]: storage[keys[4]], keys[6]: storage[keys[6]]}, nil}
 		if !reflect.DeepEqual(result, expect) {
@@ -1340,14 +1340,14 @@ func TestStorageRangeAtGethCompat(t *testing.T) {
 			storageMap{keys[0]: storage[keys[0]], keys[2]: storage[keys[2]], keys[4]: storage[keys[4]], keys[6]: storage[keys[6]]},
 			nil,
 		}
-		result, err := api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, 100)
+		result, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, 100)
 		require.NoError(t, err)
 		if !reflect.DeepEqual(result, expect) {
 			t.Fatalf("wrong result:\ngot %s\nwant %s", dumper.Sdump(result), dumper.Sdump(&expect))
 		}
 
 		// limited — geth-compat mode returns nextKey as hashed key (seckey)
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, 2)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, 2)
 		require.NoError(t, err)
 		expect = StorageRangeResult{storageMap{keys[0]: storage[keys[0]], keys[2]: storage[keys[2]]}, &keys[4]}
 		if !reflect.DeepEqual(result, expect) {
@@ -1355,7 +1355,7 @@ func TestStorageRangeAtGethCompat(t *testing.T) {
 		}
 
 		// start from nextKey (hashed), limited — pagination
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, expect.NextKey[:], 2)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, expect.NextKey[:], 2)
 		require.NoError(t, err)
 		expect = StorageRangeResult{storageMap{keys[4]: storage[keys[4]], keys[6]: storage[keys[6]]}, nil}
 		if !reflect.DeepEqual(result, expect) {
@@ -1363,14 +1363,14 @@ func TestStorageRangeAtGethCompat(t *testing.T) {
 		}
 
 		// negative maxResult should be handled safely and must not panic.
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, -1)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, -1)
 		require.NoError(t, err)
 		require.Empty(t, result.Storage)
 		require.NotNil(t, result.NextKey)
 		require.Equal(t, keys[0], *result.NextKey)
 
 		for _, maxResult := range []int{100_000_000_000, math.MaxInt} {
-			result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, maxResult)
+			result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, maxResult)
 			require.NoError(t, err)
 			expect = StorageRangeResult{storage, nil}
 			if !reflect.DeepEqual(result, expect) {
@@ -1378,6 +1378,64 @@ func TestStorageRangeAtGethCompat(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStorageRangeAtBlockSelector(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	server := rpc.NewServer(1, false, false, false, log.New(), 0)
+	defer server.Stop()
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(newDebugApiForTest(m))))
+	client := rpc.DialInProc(server, log.New())
+	defer client.Close()
+
+	addr := common.HexToAddress("0x537e697c7ab75a26f9ecf0ce810e3154dfcaaf44")
+	call := func(block any) (json.RawMessage, error) {
+		var result json.RawMessage
+		err := client.CallContext(m.Ctx, &result, "debug_storageRangeAt", block, 0, addr, "0x", 100)
+		return result, err
+	}
+	var block4, latest *types.Block
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) (err error) {
+		if block4, err = m.BlockReader.BlockByNumber(m.Ctx, tx, 4); err != nil {
+			return err
+		}
+		latest, err = m.BlockReader.CurrentBlock(tx)
+		return err
+	}))
+
+	for _, tt := range []struct {
+		name     string
+		selector any
+		block    *types.Block
+	}{
+		{"latest tag", "latest", latest},
+		{"number", "0x4", block4},
+		{"number object", map[string]any{"blockNumber": "0x4"}, block4},
+		{"hash object", map[string]any{"blockHash": block4.Hash()}, block4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			want, err := call(tt.block.Hash())
+			require.NoError(t, err)
+			require.Contains(t, string(want), `"value"`)
+			got, err := call(tt.selector)
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), string(got))
+		})
+	}
+
+	for _, tt := range []struct {
+		name     string
+		selector any
+		message  string
+	}{
+		{"pending tag", "pending", errPendingStateNotSupported.Error()},
+		{"number above the head", hexutil.Uint64(latest.NumberU64() + 1), "not found"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := call(tt.selector)
+			require.ErrorContains(t, err, tt.message)
+		})
+	}
 }
 
 func TestAccountRange(t *testing.T) {
@@ -3256,14 +3314,14 @@ func testIntermediateRootsPreByzantium(t *testing.T, v3 bool) {
 // TestIntermediateRootsTimeout pins that the EVM timeout ends a replay or a fold with the abort error. The first
 // block's only transaction runs about 80 ms of pairing checks, far past the 1 ms timeout and a timer tick on Windows,
 // whose clock moves only on the tick, so the result does not depend on the clock's resolution. The second block's only
-// transaction creates a contract over 10,000 stored slots, which its fold reads and clears for far longer than the
+// transaction creates a contract over 50,000 stored slots, which its fold reads and clears for about 100 ms, far past a tick and the time the
 // replay takes.
 func TestIntermediateRootsTimeout(t *testing.T) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	slots := map[common.Hash]common.Hash{}
-	for i := range 10_000 {
+	for i := range 50_000 {
 		slots[common.BigToHash(big.NewInt(int64(i)))] = common.Hash{31: 1}
 	}
 	gspec := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), GasLimit: 30_000_000, Alloc: types.GenesisAlloc{

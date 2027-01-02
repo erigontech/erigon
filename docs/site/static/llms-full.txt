@@ -880,7 +880,7 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 - **Downgrade and Caplin retention**. Before you start an older version, restore the archive flags you used with it, such as `--caplin.blobs-archive`. Older versions ignore `caplin/retention.json` and can prune the archive without those flags. On a later upgrade the file can still say `archive` even though the data is gone.
 - **Downgrade and expired Caplin sidecars**: Caplin now renames an expired folder in `<datadir>/caplin/blobs` or `<datadir>/caplin/column` to `.pruning-<number>` or `.pruning-<number>-<n>` and deletes it in the background, also after a restart. Older versions ignore these folders and never delete them. Before a downgrade, wait until none are left, or stop the node and delete them by hand.
 - **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
-- **Beacon API hostnames**. If your validator or proxy uses a service name such as `consensus:5052`, add `--beacon.api.vhosts=consensus` when you switch to the new binary. Older versions do not recognize this flag. By default, Caplin accepts localhost, IP addresses and the listen name. Other hostnames receive HTTP 403.
+- **Beacon API hostnames**. If your validator or proxy uses a service name such as `consensus:5052`, add `--beacon.api.vhosts=consensus` when you switch to the new binary. Older versions do not recognize this flag. Set `--beacon.api.vhosts=*` to allow any hostname. By default, Caplin accepts localhost, IP addresses and the listen name. Other hostnames receive HTTP 403.
 - **Beacon API browser clients**. CORS is off by default. Set `--beacon.api.cors.allow-origins` for cross-origin access. Every cross-origin POST needs an exact origin and an allowed method. Neither `*` nor `https://*.example` permits a POST.
 - **Beacon API request bodies**. Send JSON with `Content-Type: application/json` or SSZ with `application/octet-stream` where supported. Other media types on non-empty POST requests return HTTP 415. With `curl -d`, add `-H 'Content-Type: application/json'`.
 - **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches. JSON blocks sent to the publish endpoints are also checked more strictly. Body fields of another fork or block type, and a Deneb to Fulu request to `/eth/v*/beacon/blocks` without `signed_block`, now get a `400` response. From Gloas on, an unknown field directly in the block body or in `signed_execution_payload_bid` gets a `400` response. In Gloas, this also applies to `eth1_data`. Before Heze, execution requests with `validator_pq_registrations` or `builder_pq_registrations`, even if empty or null, also get a `400` response. A block body without one of the fields of its fork, or execution requests without one of their lists, get a `400` response too. From Gloas on, a null list in the execution requests also gets a `400` response. The two rules for these lists also apply to `/eth/v1/beacon/execution_payload_envelopes` and `/eth/v1/beacon/execution_payload_envelope`.
@@ -2367,7 +2367,7 @@ When Caplin is running, it exposes a Beacon API that external tools can query. T
 | --- | --- | --- |
 | `--beacon.api.addr` | `localhost` | Listening address for the Beacon API |
 | `--beacon.api.port` | `5555` | Listening port for the Beacon API |
-| `--beacon.api.vhosts` | (empty) | Additional exact hostnames without ports. Use the ASCII (Punycode) form for internationalized names. Wildcards are unsupported and `any` is a literal hostname. Caplin accepts localhost, IP addresses and the configured listen name by default. |
+| `--beacon.api.vhosts` | (empty) | Additional exact hostnames without ports. Use the ASCII (Punycode) form for internationalized names. `*` allows any hostname and `any` is a literal hostname. Caplin accepts localhost, IP addresses and the configured listen name by default. |
 | `--beacon.api.cors.allow-origins` | (empty) | CORS is off by default. Every cross-origin POST requires an exact origin such as `https://dashboard.example` and an allowed method, even for queries such as `validator_balances`. Omit the default port (`:443` for HTTPS or `:80` for HTTP) to match the browser’s `Origin` header. For credentialed requests, list exact origins only. |
 | `--beacon.api.cors.allow-methods` | `GET, POST, PUT, DELETE, OPTIONS` | CORS allowed methods |
 | `--beacon.api.cors.allow-credentials` | `false` | Allow credentials in CORS requests |
@@ -3255,7 +3255,7 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
   - Default: `false`
 
-- `--beacon.api.vhosts value` accepts a comma-separated list of additional exact hostnames without ports, such as `consensus,proxy.local`. By default, Caplin accepts localhost, IP addresses and the configured listen name.
+- `--beacon.api.vhosts value` accepts a comma-separated list of additional exact hostnames without ports, such as `consensus,proxy.local`, or `*` to allow any hostname. By default, Caplin accepts localhost, IP addresses and the configured listen name.
 - `--beacon.api.read.timeout value`: HTTP read timeout for the Beacon API server, in seconds.
   - Default: `5`
 
@@ -6738,7 +6738,7 @@ Returns information about a range of storage locations for a contract address.
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| blockHash | DATA, 32 Bytes | Hash of block at which to retrieve data |
+| block | QUANTITY, TAG or HASH | Canonical block number, tag or hash. Pending blocks are unsupported. |
 | txIndex | Integer | Transaction index in the block. The storage is read before this transaction runs; a larger index than the number of transactions returns `-32602` |
 | contractAddress | DATA, 20 Bytes | Contract address |
 | keyStart | DATA | Storage key, or key prefix, to start from |
@@ -6754,7 +6754,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["0xd3
 
 | Type | Description |
 | --- | --- |
-| Object | `storage`: map from the keccak256 hash of each slot to `{key, value}`. `nextKey`: the slot where the next page starts, or `null` on the last page. By default slots are ordered by the slot itself; with `--rpc.gethcompat` they are ordered by their hash, as in Geth, and `keyStart` and `nextKey` refer to that order. An unknown block hash returns `{"storage": null, "nextKey": null}` |
+| Object | `storage`: map from the keccak256 hash of each slot to `{key, value}`. `nextKey`: the slot where the next page starts, or `null` on the last page. By default slots are ordered by the slot itself; with `--rpc.gethcompat` they are ordered by their hash, as in Geth, and `keyStart` and `nextKey` refer to that order. An unknown block hash returns `{"storage": null, "nextKey": null}`; a block number above the head returns a `block not found` error |
 
 ### Tracing methods
 
@@ -8704,6 +8704,8 @@ curl -X POST http://localhost:8545 \
 ```
 
 Blocks in the requested range are replayed concurrently (up to `runtime.NumCPU()` workers). Each block is independently replayed from the state at `blockNumber - 1`.
+
+As in `eth_getLogs`, the call returns `-32602` when `toBlock` is below `fromBlock`, when `toBlock - fromBlock` is above `--rpc.blockrange.limit` (default `1000`), or when the result would exceed `--rpc.logs.maxresults` (default `20000` logs).
 
 Without state overrides, replay preserves the original gas budgets and charges fees normally. With state overrides, blocks containing only ordinary transactions use the RPC gas allowance and skip gas-fee debits. This allows replacement code to use more gas and replay to continue when an override changes how a later transaction is funded.
 
