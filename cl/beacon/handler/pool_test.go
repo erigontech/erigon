@@ -730,11 +730,14 @@ func TestPostPoolBodyLimits(t *testing.T) {
 	exitService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).AnyTimes()
 	slashingService := services_mock.NewMockProposerSlashingService(ctrl)
 	slashingService.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).AnyTimes()
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	handler := &ApiHandler{
 		beaconChainCfg:          &cfg,
 		operationsPool:          pool.NewOperationsPool(&cfg),
 		voluntaryExitService:    exitService,
 		proposerSlashingService: slashingService,
+		gossipManager:           gossipManager,
 	}
 	setDutiesClockEpoch(handler, cfg.AltairForkEpoch)
 	exit, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{}})
@@ -1321,41 +1324,21 @@ func TestPoolOperationsReportUnavailableWithoutState(t *testing.T) {
 	})
 }
 
-func TestPoolVoluntaryExitDoesNotPublishIgnored(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	service := services_mock.NewMockVoluntaryExitService(ctrl)
-	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	requestBody, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{}})
-	require.NoError(t, err)
-	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).Times(1)
-	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
-	handler := &ApiHandler{
-		logger:               log.Root(),
-		operationsPool:       pool.NewOperationsPool(&clparams.MainnetBeaconConfig),
-		voluntaryExitService: service,
-		gossipManager:        gossipManager,
-	}
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/voluntary_exits", bytes.NewReader(requestBody))
-
-	handler.PostEthV1BeaconPoolVoluntaryExits(recorder, request)
-
-	require.Equal(t, http.StatusOK, recorder.Code)
-}
-
-func TestPoolVoluntaryExitRepublishesPooledExitWhenIgnored(t *testing.T) {
+// An API submission is validated before it is ignored, so an ignored one is broadcast too.
+func TestPoolVoluntaryExitPublishesIgnoredSubmission(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	service := services_mock.NewMockVoluntaryExitService(ctrl)
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	opPool := pool.NewOperationsPool(&clparams.MainnetBeaconConfig)
 	pooled := &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 7}, Signature: common.Bytes96{1}}
 	opPool.VoluntaryExitsPool.Insert(7, pooled)
-	pooledSSZ, err := pooled.EncodeSSZ(nil)
+	submission := &cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 7, Epoch: 1}, Signature: common.Bytes96{2}}
+	submissionSSZ, err := submission.EncodeSSZ(nil)
 	require.NoError(t, err)
-	requestBody, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 7}, Signature: common.Bytes96{2}})
+	requestBody, err := json.Marshal(submission)
 	require.NoError(t, err)
 	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(services.ErrIgnore).Times(1)
-	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameVoluntaryExit, pooledSSZ).Return(nil).Times(1)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameVoluntaryExit, submissionSSZ).Return(nil).Times(1)
 	handler := &ApiHandler{
 		logger:               log.Root(),
 		operationsPool:       opPool,
@@ -1368,6 +1351,29 @@ func TestPoolVoluntaryExitRepublishesPooledExitWhenIgnored(t *testing.T) {
 	handler.PostEthV1BeaconPoolVoluntaryExits(recorder, request)
 
 	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, []*cltypes.SignedVoluntaryExit{pooled}, opPool.VoluntaryExitsPool.Raw())
+}
+
+func TestPoolVoluntaryExitDoesNotPublishRejected(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	service := services_mock.NewMockVoluntaryExitService(ctrl)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	requestBody, err := json.Marshal(&cltypes.SignedVoluntaryExit{VoluntaryExit: &cltypes.VoluntaryExit{ValidatorIndex: 7}, Signature: common.Bytes96{2}})
+	require.NoError(t, err)
+	service.EXPECT().ProcessMessage(gomock.Any(), nil, gomock.Any()).Return(errors.New("invalid voluntary exit")).Times(1)
+	gossipManager.EXPECT().Publish(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	handler := &ApiHandler{
+		logger:               log.Root(),
+		operationsPool:       pool.NewOperationsPool(&clparams.MainnetBeaconConfig),
+		voluntaryExitService: service,
+		gossipManager:        gossipManager,
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/voluntary_exits", bytes.NewReader(requestBody))
+
+	handler.PostEthV1BeaconPoolVoluntaryExits(recorder, request)
+
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
 }
 
 func TestPoolVoluntaryExitRepublishesAfterPoolEviction(t *testing.T) {
@@ -1435,6 +1441,69 @@ func TestPoolVoluntaryExitRepublishesAfterPoolEviction(t *testing.T) {
 	require.False(t, opPool.VoluntaryExitsPool.Has(0))
 	gossipMsg := &services.SignedVoluntaryExitForGossip{SignedVoluntaryExit: signed}
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, gossipMsg), services.ErrIgnore)
+}
+
+// A second valid exit from a validator whose first exit is already known must still be broadcast.
+func TestPoolVoluntaryExitBroadcastsSecondValidExit(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.ShardCommitteePeriod = 0
+	_, st, _ := tests.GetBellatrixRandom()
+	key, err := bls.GenerateKey()
+	require.NoError(t, err)
+	var pubkey common.Bytes48
+	copy(pubkey[:], bls.CompressPublicKey(key.PublicKey()))
+	validator := solid.NewValidatorFromParameters(pubkey, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+	st.ValidatorSet().Set(0, validator)
+	require.NoError(t, st.SetSlot(100*cfg.SlotsPerEpoch))
+
+	domain, err := st.GetDomain(cfg.DomainVoluntaryExit, 1)
+	require.NoError(t, err)
+	signedExit := func(epoch uint64) *cltypes.SignedVoluntaryExit {
+		exit := &cltypes.VoluntaryExit{Epoch: epoch, ValidatorIndex: 0}
+		root, err := fork.ComputeSigningRoot(exit, domain)
+		require.NoError(t, err)
+		return &cltypes.SignedVoluntaryExit{VoluntaryExit: exit, Signature: common.Bytes96(key.Sign(root[:]).Bytes())}
+	}
+	first, second := signedExit(1), signedExit(2)
+
+	syncedData := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, syncedData.OnHeadState(st))
+	opPool := pool.NewOperationsPool(&cfg)
+	service := services.NewVoluntaryExitService(
+		opPool,
+		beaconevents.NewEventEmitter(),
+		syncedData,
+		&cfg,
+		eth_clock.NewEthereumClockWithNow(0, st.GenesisValidatorsRoot(), &cfg, func() time.Time {
+			return time.Unix(int64(100*cfg.SlotsPerEpoch*cfg.SecondsPerSlot), 0)
+		}),
+		services.NewBatchSignatureVerifier(t.Context(), nil),
+	)
+	ctrl := gomock.NewController(t)
+	gossipManager := gossip_mock.NewMockGossip(ctrl)
+	firstSSZ, err := first.EncodeSSZ(nil)
+	require.NoError(t, err)
+	secondSSZ, err := second.EncodeSSZ(nil)
+	require.NoError(t, err)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameVoluntaryExit, firstSSZ).Return(nil).Times(1)
+	gossipManager.EXPECT().Publish(gomock.Any(), clgossip.TopicNameVoluntaryExit, secondSSZ).Return(nil).Times(1)
+	handler := &ApiHandler{
+		logger:               log.Root(),
+		operationsPool:       opPool,
+		voluntaryExitService: service,
+		gossipManager:        gossipManager,
+	}
+	post := func(exit *cltypes.SignedVoluntaryExit) int {
+		body, err := json.Marshal(exit)
+		require.NoError(t, err)
+		recorder := httptest.NewRecorder()
+		handler.PostEthV1BeaconPoolVoluntaryExits(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/pool/voluntary_exits", bytes.NewReader(body)))
+		return recorder.Code
+	}
+
+	require.Equal(t, http.StatusOK, post(first))
+	require.Equal(t, http.StatusOK, post(second))
+	require.Equal(t, []*cltypes.SignedVoluntaryExit{first}, opPool.VoluntaryExitsPool.Raw())
 }
 
 func TestPoolVoluntaryExits(t *testing.T) {
@@ -1579,6 +1648,10 @@ func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
 		return recorder.Code
 	}
 
+	second := &cltypes.SignedBLSToExecutionChange{Message: otherAddress, Signature: sign(keys[0], otherAddress)}
+	secondSSZ, err := second.EncodeSSZ(nil)
+	require.NoError(t, err)
+
 	for _, tc := range []struct {
 		name          string
 		submission    *cltypes.SignedBLSToExecutionChange
@@ -1592,9 +1665,10 @@ func TestPoolBlsToExecutionChangesValidatesKnownChanges(t *testing.T) {
 			wantPublished: [][]byte{pooledSSZ},
 		},
 		{
-			name:       "second valid change for a pooled validator",
-			submission: &cltypes.SignedBLSToExecutionChange{Message: otherAddress, Signature: sign(keys[0], otherAddress)},
-			wantStatus: http.StatusOK,
+			name:          "second valid change for a pooled validator",
+			submission:    second,
+			wantStatus:    http.StatusOK,
+			wantPublished: [][]byte{secondSSZ},
 		},
 		{
 			name:       "wrong signature for a seen validator",
