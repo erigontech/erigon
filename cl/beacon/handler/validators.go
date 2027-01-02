@@ -369,7 +369,7 @@ func (a *ApiHandler) writeValidatorsResponse(
 	}
 	balances, validators, err := a.balancesAndValidators(blockRoot)
 	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 	if balances == nil {
@@ -635,7 +635,7 @@ func (a *ApiHandler) getValidatorBalances(ctx context.Context, blockId *beaconht
 	}
 	balances, err := a.forkchoiceStore.GetBalances(blockRoot)
 	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+		return nil, err
 	}
 	if balances == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("balances not found"))
@@ -938,7 +938,7 @@ func (a *ApiHandler) validatorIdentities(r *http.Request, ids []string) (*beacon
 		} else {
 			validators, err = a.forkchoiceStore.GetValidatorSet(blockRoot)
 			if err != nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+				return nil, err
 			}
 		}
 		isFinalized = *slot <= a.forkchoiceStore.FinalizedSlot()
