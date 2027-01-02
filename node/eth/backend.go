@@ -380,6 +380,7 @@ func New(
 
 		return nil
 	}); err != nil {
+		rawChainDB.Close()
 		return nil, err
 	}
 
@@ -403,6 +404,16 @@ func New(
 			return stack.Close()
 		},
 	}
+	built := false
+	defer func() {
+		if built {
+			return
+		}
+		if backend.chainDB == nil {
+			rawChainDB.Close()
+		}
+		_ = backend.Stop()
+	}()
 
 	// Seed erigondb.toml with the first-start commitment regime (--commitment.plainValues)
 	// before genesis-root computation. On a legacy datadir GenesisToBlock resolves erigondb
@@ -426,7 +437,7 @@ func New(
 	logger.Info("Initialised chain configuration", "config", chainConfig, "genesis", genesis.Hash())
 	if dbg.OnlyCreateDB {
 		logger.Info("done")
-		os.Exit(1)
+		os.Exit(1) //nolint:gocritic // the process ends: nothing to release
 	}
 
 	segmentsBuildLimiter := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
@@ -435,7 +446,6 @@ func New(
 	// that if so. Otherwise we need to generate a new genesis spec.
 	blockReader, blockWriter, allSnapshots, temporalDb, err := SetUpBlockReader(ctx, rawChainDB, config.Dirs, config, chainConfig, logger, segmentsBuildLimiter)
 	if err != nil {
-		rawChainDB.Close()
 		return nil, err
 	}
 	backend.blockSnapshots, backend.blockReader, backend.blockWriter = allSnapshots, blockReader, blockWriter
@@ -1027,6 +1037,7 @@ func New(
 		})
 	}
 
+	built = true
 	return backend, nil
 }
 
@@ -1307,9 +1318,14 @@ func (s *Ethereum) NodesInfo(limit int) (*remoteproto.NodesInfoReply, error) {
 	return nodesInfo, nil
 }
 
-func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConfig *ethconfig.Config, chainConfig *chain.Config, logger log.Logger, blockSnapBuildSema *semaphore.Weighted) (*freezeblocks.BlockReader, *blockio.BlockWriter, *blocksnapshots.RoSnapshots, kv.TemporalRwDB, error) {
+func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConfig *ethconfig.Config, chainConfig *chain.Config, logger log.Logger, blockSnapBuildSema *semaphore.Weighted) (_ *freezeblocks.BlockReader, _ *blockio.BlockWriter, _ *blocksnapshots.RoSnapshots, _ kv.TemporalRwDB, err error) {
 	snConfig.Snapshot.ChainName = chainConfig.ChainName
 	allSnapshots := blocksnapshots.NewRoSnapshots(snConfig.Snapshot, dirs.Snap, logger)
+	defer func() {
+		if err != nil {
+			allSnapshots.Close()
+		}
+	}()
 	blockReader := freezeblocks.NewBlockReader(allSnapshots)
 
 	_, knownSnapCfg := snapcfg.KnownCfg(chainConfig.ChainName)
@@ -1358,9 +1374,12 @@ func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConf
 		if openErr != nil {
 			return nil, nil, nil, nil, openErr
 		}
+		defer func() {
+			if err != nil {
+				agg.Close()
+			}
+		}()
 		if err := state.CheckChaindataTrie(ctx, db, dirs); err != nil {
-			agg.Close()
-			allSnapshots.Close()
 			return nil, nil, nil, nil, err
 		}
 		agg.SetSnapshotBuildSema(blockSnapBuildSema)
@@ -1371,8 +1390,6 @@ func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConf
 		}
 		if allSegmentsDownloadComplete {
 			if err := temporalDb.OpenStateSnapshots(ctx); errors.Is(err, version.ErrVersionIsNotSupported) {
-				agg.Close()
-				allSnapshots.Close()
 				return nil, nil, nil, nil, err
 			}
 			if err := temporalDb.BuildMissedAccessors(ctx, estimate.IndexSnapshot.Workers(), kv.SkipCoveredAccessors); err != nil { // before RPC serves state
@@ -1509,7 +1526,7 @@ func (s *Ethereum) Start() error {
 }
 
 // Stop implements node.Service, terminating all internal goroutines used by the
-// Ethereum protocol.
+// Ethereum protocol. New also calls it on a half-built Ethereum.
 func (s *Ethereum) Stop() error {
 	s.caplinMu.Lock()
 	// Stop all the peer-related stuff first.
@@ -1536,9 +1553,13 @@ func (s *Ethereum) Stop() error {
 		case <-shutdownDone:
 		}
 	}
-	_ = s.engine.Close()
-	if err := s.sentryProvider.Close(); err != nil && !errors.Is(err, context.Canceled) {
-		s.logger.Error("sentry component close", "err", err)
+	if s.engine != nil {
+		_ = s.engine.Close()
+	}
+	if s.sentryProvider != nil {
+		if err := s.sentryProvider.Close(); err != nil && !errors.Is(err, context.Canceled) {
+			s.logger.Error("sentry component close", "err", err)
+		}
 	}
 
 	// Wait for background goroutines to release DB transactions before closing DB.
@@ -1546,6 +1567,10 @@ func (s *Ethereum) Stop() error {
 	// must be rolled back before chainDB.Close() can complete.
 	if err := s.bgComponentsEg.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 		s.logger.Error("background component error", "err", err)
+	}
+
+	if s.txPool != nil {
+		s.txPool.Close()
 	}
 
 	// Detached forkchoice work can hold a database transaction. Shutdown must
@@ -1581,7 +1606,9 @@ func (s *Ethereum) Stop() error {
 		s.components.Storage.Close()
 	}
 
-	s.chainDB.Close()
+	if s.chainDB != nil {
+		s.chainDB.Close()
+	}
 
 	if s.execModule != nil {
 		s.execModule.Close()

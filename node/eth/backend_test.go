@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"testing"
 
+	"github.com/c2h5oh/datasize"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -278,6 +280,29 @@ func TestNewReleasesDBOnUnsupportedCommitmentFile(t *testing.T) {
 		_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
 		require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
 		require.ErrorContains(t, err, name)
+	}
+}
+
+func TestNewErrorClosesDatabases(t *testing.T) {
+	busy, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer busy.Close()
+	dirs := datadir.New(t.TempDir())
+	stack, err := node.New(t.Context(), &nodecfg.Config{
+		Dirs: dirs, MdbxDBSizeLimit: datasize.GB, DisableSentry: true, PrivateApiAddr: busy.Addr().String(),
+	}, log.New())
+	require.NoError(t, err)
+	defer stack.Close()
+	for range 2 {
+		cfg := ethconfig.Defaults
+		cfg.Dirs = dirs
+		cfg.Snapshot.NoDownloader = true
+		cfg.WarmupKzgCtxOnInit = false
+		cfg.StateCacheBudget = datasize.MB
+		cfg.TxPool.DBDir = dirs.TxPool
+		cfg.TxPool.MdbxDBSizeLimit = datasize.GB
+		_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+		require.ErrorContains(t, err, "private api")
 	}
 }
 

@@ -524,3 +524,23 @@ func requireServeEndsCleanly(t *testing.T, cancel context.CancelFunc, stopped <-
 		t.Fatal("Serve did not return after the caller cancelled")
 	}
 }
+
+func TestInitErrorReleasesDatadir(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	stopped := serveWithEmbeddedCaplin(t, t.Context(), dirs, log.New(), func(c *ethconfig.Config) {
+		c.InternalCL = false
+		c.Ethstats = "invalid"
+	}, nil)
+	select {
+	case err := <-stopped:
+		require.ErrorContains(t, err, "netstats")
+	case <-time.After(time.Minute):
+		t.Fatal("node setup did not return")
+	}
+	unlock, err := dirs.TryFlock()
+	require.NoError(t, err)
+	unlock()
+	db, err := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).Accede(true).Open(t.Context())
+	require.NoError(t, err)
+	db.Close()
+}

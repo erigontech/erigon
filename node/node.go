@@ -383,6 +383,13 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 		return nil, err
 	}
 
+	opened := false
+	defer func() {
+		if !opened && db != nil {
+			db.Close()
+		}
+	}()
+
 	if label == dbcfg.ChainDB {
 		migrationsDB, err := migrations.OpenMigrationsDB(config.Dirs.Migrations, logger)
 		if err != nil {
@@ -430,6 +437,7 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 		}
 	}
 
+	opened = true
 	return db, nil
 }
 

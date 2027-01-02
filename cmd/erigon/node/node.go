@@ -24,6 +24,7 @@ import "C"
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/urfave/cli/v3"
@@ -154,11 +155,12 @@ func New(
 
 	ethereum, err := eth.New(ctx, node, ethConfig, downloaderCfg, logger, tracer)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, node.Close())
 	}
 	err = ethereum.Init(node, ethConfig)
 	if err != nil {
-		return nil, err
+		// node.Close stops only what a started node runs
+		return nil, errors.Join(err, ethereum.Stop(), node.Close())
 	}
 	return &ErigonNode{ctx: ctx, stack: node, caplinErr: ethereum.CaplinError()}, nil
 }

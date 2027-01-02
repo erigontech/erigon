@@ -372,6 +372,16 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		return nil, nil, nil, nil, nil, nil, nil, ff, fmt.Errorf("could not connect to execution service privateApi: %w", err)
 	}
 
+	opened := []func(){func() { _ = conn.Close() }}
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, closeResource := range slices.Backward(opened) {
+			closeResource()
+		}
+	}()
+
 	remoteBackendClient := remoteproto.NewETHBACKENDClient(conn)
 	remoteKvClient := remoteproto.NewKVClient(conn)
 	remoteKv, err := remotedb.NewRemote(gointerfaces.VersionFromProto(remotedbserver.KvServiceAPIVersion), logger, remoteKvClient).Open()
@@ -408,8 +418,8 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
 		}
+		opened = append(opened, rawDB.Close)
 		if compatErr := checkDbCompatibility(ctx, rawDB, cfg.Dirs); compatErr != nil {
-			rawDB.Close()
 			return nil, nil, nil, nil, nil, nil, nil, ff, compatErr
 		}
 
@@ -428,6 +438,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		}
 
 		allSnapshots = blocksnapshots.NewRoSnapshots(cfg.Snap, cfg.Dirs.Snap, logger)
+		opened = append(opened, allSnapshots.Close)
 		allSnapshots.DownloadComplete()
 
 		blockReader = freezeblocks.NewBlockReader(allSnapshots)
@@ -441,6 +452,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, fmt.Errorf("create aggregator: %w", err)
 		}
+		opened = append(opened, agg.Close)
 
 		// Built before the snapshot stats below and before onNewSnapshot fires: both
 		// resolve txNum to block, which needs a tx pinning a block-files view.
@@ -449,6 +461,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			return nil, nil, nil, nil, nil, nil, nil, nil, err
 		}
 		db = temporalDB
+		opened = append(opened, temporalDB.Close)
 
 		logSnapshotStats := func() {
 			if err := db.View(context.Background(), func(tx kv.Tx) error {
@@ -478,9 +491,6 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 
 			allSnapshots.LogStat("remote")
 			if err := temporalDB.OpenStateSnapshots(ctx); errors.Is(err, version.ErrVersionIsNotSupported) {
-				temporalDB.Close()
-				allSnapshots.Close()
-				_ = conn.Close()
 				return nil, nil, nil, nil, nil, nil, nil, nil, err
 			}
 
@@ -499,6 +509,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			})
 		}
 		onNewSnapshot()
+		opened = append(opened, func() { _ = wg.Wait() })
 
 		stateCache = kvcache.NewSnapshotBatchCache()
 	}
@@ -524,6 +535,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, fmt.Errorf("could not connect to txpool api: %w", err)
 		}
+		opened = append(opened, func() { _ = txpoolConn.Close() })
 	}
 
 	mining = txpoolproto.NewMiningClient(txpoolConn)
@@ -548,6 +560,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			if err != nil {
 				return nil, nil, nil, nil, nil, nil, nil, ff, err
 			}
+			opened = append(opened, consensusDB.Close)
 			engine, err = aura.NewAuRa(cc.Aura, consensusDB)
 			if err != nil {
 				return nil, nil, nil, nil, nil, nil, nil, ff, err
