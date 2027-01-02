@@ -106,6 +106,35 @@ func startLocalhostV5(t *testing.T, cfg Config) *UDPv5 {
 	return udp
 }
 
+// childTrackingCtx records that a context derived from it was released.
+type childTrackingCtx struct {
+	context.Context
+	done     chan struct{}
+	released bool
+}
+
+func (c *childTrackingCtx) Done() <-chan struct{} { return c.done }
+
+func (c *childTrackingCtx) AfterFunc(func()) func() bool {
+	return func() bool {
+		c.released = true
+		return true
+	}
+}
+
+func TestListenV5ErrorReleasesContext(t *testing.T) {
+	t.Parallel()
+	db, err := enode.OpenDB("")
+	require.NoError(t, err)
+	defer db.Close()
+	key := newkey()
+	ctx := &childTrackingCtx{Context: context.Background(), done: make(chan struct{})}
+	noAddress := enode.SignNull(new(enr.Record), enode.ID{1})
+	_, err = ListenV5(ctx, newpipe(), enode.NewLocalNode(db, key), Config{PrivateKey: key, Bootnodes: []*enode.Node{noAddress}})
+	require.ErrorContains(t, err, "bad bootstrap node")
+	require.True(t, ctx.released)
+}
+
 // This test checks that cancelling the context passed to ListenV5 shuts the transport
 // down completely, without an explicit Close.
 func TestUDPv5_listenCtxCancel(t *testing.T) {
