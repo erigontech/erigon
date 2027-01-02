@@ -341,7 +341,7 @@ Returns information about a range of storage locations for a contract address.
 
 | Parameter       | Type              | Description                             |
 | --------------- | ----------------- | --------------------------------------- |
-| blockHash       | DATA, 32 Bytes    | Hash of block at which to retrieve data |
+| block           | QUANTITY, TAG or HASH | Canonical block number, tag or hash. Pending blocks are unsupported. |
 | txIndex         | Integer           | Transaction index in the block. The storage is read before this transaction runs; a larger index than the number of transactions returns `-32602` |
 | contractAddress | DATA, 20 Bytes    | Contract address                        |
 | keyStart        | DATA              | Storage key, or key prefix, to start from |
@@ -359,7 +359,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["0xd3
 
 | Type   | Description                                         |
 | ------ | --------------------------------------------------- |
-| Object | `storage`: map from the keccak256 hash of each slot to `{key, value}`. `nextKey`: the slot where the next page starts, or `null` on the last page. By default slots are ordered by the slot itself; with `--rpc.gethcompat` they are ordered by their hash, as in Geth, and `keyStart` and `nextKey` refer to that order. An unknown block hash returns `{"storage": null, "nextKey": null}` |
+| Object | `storage`: map from the keccak256 hash of each slot to `{key, value}`. `nextKey`: the slot where the next page starts, or `null` on the last page. By default slots are ordered by the slot itself; with `--rpc.gethcompat` they are ordered by their hash, as in Geth, and `keyStart` and `nextKey` refer to that order. An unknown block hash returns `{"storage": null, "nextKey": null}`; a block number above the head returns a `block not found` error |
 
 ### Tracing methods
 

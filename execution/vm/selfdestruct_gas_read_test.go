@@ -30,7 +30,7 @@ func runSelfdestructGasFn(t *testing.T, gasFn gasFunc) *state.TransactionState {
 	scope := withTestStack(&CallContext{Contract: *NewContract(self, self, uint256.Int{})})
 	scope.cacheGen++
 	benVal := beneficiary.Value()
-	scope.Stack.push(*new(uint256.Int).SetBytes(benVal[:]))
+	scope.Stack.push(new(uint256.Int).SetBytes(benVal[:]))
 	_, err := gasFn(evm, scope, mdgas.MdGas{Execution: 1_000_000}, 0)
 	require.NoError(t, err)
 	return ts
@@ -71,8 +71,8 @@ func TestStatefulGasCallReadsEmptinessOnlyWithValue(t *testing.T) {
 		evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, Config{})
 		scope := withTestStack(&CallContext{})
 		targetVal := target.Value()
-		scope.Stack.push(*new(uint256.Int).SetBytes(targetVal[:]))
-		scope.Stack.push(uint256.Int{})
+		scope.Stack.push(new(uint256.Int).SetBytes(targetVal[:]))
+		scope.Stack.push(new(uint256.Int))
 		_, err := statefulGasCall(evm, scope, mdgas.MdGasCost{}, mdgas.MdGas{Execution: 1_000_000}, transfersValue)
 		require.NoError(t, err)
 

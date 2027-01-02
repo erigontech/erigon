@@ -211,7 +211,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 		return apis.debug.AccountRange(ctx, bnh, testAddr[:], 1, true, true, nil)
 	}},
 	{"debug_storageRangeAt", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.debug.StorageRangeAt(ctx, ref.hash, 0, testAddr, nil, 1)
+		return apis.debug.StorageRangeAt(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true), 0, testAddr, nil, 1)
 	}},
 	{"debug_getModifiedAccountsByNumber", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.GetModifiedAccountsByNumber(ctx, rpc.BlockNumber(ref.num), nil)
@@ -310,6 +310,9 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"erigon_getBlockByTimestamp", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.erigon.GetBlockByTimestamp(ctx, rpc.Timestamp(ref.time), false)
+	}},
+	{"erigon_getBalanceChangesInBlock", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		return apis.erigon.GetBalanceChangesInBlock(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true))
 	}},
 	// The base-fee and gas-used series come from headers alone. Reward percentiles are
 	// computed from the transactions of each block weighted by the gas used their
@@ -476,6 +479,14 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	{"ots_hasCode", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.ots.HasCode(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
+	{"ots_getTransactionBySenderAndNonce", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		// Every block but the empty one holds one transaction of testAddr.
+		nonce := ref.num - 1
+		if ref.num > pruneGatingEmptyBlockIdx+1 {
+			nonce--
+		}
+		return apis.ots.GetTransactionBySenderAndNonce(ctx, testAddr, nonce)
+	}},
 }
 
 // pruneGatingCallArgs is a plain transfer, the cheapest call that still reads the
@@ -628,7 +639,7 @@ func TestPruneModeEndpointGating(t *testing.T) {
 							require.ErrorIs(t, err, state.ErrPruned)
 							// The witness entry calls the resolution step, not the endpoint that
 							// sets the code; TestExecutionWitnessReportsPrunedHistoryCode covers it.
-							if strings.HasPrefix(ep.name, "eth_") || strings.HasPrefix(ep.name, "erigon_") || strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
+							if strings.HasPrefix(ep.name, "eth_") || strings.HasPrefix(ep.name, "erigon_") || strings.HasPrefix(ep.name, "ots_") || strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
 								requirePrunedHistoryCode(t, err)
 							}
 						} else {
@@ -694,18 +705,6 @@ func TestEthMethodsReportPrunedHistoryCode(t *testing.T) {
 			requirePrunedHistoryCode(t, err)
 		})
 	}
-}
-
-// TestErigonMethodsReportPrunedHistoryCode covers the erigon_* entry point missing from pruneGatingEndpoints.
-func TestErigonMethodsReportPrunedHistoryCode(t *testing.T) {
-	t.Parallel()
-
-	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
-		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: pruneGatingDistance},
-	})
-	_, err := apis.erigon.GetBalanceChangesInBlock(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(chainInfo.old.num)))
-	require.ErrorIs(t, err, state.ErrPruned)
-	requirePrunedHistoryCode(t, err)
 }
 
 func pruneGateFires(boundary pruneGateBoundary, cfg pruneGatingConfig, blockNum, head uint64) bool {

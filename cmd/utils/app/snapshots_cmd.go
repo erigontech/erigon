@@ -1679,6 +1679,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 	type genesisRoots struct {
 		block *common.Hash
 		state *common.Hash
+		time  *uint64
 	}
 	loadGenesisRoots := sync.OnceValues(func() (genesisRoots, error) {
 		if res.BeaconConfig == nil {
@@ -1696,11 +1697,17 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 				return genesisRoots{}, fmt.Errorf("compute caplin genesis block root: %w", rootErr)
 			}
 			rootHash := common.Hash(root)
-			return genesisRoots{block: &rootHash, state: &stateRootHash}, nil
+			return genesisRoots{block: &rootHash, state: &stateRootHash, time: new(genesisState.GenesisTime())}, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return genesisRoots{}, fmt.Errorf("read caplin genesis state: %w", err)
 		}
 		return genesisRoots{}, nil
+	})
+	loadCaplinFloors := sync.OnceValues(func() (caplinIntegrityFloors, error) {
+		return readCaplinIntegrityFloors(dirs, res.BeaconConfig, func() (*uint64, error) {
+			roots, err := loadGenesisRoots()
+			return roots.time, err
+		}, blobsFromSlot, logger)
 	})
 
 	runCheck := func(ctx context.Context, chk integrity.Check) error {
@@ -1728,21 +1735,21 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		case integrity.CaplinStateRoots:
 			return integrity.CheckCaplinStateRoots(ctx, dirs, failFast, logger)
 		case integrity.CaplinBlobSidecars:
-			stored, err := caplin1.ReadCaplinRetention(dirs)
+			floors, err := loadCaplinFloors()
 			if err != nil {
 				return err
 			}
-			from := blobsFromSlot
-			if stored != nil {
-				from = max(from, stored.Sidecars.Slot)
-			}
-			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, from, failFast, cache, logger)
+			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, floors.blobs, floors.blobArchive, failFast, cache, logger)
 		case integrity.CaplinBlocks:
+			floors, err := loadCaplinFloors()
+			if err != nil {
+				return err
+			}
 			roots, err := loadGenesisRoots()
 			if err != nil {
 				return err
 			}
-			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, failFast, logger)
+			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, floors.blocksFromZero, failFast, logger)
 		case integrity.CaplinState:
 			roots, err := loadGenesisRoots()
 			if err != nil {

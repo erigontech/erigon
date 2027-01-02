@@ -51,7 +51,7 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
-func caplinStateReplayDatadir(t *testing.T, corruptStateEvents bool) datadir.Dirs {
+func caplinStateDatadir(t *testing.T, slotsPerFile uint64, corruptStateEvents bool) datadir.Dirs {
 	t.Helper()
 	cfg := &clparams.MainnetBeaconConfig
 	blocks, preState, postState := tests.GetPhase0Random()
@@ -99,12 +99,36 @@ func caplinStateReplayDatadir(t *testing.T, corruptStateEvents bool) datadir.Dir
 		event[9]++
 		return tx.Put(kv.StateEvents, key, event)
 	}))
-	require.NoError(t, states.DumpCaplinState(t.Context(), snaptype.CaplinMergeLimit, snaptype.CaplinMergeLimit, 0, dirs, 1, log.LvlCrit, log.New()))
+	require.NoError(t, states.DumpCaplinState(t.Context(), snaptype.CaplinMergeLimit, slotsPerFile, 0, dirs, 1, log.LvlCrit, log.New()))
 	indexDB, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
 	tests.LoadChain(blocks, indexDB, t)
 	indexDB.Close()
 	return dirs
+}
+
+func TestCaplinStateRequiresSlotZeroWithOrWithoutStateArchive(t *testing.T) {
+	const firstSlot = snaptype.CaplinMergeLimit / 2
+	dirs := caplinStateDatadir(t, firstSlot, false)
+	check := func(states bool) error {
+		writeIntegrityRetention(t, dirs, clparams.CaplinRetention{Blocks: true, States: states})
+		command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+		return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", "CaplinState"})
+	}
+	require.NoError(t, check(false))
+	require.NoError(t, check(true))
+
+	typ := snaptype.BlockRoot
+	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.SnapCaplin, typ.FileName(typ.Versions().Current, 0, firstSlot))))
+	require.NoError(t, dir.RemoveFile(filepath.Join(dirs.SnapCaplin, typ.IdxFileName(typ.Versions().Current, 0, firstSlot))))
+	wantErr := fmt.Sprintf("table BlockRoot starts at slot %d, expected slot 0", firstSlot)
+	require.ErrorContains(t, check(true), wantErr)
+	require.ErrorContains(t, check(false), wantErr)
+
+	require.NoError(t, dir.RemoveFilesByMask(filepath.Join(dirs.SnapCaplin, "*.idx")))
+	require.NoError(t, dir.RemoveFilesByMask(filepath.Join(dirs.SnapCaplin, "*.seg")))
+	require.NoError(t, check(false))
+	require.NoError(t, check(true))
 }
 
 func runCaplinStateReplay(t *testing.T, dirs datadir.Dirs, draw func(drawn []uint64) bool) error {
@@ -136,14 +160,14 @@ func TestIntegrityCaplinStateReplay(t *testing.T) {
 		{"nothing drawn", func(drawn []uint64) bool { return len(drawn) == 0 }, lastBlockSlot},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.NoError(t, runCaplinStateReplay(t, caplinStateReplayDatadir(t, false), tc.draw))
-			require.ErrorContains(t, runCaplinStateReplay(t, caplinStateReplayDatadir(t, true), tc.draw), fmt.Sprintf("CaplinStateReplay: slot %d: expected state root", tc.compared))
+			require.NoError(t, runCaplinStateReplay(t, caplinStateDatadir(t, snaptype.CaplinMergeLimit, false), tc.draw))
+			require.ErrorContains(t, runCaplinStateReplay(t, caplinStateDatadir(t, snaptype.CaplinMergeLimit, true), tc.draw), fmt.Sprintf("CaplinStateReplay: slot %d: expected state root", tc.compared))
 		})
 	}
 }
 
 func TestIntegrityCaplinStateReplayWithoutAReplayableSlot(t *testing.T) {
-	dirs := caplinStateReplayDatadir(t, false)
+	dirs := caplinStateDatadir(t, snaptype.CaplinMergeLimit, false)
 	draw := func([]uint64) bool { return true }
 	remove := func(pattern string) {
 		t.Helper()
