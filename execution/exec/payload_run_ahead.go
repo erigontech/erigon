@@ -318,7 +318,8 @@ func calldataAddresses(data []byte) [][]byte {
 	var addrs [][]byte
 	for i := 0; i+32 <= len(data) && len(addrs) < runAheadHints; i += 4 {
 		padding, addr := data[i:i+12], data[i+12:i+32]
-		if binary.BigEndian.Uint64(padding) == 0 && binary.BigEndian.Uint32(padding[8:]) == 0 && binary.BigEndian.Uint32(addr) != 0 {
+		padded := binary.BigEndian.Uint64(padding) == 0 && binary.BigEndian.Uint32(padding[8:]) == 0
+		if padded && binary.BigEndian.Uint32(addr) != 0 && binary.BigEndian.Uint64(addr[4:]) != 0 {
 			addrs = append(addrs, addr)
 		}
 	}

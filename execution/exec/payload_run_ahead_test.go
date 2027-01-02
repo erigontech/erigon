@@ -321,14 +321,16 @@ func TestRunAheadKeepsARevertWithoutGuesses(t *testing.T) {
 }
 
 func TestRunAheadAsksForAddressesInCalldata(t *testing.T) {
-	first, second := common.Address{0: 0xaa, 19: 1}, common.Address{0: 0xbb, 19: 2}
+	first := common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a12")
+	second := common.HexToAddress("0x9008d19f58aabd9ed0d60971565aa8510560ab41")
 	word := func(tail ...byte) []byte { return common.LeftPadBytes(tail, 32) }
-	data := []byte{0x09, 0x5e, 0xa7, 0xb3}
-	data = append(data, word(first[:]...)...)
-	data = append(data, word(0x27, 0x10)...)
-	data = append(data, bytes.Repeat([]byte{0xff}, 32)...)
+	data := []byte{0x52, 0x29, 0x07, 0x3f}
+	for _, w := range [][]byte{word(first[:]...), word(), word(0x80), word(1), word(0x44)} {
+		data = append(data, w...)
+	}
+	data = append(data, 0x09, 0x5e, 0xa7, 0xb3)
 	data = append(data, word(second[:]...)...)
-	data = append(data, second[:]...)
+	data = append(data, bytes.Repeat([]byte{0xff}, 32)...)
 	db, bra, _ := newRunAheadDB(t, slotLoopContracts())
 	header, body := runAheadPayload(t, 10_000_000, data...)
 	queue := make(chan runAheadKey, runAheadQueue)
@@ -355,7 +357,7 @@ func TestRunAheadAsksForAddressesInCalldata(t *testing.T) {
 func TestRunAheadBoundsCalldataAddresses(t *testing.T) {
 	var data []byte
 	for i := range 2 * runAheadHints {
-		addr := common.Address{0: 0xaa, 18: byte(i >> 8), 19: byte(i)}
+		addr := common.Address{0: 0xaa, 8: 0xbb, 18: byte(i >> 8), 19: byte(i)}
 		data = append(data, common.LeftPadBytes(addr[:], 32)...)
 	}
 	require.Len(t, calldataAddresses(data), runAheadHints)
