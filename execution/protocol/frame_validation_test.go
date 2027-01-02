@@ -69,7 +69,10 @@ func TestFrameValidationRejectsVerifyAfterPayment(t *testing.T) {
 	require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix)
 }
 
-func TestFrameValidationRejectsSeparatePayer(t *testing.T) {
+// A separate-payer (paymaster) prefix is structurally valid: execution approval
+// by the sender followed by payment approval by the payer. The public-mempool
+// policy that admits only self-paying frames lives in the pool, not here.
+func TestFrameValidationAcceptsSeparatePayerStructure(t *testing.T) {
 	payer := common.Address{2}
 	tx := &types.FrameTransaction{
 		SenderAddress: common.Address{1},
@@ -78,7 +81,19 @@ func TestFrameValidationRejectsSeparatePayer(t *testing.T) {
 			{Mode: types.FrameVerify, Target: &payer, Flags: types.FrameApprovePayment},
 		},
 	}
+	require.NoError(t, ValidateFrameTransactionPrefix(tx))
+	require.True(t, FrameHasSeparatePayer(tx))
+}
+
+// A payment VERIFY frame must follow the sender's execution-only approval; an
+// execution-only prefix with no payer is not a complete validation prefix.
+func TestFrameValidationRejectsExecutionWithoutPayer(t *testing.T) {
+	tx := &types.FrameTransaction{
+		SenderAddress: common.Address{1},
+		Frames:        []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveExecution}},
+	}
 	require.ErrorIs(t, ValidateFrameTransactionPrefix(tx), errFrameValidationPrefix)
+	require.False(t, FrameHasSeparatePayer(tx))
 }
 
 func TestFrameValidationRejectsPartialApproval(t *testing.T) {
@@ -139,15 +154,17 @@ func TestFrameValidationExpiryPrefix(t *testing.T) {
 }
 
 func TestFrameValidationSharedExecutionBudget(t *testing.T) {
+	payer := common.Address{2}
 	tx := &types.FrameTransaction{
 		SenderAddress: common.Address{1},
 		Frames: []types.Frame{
 			{Mode: types.FrameDefault, Limits: mdgas.MdGas{Execution: 1_000}},
-			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: maxFrameValidationExecutionGas - 1_000}},
+			{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: maxFrameValidationExecutionGas - 2_000}},
+			{Mode: types.FrameVerify, Target: &payer, Flags: types.FrameApprovePayment, Limits: mdgas.MdGas{Execution: 1_000}},
 		},
 	}
 	require.NoError(t, ValidateFrameTransactionPrefix(tx))
-	tx.Frames[1].Limits.Execution++
+	tx.Frames[2].Limits.Execution++
 	require.ErrorContains(t, ValidateFrameTransactionPrefix(tx), "exceeds gas limit")
 }
 
@@ -371,6 +388,43 @@ func TestFrameValidationSignerShares(t *testing.T) {
 			require.NotContains(t, result.Dependencies, owner, "signer-only reads must not become helper code dependencies")
 		})
 	}
+}
+
+// A coded separate payer (the sender approves execution, the payer approves
+// payment) validates as a paymaster: Payer is the payer and Paymaster is set.
+func TestFrameValidationPaymasterDetected(t *testing.T) {
+	t.Parallel()
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	payer := common.HexToAddress("0x2000")
+	require.NoError(t, ts.SetBalance(accounts.InternAddress(payer), *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(payer), program.New().Push(types.FrameApprovePayment).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveExecution).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	tx.Fees.TipCap.SetUint64(2)
+	tx.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: 30_000}},
+		{Mode: types.FrameVerify, Target: &payer, Flags: types.FrameApprovePayment, Limits: mdgas.MdGas{Execution: 30_000}},
+	}
+	tx.Fees.MaxFee.SetUint64(tx.GetGasLimit() * 2)
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.True(t, result.Paymaster, "a coded separate payer is a paymaster")
+	require.Equal(t, payer, result.Payer)
+}
+
+// A self-paying frame (one VERIFY frame approving both) is not a paymaster.
+func TestFrameValidationSelfPayingNotPaymaster(t *testing.T) {
+	t.Parallel()
+	evm, tx := frameTestEnv(t)
+	ts := evm.TransactionState()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+	tx.Fees.TipCap.SetUint64(2)
+	tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 30_000}}}
+	tx.Fees.MaxFee.SetUint64(tx.GetGasLimit() * 2)
+	result, err := ValidateFrameTransaction(evm, tx)
+	require.NoError(t, err)
+	require.False(t, result.Paymaster)
+	require.Equal(t, tx.SenderAddress, result.Payer)
 }
 
 func TestFrameValidationZeroDeadline(t *testing.T) {

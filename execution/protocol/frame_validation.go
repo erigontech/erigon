@@ -47,6 +47,7 @@ type FrameValidation struct {
 	Payer          common.Address
 	MaxCost        uint256.Int
 	PayerBalance   uint256.Int
+	Paymaster      bool
 	Deadline       uint64
 	Dependencies   []common.Address
 	Signers        []FrameSignerDependency
@@ -56,11 +57,13 @@ type FrameValidation struct {
 // FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
 // including reads that reject the signer. CodeAllowed means the raw code is
 // empty or an EIP-7702 delegation indicator.
-// Canonical means the digest equals TXPARAM(0x08).
+// Canonical means the digest equals TXPARAM(0x08); Paymaster means the recovery
+// occurred in the separate payment frame.
 type FrameSignerDependency struct {
 	Address     common.Address
 	CodeAllowed bool
 	Canonical   bool
+	Paymaster   bool
 }
 
 // FrameCreationNonce bounds the creator nonce that preserves validation. CREATE
@@ -74,6 +77,7 @@ type FrameCreationNonce struct {
 // framePrefix records the result of shape and gas budget checks. Approval and
 // other state-dependent conditions still require simulation.
 type framePrefix struct {
+	executionFrame  int // sender's execution-approval VERIFY frame; equals paymentFrame when one frame approves both
 	paymentFrame    int
 	deploymentFrame int    // -1 when the prefix has no deployment frame
 	deadline        uint64 // meaningful only with an expiry frame; zero is a valid deadline
@@ -113,11 +117,21 @@ func FrameValidationTime(config *chain.Config, headTime uint64) uint64 {
 	return max(headTime+config.SecondsPerSlot(), uint64(time.Now().Unix()))
 }
 
-// ValidateFrameTransactionPrefix checks public-pool structure and gas budgets
-// without verifying proofs or accessing state.
+// ValidateFrameTransactionPrefix checks the validation-prefix structure and gas
+// budgets without verifying proofs or accessing state. A separate-payer
+// (paymaster) prefix is structurally valid here; admission policy decides
+// whether to accept it (see FrameHasSeparatePayer).
 func ValidateFrameTransactionPrefix(tx *types.FrameTransaction) error {
 	_, err := parseFrameValidationPrefix(tx)
 	return err
+}
+
+// FrameHasSeparatePayer reports whether the validation prefix splits execution
+// and payment approval across two VERIFY frames. The public mempool admits only
+// self-paying frames; separate payers (paymasters) are local/private only.
+func FrameHasSeparatePayer(tx *types.FrameTransaction) bool {
+	prefix, err := parseFrameValidationPrefix(tx)
+	return err == nil && prefix.executionFrame != prefix.paymentFrame
 }
 
 // ValidateFrameTransaction applies public-mempool policy to the validation prefix,
@@ -173,13 +187,15 @@ func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameVa
 
 // parseFrameValidationPrefix recognizes zero or more leading PROOF frames at
 // protocol verifiers, then optional expiry and deployment frames in that order.
-// The sender VERIFY frame comes last and approves both execution and payment.
-// The pool caps the total gas of this prefix and rejects any later VERIFY or PROOF.
+// The sender VERIFY frame comes next; it either approves both execution and
+// payment, or approves execution only and is followed by a payer VERIFY frame
+// that approves payment (a paymaster). The pool caps the total gas of this
+// prefix and rejects any later VERIFY or PROOF.
 func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error) {
 	if len(tx.Frames) == 0 {
 		return framePrefix{}, errFrameValidationPrefix
 	}
-	prefix := framePrefix{deploymentFrame: -1}
+	prefix := framePrefix{deploymentFrame: -1, executionFrame: -1}
 	i := 0
 	for i < len(tx.Frames) && tx.Frames[i].Mode == types.FrameProof {
 		if !types.IsProtocolVerifier(accounts.InternAddress(tx.Frames[i].ResolvedTarget(tx.SenderAddress))) {
@@ -203,8 +219,18 @@ func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error)
 		return framePrefix{}, errFrameValidationPrefix
 	}
 	verify := &tx.Frames[i]
-	if verify.Mode != types.FrameVerify || verify.Flags != types.FrameApproveBoth ||
-		verify.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
+	if verify.Mode != types.FrameVerify || verify.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
+		return framePrefix{}, errFrameValidationPrefix
+	}
+	prefix.executionFrame = i
+	switch verify.Flags {
+	case types.FrameApproveBoth:
+	case types.FrameApproveExecution:
+		i++
+		if i >= len(tx.Frames) || tx.Frames[i].Mode != types.FrameVerify || tx.Frames[i].Flags != types.FrameApprovePayment {
+			return framePrefix{}, errFrameValidationPrefix
+		}
+	default:
 		return framePrefix{}, errFrameValidationPrefix
 	}
 	prefix.paymentFrame = i
@@ -291,6 +317,13 @@ func (v *frameValidationTracer) beforeFrame() error {
 		if err != nil {
 			return err
 		}
+		if f.Flags == types.FrameApprovePayment {
+			hash, err := v.evm.TransactionState().GetCodeHash(target)
+			if err != nil {
+				return err
+			}
+			v.Paymaster = !hash.IsEmpty()
+		}
 	}
 	return v.err
 }
@@ -321,6 +354,9 @@ func (v *frameValidationTracer) afterFrame() error {
 
 func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
 	ctx := v.evm.FrameContext
+	if addr.Value() == ctx.Transaction.SenderAddress {
+		return
+	}
 	code, err := v.evm.TransactionState().GetCode(addr)
 	if err != nil {
 		v.fail(err)
@@ -330,6 +366,7 @@ func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
 		Address:     addr.Value(),
 		CodeAllowed: types.EcrecoverCodeAllowed(code),
 		Canonical:   v.recoveryHash == ctx.SigningHash(),
+		Paymaster:   v.Paymaster,
 	}
 	if !slices.Contains(v.Signers, dependency) {
 		v.Signers = append(v.Signers, dependency)
@@ -343,9 +380,10 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 	}
 	ctx := v.evm.FrameContext
 	deploying := ctx.Index == v.deploymentFrame
-	// The sender's VERIFY frame may only reach other accounts through a
-	// STATICCALL to a precompile that reads no state.
-	verifying := ctx.Index == v.paymentFrame
+	// A validation VERIFY frame (the sender's execution approval and the payer's
+	// payment approval, which coincide when one frame approves both) may only
+	// reach other accounts through a STATICCALL to a precompile that reads no state.
+	verifying := ctx.Index == v.paymentFrame || ctx.Index == v.executionFrame
 	stack := scope.StackData()
 	banned := false
 	switch vm.OpCode(op) {

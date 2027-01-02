@@ -36,7 +36,11 @@ import (
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
-func TestBogotaSelfdestructToSelfClearsContract(t *testing.T) {
+// EIP-4758 (devnet-1) replaces SELFDESTRUCT with SENDALL: it sends the balance
+// to the beneficiary and halts without destroying the account, even in the
+// transaction that created it. Sending to self leaves the balance unchanged and
+// keeps the contract's code, nonce and storage.
+func TestBogotaSelfdestructToSelfKeepsContract(t *testing.T) {
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
@@ -67,11 +71,11 @@ func TestBogotaSelfdestructToSelfClearsContract(t *testing.T) {
 		addr := accounts.InternAddress(child)
 		code, err := st.GetCode(addr)
 		require.NoError(t, err)
-		assert.Empty(t, code)
+		assert.Equal(t, runtime, code)
 		nonce, err := st.GetNonce(addr)
 		require.NoError(t, err)
-		assert.Zero(t, nonce)
-		assert.Equal(t, uint256.Int{}, storageAt(t, st, child, 0))
+		assert.Equal(t, uint64(1), nonce)
+		assert.Equal(t, uint256.Int{1}, storageAt(t, st, child, 0))
 		balance, err := st.GetBalance(addr)
 		require.NoError(t, err)
 		assert.Equal(t, uint256.Int{7}, balance)

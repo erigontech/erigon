@@ -62,6 +62,7 @@ type frameValidationBackend struct {
 	remoteproto.ETHBACKENDClient
 	payer          common.Address
 	balance        uint64
+	paymaster      bool
 	valid          bool
 	err            error
 	calls          []common.Hash
@@ -102,6 +103,7 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 		Valid:          b.valid,
 		Payer:          gointerfaces.ConvertAddressToH160(payer),
 		PayerBalance:   gointerfaces.ConvertUint256IntToH256(uint256.NewInt(b.balance)),
+		Paymaster:      b.paymaster,
 		Deadline:       expiry,
 		Dependencies:   dependencies,
 		CreationNonces: b.creationNonces,
@@ -109,12 +111,12 @@ func (b *frameValidationBackend) FrameValidation(ctx context.Context, req *remot
 	}, nil
 }
 
-// frameReservations returns the fees that validated frames reserve, by sender.
+// frameReservations returns the fees that validated frames reserve, by payer.
 func frameReservations(p *TxPool) map[common.Address]uint256.Int {
 	reserved := map[common.Address]uint256.Int{}
-	for senderID := range p.all.senderIDFrameTxn {
-		if fee := p.frameReserved(senderID); !fee.IsZero() {
-			reserved[p.senders.senderID2Addr[senderID]] = fee
+	for payer, r := range p.frameReservations {
+		if !r.cost.IsZero() {
+			reserved[payer] = r.cost
 		}
 	}
 	return reserved
@@ -3717,4 +3719,39 @@ func TestFramePoolRejectsReplyWithForeignPayer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.FrameValidationUnavailable}, reasons)
 	require.Empty(t, pool.byHash)
+}
+
+// A coded paymaster may back only one pending frame at a time: a second frame
+// from a different sender but the same payer is rejected.
+func TestFramePoolPaymasterLimit(t *testing.T) {
+	chainConfig := chain.AllProtocolChanges.Copy()
+	chainConfig.BogotaTime = common.NewUint64(0)
+	ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, chainConfig)
+	pool.ethBackend = &frameValidationBackend{payer: common.Address{9}, balance: 1_000_000, paymaster: true, valid: true}
+	for i, address := range []common.Address{sender, {2}} {
+		var txns TxnSlots
+		txns.Append(framePoolSlot(t, address, 1, 2), address[:], true)
+		reasons, err := pool.AddLocalTxns(ctx, txns)
+		require.NoError(t, err)
+		if i == 0 {
+			require.Equal(t, txpoolcfg.Success, reasons[0])
+		} else {
+			require.Equal(t, txpoolcfg.InvalidFrame, reasons[0])
+		}
+	}
+}
+
+// The public mempool admits only self-paying frames; a separate-payer
+// (paymaster) frame is accepted as local but rejected as remote.
+func TestFramePoolPaymasterLocalOnly(t *testing.T) {
+	_, pool, sender := framePoolEnv(t)
+	slot := framePoolSlot(t, sender, 1, 2)
+	frame := slot.Txn.(*types.FrameTransaction)
+	payer := common.HexToAddress("0x2000")
+	frame.Frames = []types.Frame{
+		{Mode: types.FrameVerify, Flags: types.FrameApproveExecution, Limits: mdgas.MdGas{Execution: 1_000}},
+		{Mode: types.FrameVerify, Target: &payer, Flags: types.FrameApprovePayment, Limits: mdgas.MdGas{Execution: 1_000}},
+	}
+	require.Equal(t, txpoolcfg.InvalidFrame, pool.validateFrame(slot, false), "remote separate-payer frame is rejected")
+	require.Equal(t, txpoolcfg.Success, pool.validateFrame(slot, true), "local separate-payer frame is admitted")
 }

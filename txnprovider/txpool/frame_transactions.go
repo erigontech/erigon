@@ -37,6 +37,13 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
+// frameReservation prevents pooled transactions from promising the same payer
+// balance more than once. Reservations are protected by the pool lock.
+type frameReservation struct {
+	cost       uint256.Int
+	paymasters uint64
+}
+
 // Rejections without a blocker expire with state; sender-policy rejections expire when
 // the conflicting transaction leaves the pool. Cache access and blocker membership
 // checks require p.lock; copied rejection values can be used after unlocking.
@@ -165,6 +172,11 @@ func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReas
 	frame := txn.Txn.(*types.FrameTransaction)
 	// Check the validation-prefix gas budget before running any native verifier.
 	if err := protocol.ValidateFrameTransactionPrefix(frame); err != nil {
+		return txpoolcfg.InvalidFrame
+	}
+	// The public mempool admits only self-paying frames. A separate payer
+	// (paymaster) is eligible for block building through local submission only.
+	if !isLocal && protocol.FrameHasSeparatePayer(frame) {
 		return txpoolcfg.InvalidFrame
 	}
 	limits, err := frame.ValidatedGasLimits()
@@ -417,13 +429,16 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 	v := &protocol.FrameValidation{
 		Payer:        gointerfaces.ConvertH160toAddress(reply.Payer),
 		PayerBalance: *gointerfaces.ConvertH256ToUint256Int(reply.PayerBalance),
+		Paymaster:    reply.Paymaster,
 		Deadline:     reply.Deadline,
 	}
-	if v.Payer != txn.Txn.(*types.FrameTransaction).SenderAddress {
+	// A foreign payer is only legitimate for a paymaster; for a self-paying frame
+	// it signals an inconsistent validation reply.
+	if v.Payer != txn.Txn.(*types.FrameTransaction).SenderAddress && !v.Paymaster {
 		return frameValidationResult{}, errors.New("frame validation reply names a payer other than the sender")
 	}
-	v.Dependencies = make([]common.Address, 0, len(reply.Dependencies)+1)
-	v.Dependencies = append(v.Dependencies, txn.Txn.(*types.FrameTransaction).SenderAddress)
+	v.Dependencies = make([]common.Address, 0, len(reply.Dependencies)+2)
+	v.Dependencies = append(v.Dependencies, txn.Txn.(*types.FrameTransaction).SenderAddress, v.Payer)
 	for _, dependency := range reply.Dependencies {
 		if dependency.GetHi() == nil {
 			return frameValidationResult{}, errors.New("invalid frame validation dependency")
@@ -449,6 +464,7 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 			Address:     gointerfaces.ConvertH160toAddress(signer.Address),
 			CodeAllowed: signer.CodeAllowed,
 			Canonical:   signer.Canonical,
+			Paymaster:   signer.Paymaster,
 		}
 	}
 	return frameValidationResult{validation: v, reason: txpoolcfg.Success}, nil
@@ -494,39 +510,48 @@ func frameMaxFee(txn *TxnSlot) *uint256.Int {
 	return &txn.Txn.(*types.FrameTransaction).Fees.MaxFee
 }
 
-// frameReserved returns the fee that the sender's validated frame transaction
-// may still charge, so ordinary transactions cannot spend the same balance.
-func (p *TxPool) frameReserved(senderID uint64) uint256.Int {
-	if mt := p.all.senderIDFrameTxn[senderID]; mt != nil && mt.TxnSlot.frameValidation != nil {
-		return *frameMaxFee(mt.TxnSlot)
-	}
-	return uint256.Int{}
-}
-
 // checkFrameReservation requires the pool lock. Replacements and revalidation
-// reuse signer slots they still depend on. The fee of the frame being replaced
-// is not counted, because the pool keeps one frame per sender.
+// reuse signer slots they still depend on. If the payer is unchanged,
+// its existing fee reservation counts toward the new one.
 func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation, previous *metaTxn) txpoolcfg.DiscardReason {
 	if reason := p.checkFrameSignerLimits(v, previous); reason != txpoolcfg.NotSet {
 		// Retry after the next state update, even if a signer slot becomes free sooner.
 		p.frameRejections.Add(string(txn.IDHash[:]), frameRejection{generation: p.stateGeneration, reason: reason})
 		return reason
 	}
-	total := *frameMaxFee(txn)
-	if total.Gt(&v.PayerBalance) {
+	var old *protocol.FrameValidation
+	if previous != nil {
+		old = previous.TxnSlot.frameValidation
+	}
+	reserved := p.frameReservations[v.Payer]
+	if old != nil && old.Payer == v.Payer {
+		reserved.cost.Sub(&reserved.cost, frameMaxFee(previous.TxnSlot))
+		if old.Paymaster {
+			reserved.paymasters--
+		}
+	}
+	// All coded paymasters use the non-canonical pool policy: one pending frame
+	// transaction per paymaster, even when its balance could cover more.
+	if v.Paymaster && reserved.paymasters != 0 {
+		return txpoolcfg.InvalidFrame
+	}
+	var total uint256.Int
+	if _, overflow := total.AddOverflow(&reserved.cost, frameMaxFee(txn)); overflow || total.Gt(&v.PayerBalance) {
 		return txpoolcfg.InsufficientFunds
 	}
 	// Ordinary transactions spend the same balance. Include their pooled costs,
 	// except for the transaction being replaced, before reserving a frame's fees.
 	funded := true
-	p.all.ascend(txn.SenderID, func(mt *metaTxn) bool {
-		if mt == previous {
-			return true
-		}
-		_, overflow := total.AddOverflow(&total, requiredBalance(mt.TxnSlot))
-		funded = !overflow && !total.Gt(&v.PayerBalance)
-		return funded
-	})
+	if senderID, ok := p.senders.getID(v.Payer); ok {
+		p.all.ascend(senderID, func(mt *metaTxn) bool {
+			if mt == previous {
+				return true
+			}
+			_, overflow := total.AddOverflow(&total, requiredBalance(mt.TxnSlot))
+			funded = !overflow && !total.Gt(&v.PayerBalance)
+			return funded
+		})
+	}
 	if !funded {
 		return txpoolcfg.InsufficientFunds
 	}
@@ -583,6 +608,15 @@ func (p *TxPool) reserveFrame(txn *TxnSlot) {
 		return
 	}
 	p.reserveFrameSigners(v)
+	if p.frameReservations == nil {
+		p.frameReservations = make(map[common.Address]frameReservation)
+	}
+	r := p.frameReservations[v.Payer]
+	r.cost.Add(&r.cost, frameMaxFee(txn))
+	if v.Paymaster {
+		r.paymasters++
+	}
+	p.frameReservations[v.Payer] = r
 	p.frameAccountsToRefresh[v.Payer] = struct{}{}
 }
 
@@ -592,6 +626,16 @@ func (p *TxPool) releaseFrame(txn *TxnSlot) {
 		return
 	}
 	p.releaseFrameSigners(v)
+	r := p.frameReservations[v.Payer]
+	r.cost.Sub(&r.cost, frameMaxFee(txn))
+	if v.Paymaster {
+		r.paymasters--
+	}
+	if r.cost.IsZero() && r.paymasters == 0 {
+		delete(p.frameReservations, v.Payer)
+	} else {
+		p.frameReservations[v.Payer] = r
+	}
 	p.frameAccountsToRefresh[v.Payer] = struct{}{}
 }
 
@@ -669,10 +713,10 @@ func (p *TxPool) invalidateFrames(changes *remoteproto.StateChangeBatch) []*meta
 		// Helpers depend on every code change; signers depend only on whether their
 		// code is allowed. Keep these dependencies separate so an address used in both
 		// roles still triggers revalidation on every code change.
-		// Sender state can also affect approval or funding.
+		// Sender and payer state can also affect approval or funding.
 		for _, dependency := range previous.Dependencies {
 			var changed bool
-			if dependency == frame.SenderAddress {
+			if dependency == frame.SenderAddress || dependency == previous.Payer {
 				_, changed = touched[dependency]
 			} else {
 				_, changed = codeAllowedAfterChange[dependency]
