@@ -397,14 +397,13 @@ func TestTorrentHashesOmitsPrivateBeaconTorrent(t *testing.T) {
 }
 
 func TestTorrentHashesDropsPrivateEntryFromTarget(t *testing.T) {
-	const public = "idx/v1.0-accounts.0-64.ef"
+	const public = "salt-blocks.txt"
 	for _, tc := range []struct {
-		name      string
-		target    []string
-		remaining string
+		name   string
+		target []string
 	}{
-		{"public entry kept", []string{privateHashesSegment, public}, public},
-		{"only a private entry", []string{privateHashesSegment}, "salt-blocks.txt"},
+		{"public entry kept", []string{privateHashesSegment, public}},
+		{"only a private entry", []string{privateHashesSegment}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			privateHashesDir(t, "private\n", true)
@@ -418,7 +417,7 @@ func TestTorrentHashesDropsPrivateEntryFromTarget(t *testing.T) {
 			hashes, err := runTorrentHashes(t)
 			require.NoError(t, err)
 			require.Len(t, hashes, 1)
-			require.Contains(t, hashes, tc.remaining)
+			require.Contains(t, hashes, public)
 		})
 	}
 }

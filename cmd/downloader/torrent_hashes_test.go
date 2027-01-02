@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
@@ -103,6 +104,13 @@ func torrentHashesDir(t *testing.T) string {
 	return datadir.New(cobraFlagValues.datadir).Snap
 }
 
+func writeTargetFile(t *testing.T, hashes map[string]string) {
+	t.Helper()
+	content, err := toml.Marshal(hashes)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(targetFile, content, 0o600))
+}
+
 func writeTestTorrent(t *testing.T, dir, name string, info metainfo.Info) string {
 	t.Helper()
 	infoBytes, err := bencode.Marshal(&info)
@@ -136,6 +144,113 @@ func TestTorrentHashesHybridPaths(t *testing.T) {
 	got, err := runTorrentHashes(t)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+func TestTorrentHashesTargetFile(t *testing.T) {
+	const merged, tail = "domain/v2.0-accounts.0-64.kv", "domain/v2.0-accounts.64-96.kv"
+	oldHash := strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		name string
+		old  func(current map[string]string) map[string]string
+	}{
+		{"merge made the list shorter", func(current map[string]string) map[string]string {
+			return map[string]string{"domain/v1.1-accounts.0-32.kv": oldHash, "domain/v1.1-accounts.32-64.kv": oldHash, tail: current[tail]}
+		}},
+		{"same length, changed hash", func(current map[string]string) map[string]string {
+			return map[string]string{merged: oldHash, tail: current[tail]}
+		}},
+		{"longer list", func(current map[string]string) map[string]string {
+			return map[string]string{tail: current[tail]}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := torrentHashesDir(t)
+			want := map[string]string{}
+			for _, name := range []string{merged, tail} {
+				want[name] = writeTestTorrent(t, dir, name, hybridInfo(t, name, []byte(name)))
+			}
+			writeTargetFile(t, tc.old(want))
+			got, err := runTorrentHashes(t)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestTorrentHashesCoversShortenedRange(t *testing.T) {
+	// An old entry whose range several new files cover together is not reported lost, so the shorter
+	// list is written. Without the SortFunc in uncoveredEntries the result depends on map order; with
+	// covered = files[i].To instead of the running max a new file that ends before an earlier one stops
+	// the coverage short.
+	for _, tc := range []struct {
+		old      string
+		torrents []string
+	}{
+		{"domain/v2.0-accounts.0-256.kv", []string{
+			"domain/v2.0-accounts.0-32.kv", "domain/v2.0-accounts.32-64.kv",
+			"domain/v2.0-accounts.64-128.kv", "domain/v2.0-accounts.128-256.kv"}},
+		{"domain/v2.0-accounts.0-128.kv", []string{
+			"domain/v2.0-accounts.0-64.kv", "domain/v2.0-accounts.32-48.kv",
+			"domain/v2.0-accounts.64-128.kv"}},
+	} {
+		t.Run(tc.old, func(t *testing.T) {
+			dir := torrentHashesDir(t)
+			want := map[string]string{}
+			for _, name := range tc.torrents {
+				want[name] = writeTestTorrent(t, dir, name, hybridInfo(t, name, []byte(name)))
+			}
+			writeTargetFile(t, map[string]string{tc.old: strings.Repeat("a", 40)})
+			got, err := runTorrentHashes(t)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestTorrentHashesKeepsTargetFile(t *testing.T) {
+	const accounts0, accounts32, accounts64 = "domain/v2.0-accounts.0-32.kv", "domain/v2.0-accounts.32-64.kv", "domain/v2.0-accounts.64-96.kv"
+	const merged = "domain/v2.0-accounts.0-64.kv"
+	for _, tc := range []struct {
+		name     string
+		torrents []string
+		target   []string
+		lost     string // an entry the error names, "" when the list is the same
+	}{
+		{"same list", []string{"a.seg"}, []string{"a.seg"}, ""},
+		{"empty snapshot dir", nil, []string{accounts0}, accounts0},
+		{"merged state file has no torrent yet", []string{accounts64}, []string{accounts0, accounts32, accounts64}, accounts0},
+		{"range covered in part", []string{accounts0, accounts64}, []string{merged, accounts64}, merged},
+		{"range covered by another type", []string{"domain/v2.0-storage.0-64.kv"}, []string{accounts0}, accounts0},
+		{"range covered by another extension", []string{"domain/v2.0-accounts.0-64.kvi"}, []string{accounts0}, accounts0},
+		{"caplin state range not covered", []string{"caplin/v1.0-000050-000100-RandaoMixes.seg"}, []string{"caplin/v1.0-000000-000050-RandaoMixes.seg"}, "caplin/v1.0-000000-000050-RandaoMixes.seg"},
+		{"salt file missing", []string{"salt-state.txt"}, []string{"salt-blocks.txt", "salt-state.txt"}, "salt-blocks.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := torrentHashesDir(t)
+			hashes := map[string]string{}
+			for _, name := range tc.target {
+				hashes[name] = strings.Repeat("a", 40)
+			}
+			for _, name := range tc.torrents {
+				hash := writeTestTorrent(t, dir, name, hybridInfo(t, name, []byte(name)))
+				if _, ok := hashes[name]; ok {
+					hashes[name] = hash
+				}
+			}
+			writeTargetFile(t, hashes)
+			past := time.Unix(1, 0)
+			require.NoError(t, os.Chtimes(targetFile, past, past))
+			_, err := runTorrentHashes(t)
+			if tc.lost == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.lost)
+			}
+			stat, err := os.Stat(targetFile)
+			require.NoError(t, err)
+			require.True(t, stat.ModTime().Equal(past), "target file was written")
+		})
+	}
 }
 
 func TestTorrentHashesDuplicate(t *testing.T) {
