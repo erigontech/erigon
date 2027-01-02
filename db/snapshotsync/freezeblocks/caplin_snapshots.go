@@ -564,7 +564,7 @@ func (s *CaplinSnapshots) readHeader(sn *snapshotsync.VisibleSegment, slot uint6
 		}
 	}()
 
-	buf, err := sn.Get(slot)
+	buf, err := getBlockWord(sn, tx, slot)
 	if err != nil {
 		return nil, 0, common.Hash{}, err
 	}
@@ -643,11 +643,17 @@ type BlobSegmentReader interface {
 	ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error)
 }
 
+// ReadFrozenBlobSidecars reads the sidecars of blockRoot at slot from the segments. A missing word counts as not
+// frozen, so that the caller tries its blob store.
 func ReadFrozenBlobSidecars(segments BlobSegmentReader, slot uint64, blockRoot common.Hash) (sidecars []*cltypes.BlobSidecar, decoded bool, err error) {
 	if segments == nil {
 		return nil, false, nil
 	}
 	sidecars, err = segments.ReadBlobSidecars(slot)
+	if errors.Is(err, snapshotsync.ErrMissingWord) {
+		log.Debug("[Caplin] blob sidecars missing in their segment", "slot", slot, "err", err)
+		return nil, false, nil
+	}
 	if err != nil || len(sidecars) == 0 {
 		return nil, false, err
 	}

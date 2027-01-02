@@ -180,23 +180,32 @@ func (s *VisibleSegment) IsIndexed() bool {
 	return s.src.IsIndexed()
 }
 
+// ErrMissingWord reports an index entry without a readable word in its segment: the offset is past the end, for example
+// because one of the two files is stale, or the decoder rejects the word. The entry is unreadable, not empty.
+var ErrMissingWord = errors.New("missing segment word")
+
+// Get returns the word of globalId, or nil if the word is empty. It returns ErrMissingWord if the word is not
+// readable. For a word that is cut, the decoder can panic before that.
 func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	idxSlot := s.src.Index()
 
 	if idxSlot == nil {
-		return nil, nil
+		return nil, fmt.Errorf("no index for segment %s", s.src.FileName())
 	}
-	blockOffset, err := SlotOffset(idxSlot, globalId)
+	blockOffset, err := slotOffset(idxSlot, globalId)
 	if err != nil {
 		return nil, err
 	}
 
 	gg := s.src.MakeGetter()
 	gg.Reset(blockOffset)
-	if !gg.HasNext() {
-		return nil, nil
+	var buf []byte
+	if gg.HasNext() {
+		buf, _ = gg.Next(nil)
 	}
-	buf, _ := gg.Next(nil)
+	if buf == nil {
+		return nil, fmt.Errorf("%w: cannot read ID %d at offset %d of %s with index %s", ErrMissingWord, globalId, blockOffset, gg.FileName(), idxSlot.FileName())
+	}
 	if len(buf) == 0 {
 		return nil, nil
 	}
@@ -204,7 +213,7 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	return buf, nil
 }
 
-func SlotOffset(idx *recsplit.Index, slot uint64) (uint64, error) {
+func slotOffset(idx *recsplit.Index, slot uint64) (uint64, error) {
 	if slot < idx.BaseDataID() {
 		return 0, fmt.Errorf("slot %d is before the base data id %d", slot, idx.BaseDataID())
 	}

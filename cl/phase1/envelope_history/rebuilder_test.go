@@ -19,6 +19,7 @@ package envelope_history
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -55,10 +57,15 @@ type testEngine struct {
 type recordingBlockReader struct {
 	*tests.MockBlockReader
 	readRoots []common.Hash
+	// missingWord is the root of a block whose word its snapshot segment does not have.
+	missingWord common.Hash
 }
 
 func (r *recordingBlockReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, blockRoot common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	r.readRoots = append(r.readRoots, blockRoot)
+	if blockRoot == r.missingWord {
+		return nil, fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)
+	}
 	return r.MockBlockReader.ReadBlockByRoot(ctx, tx, blockRoot)
 }
 
@@ -244,6 +251,20 @@ func TestRebuildSkipsUnavailableDatabaseStateBeforeCallingEL(t *testing.T) {
 			if test.readsOnlyBlock {
 				require.Equal(t, []common.Hash{fixture.root}, reader.readRoots)
 			}
+		})
+	}
+}
+
+func TestPrepareReturnsUnavailableForAMissingSegmentWord(t *testing.T) {
+	fixture := newRebuildFixture(t)
+	childRoot, err := fixture.child.Block.HashSSZ()
+	require.NoError(t, err)
+	for name, root := range map[string]common.Hash{"block": fixture.root, "child": childRoot} {
+		t.Run(name, func(t *testing.T) {
+			fixture.rebuilder.beaconDB = &recordingBlockReader{MockBlockReader: fixture.reader, missingWord: root}
+			rebuilt, err := fixture.rebuild(t, t.Context())
+			require.NoError(t, err)
+			require.Nil(t, rebuilt)
 		})
 	}
 }

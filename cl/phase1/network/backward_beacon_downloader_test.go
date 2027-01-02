@@ -2648,6 +2648,54 @@ func TestBackwardBeaconDownloaderDoesNotSkipGloasWithoutReadableBlock(t *testing
 	}
 }
 
+func TestBackwardBeaconDownloaderSkipStopsAtAMissingSegmentWord(t *testing.T) {
+	blocks := []*cltypes.SignedBeaconBlock{makeGloasBlock(10, hash(0xaa), hash(0x99)), makeGloasBlock(11, hash(0xbb), hash(0xaa)), makeGloasBlock(12, hash(0xcc), hash(0xbb))}
+	linkBeaconBlocks(t, blocks...)
+	topRoot, err := blocks[2].Block.HashSSZ()
+	require.NoError(t, err)
+	stored := make(map[common.Hash]*cltypes.SignedBeaconBlock)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range blocks {
+			root, err := block.Block.HashSSZ()
+			if err != nil {
+				return err
+			}
+			stored[root] = block
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, root != topRoot); err != nil {
+				return err
+			}
+			if err := beacon_indicies.WriteExecutionBlockHash(tx, root, block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	downloader := &BackwardBeaconDownloader{
+		ctx:          t.Context(),
+		expectedRoot: topRoot,
+		beaconCfg:    gloasFromGenesisConfig(),
+		db:           db,
+		blockReader: beaconBlockBodyReaderFunc(func(_ context.Context, _ kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
+			if block := stored[root]; block.Block.Slot != 11 {
+				return block, nil
+			}
+			return nil, fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)
+		}),
+	}
+	downloader.slotToDownload.Store(12)
+
+	require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+	require.Equal(t, blocks[2].Block.ParentRoot, downloader.expectedRoot, "the block without a word must be downloaded again")
+	require.Equal(t, uint64(11), downloader.Progress())
+	require.Equal(t, blocks[2], downloader.prevBatchTopBlock)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, 12)
+		require.Equal(t, common.Hash(topRoot), root, "the skip before the missing word must be committed")
+		return err
+	}))
+}
+
 func TestBackwardGloasAnchorWithoutHTTPAuthenticatesAncestors(t *testing.T) {
 	for _, full := range []bool{false, true} {
 		t.Run(fmt.Sprint(full), func(t *testing.T) {

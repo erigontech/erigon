@@ -98,8 +98,8 @@ type blobRetryInterval struct {
 type incompleteBlock struct {
 	block *cltypes.SignedBeaconBlock
 	root  common.Hash
-	// payloadUnresolved marks a Gloas block whose canonical child is not indexed yet, so whether it has blobs on the
-	// network is not known.
+	// payloadUnresolved marks a Gloas block for which blobfetch.ExpectedBlobs found no usable canonical child, so
+	// whether it has blobs on the network is not known.
 	payloadUnresolved bool
 	// retry marks a slot from the retry list: retries visit scattered slots in their own order, so they do not count
 	// toward an endpoint's window, which assumes the scan's descending order.
@@ -1213,6 +1213,10 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot,
 			break
 		}
 		block, err := b.blockReader.ReadBeaconBlockBodyBySlot(b.ctx, tx, currentSlot-visited)
+		if errors.Is(err, snapshotsync.ErrMissingWord) {
+			b.addRetrySlot(currentSlot - visited)
+			continue
+		}
 		if err != nil {
 			return nil, 0, err
 		}

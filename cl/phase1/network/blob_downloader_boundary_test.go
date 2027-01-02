@@ -19,6 +19,7 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -1244,6 +1245,43 @@ func TestRetryResolvesAGloasBlockWhosePayloadTheChildSkipped(t *testing.T) {
 
 	require.NoError(t, downloader.retryFailedRecoveries(0, 0))
 	require.Empty(t, downloader.retryRanges)
+}
+
+func TestBlobHistoryDownloaderScansBelowAMissingSegmentWord(t *testing.T) {
+	const missing = uint64(102)
+	parent := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+	parent.Block.Slot = missing - 1
+	parent.Block.Body.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{0xc0})
+	older := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+	older.Block.Slot = missing - 2
+	older.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{0xc0})
+	reader := &boundaryBlockReader{
+		blocks: map[uint64]*cltypes.SignedBeaconBlock{missing - 2: older, missing - 1: parent},
+		errors: map[uint64]error{missing: fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)},
+	}
+	downloader := newBoundaryDownloader(t, missing+1, 0, missing-2, reader)
+	require.NoError(t, downloader.indiciesDB.(kv.RwDB).Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, missing, common.Hash{0x42})
+	}))
+	blobStorage := blobstoragemock.NewMockBlobStorage(gomock.NewController(t))
+	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(0), nil).AnyTimes()
+	downloader.blobStorage = blobStorage
+	downloader.backfillCompleted.Store(true)
+
+	batch, visited, err := downloader.collectIncompleteBlocks(missing+1, missing-2, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), visited)
+	require.Len(t, batch, 2)
+	require.Equal(t, parent, batch[0].block)
+	require.True(t, batch[0].payloadUnresolved, "the missing child cannot tell if the payload was skipped")
+	require.Equal(t, older, batch[1].block)
+	require.False(t, downloader.backfillCompleted.Load())
+	retries := []blobRetryRange{{start: missing, end: missing, cursor: missing}}
+	require.Equal(t, retries, downloader.retryRanges)
+
+	require.NoError(t, downloader.retryFailedRecoveries(0, 0))
+	require.Len(t, downloader.retryRanges, 1, "the slot stays queued while the word is missing")
+	require.Equal(t, uint64(1), downloader.retryRanges[0].workCount())
 }
 
 type boundaryWindowSnapshot struct {

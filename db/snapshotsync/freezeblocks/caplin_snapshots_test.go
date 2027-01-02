@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1594,6 +1595,139 @@ func TestSnapshotReadsAfterTheIndexEnd(t *testing.T) {
 			require.ErrorContains(t, err, "slot 1000 is at or after the index end 1000")
 		})
 	}
+}
+
+// openSnapshotsWithAMissingLastWord opens a block and a blob segment of empty slots that lost the word of the last slot.
+func openSnapshotsWithAMissingLastWord(t *testing.T) (*CaplinSnapshots, BeaconSnapshotReader) {
+	t.Helper()
+	const last = snaptype.CaplinMergeLimit - 1
+	cfg := &clparams.MainnetBeaconConfig
+	dirs := datadir.New(t.TempDir())
+	empty := func(uint64) []byte { return nil }
+	for _, segment := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+		writeCaplinSegment(t, dirs, segment, 0, last+1, true, empty)
+		writeCaplinSegment(t, dirs, segment, 0, last, false, empty)
+		require.NoError(t, os.Rename(segment.FileInfo(dirs.Snap, 0, last).Path, segment.FileInfo(dirs.Snap, 0, last+1).Path))
+	}
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	require.EqualValues(t, last, snapshots.BlocksAvailable())
+	return snapshots, NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+}
+
+func TestSnapshotReadsOfAMissingWord(t *testing.T) {
+	const last = snaptype.CaplinMergeLimit - 1
+	snapshots, reader := openSnapshotsWithAMissingLastWord(t)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	roots := make(map[uint64]common.Hash)
+	for _, slot := range []uint64{last - 1, last} {
+		roots[slot] = storeRangeBlock(t, db, rangeBlock(slot), true)
+	}
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	for name, read := range map[string]func(slot uint64) (found bool, err error){
+		"header": func(slot uint64) (bool, error) {
+			header, _, _, err := snapshots.ReadHeader(slot, tx)
+			return header != nil, err
+		},
+		"header by root": func(slot uint64) (bool, error) {
+			header, err := reader.ReadHeaderByRoot(t.Context(), tx, roots[slot])
+			return header != nil, err
+		},
+		"block by slot": func(slot uint64) (bool, error) {
+			block, err := reader.ReadBlockBySlot(t.Context(), tx, slot)
+			return block != nil, err
+		},
+		"block body by slot": func(slot uint64) (bool, error) {
+			block, err := reader.ReadBeaconBlockBodyBySlot(t.Context(), tx, slot)
+			return block != nil, err
+		},
+		"blinded block by slot": func(slot uint64) (bool, error) {
+			block, err := reader.ReadBlindedBlockBySlot(t.Context(), tx, slot)
+			return block != nil, err
+		},
+		"block by root": func(slot uint64) (bool, error) {
+			block, err := reader.ReadBlockByRoot(t.Context(), tx, roots[slot])
+			return block != nil, err
+		},
+		"block body for integrity": func(slot uint64) (bool, error) {
+			block, err := snapshots.ReadFrozenBeaconBlockBodyForIntegrity(slot)
+			return block != nil, err
+		},
+		"blob sidecars": func(slot uint64) (bool, error) {
+			sidecars, err := snapshots.ReadBlobSidecars(slot)
+			return sidecars != nil, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			found, err := read(last - 1)
+			require.NoError(t, err, "the last stored word is a valid empty slot")
+			require.False(t, found)
+			_, err = read(last)
+			require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+			require.ErrorContains(t, err, "cannot read ID 9999 at offset 9999 of v")
+			require.ErrorContains(t, err, ".idx")
+		})
+	}
+}
+
+func TestBlockReadsOfAMissingWordAtAnEmptySlot(t *testing.T) {
+	const last = snaptype.CaplinMergeLimit - 1
+	_, tx := mdbxtest.NewTestTx(t)
+	snapshots, reader := openSnapshotsWithAMissingLastWord(t)
+	reads := map[string]func() (found, frozen bool, err error){
+		"full": func() (bool, bool, error) {
+			block, frozen, err := reader.ReadBlockBySlotWithCoverage(t.Context(), tx, last)
+			return block != nil, frozen, err
+		},
+		"body": func() (bool, bool, error) {
+			block, err := reader.ReadBeaconBlockBodyBySlot(t.Context(), tx, last)
+			return block != nil, true, err
+		},
+		"header": func() (bool, bool, error) {
+			header, _, _, err := snapshots.ReadHeader(last, tx)
+			return header != nil, true, err
+		},
+	}
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, last-1, common.Hash{1}))
+	require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, common.Hash{1}, last-1))
+	for name, read := range reads {
+		_, _, err := read()
+		require.ErrorIs(t, err, snapshotsync.ErrMissingWord, name)
+	}
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, last+1, common.Hash{2}))
+	require.NoError(t, beacon_indicies.WriteParentBlockRoot(tx, common.Hash{2}, common.Hash{1}))
+	for name, read := range reads {
+		found, frozen, err := read()
+		require.NoError(t, err, name)
+		require.False(t, found, name)
+		require.True(t, frozen, name)
+	}
+	_, _, _, err := snapshots.ReadHeader(last, nil)
+	require.ErrorIs(t, err, snapshotsync.ErrMissingWord, "no index without a transaction")
+}
+
+func TestSnapshotReadOfADamagedWord(t *testing.T) {
+	const slots = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, slots, true, func(uint64) []byte { return nil })
+	// The index stays, so its offsets for the slots after 0 are inside the first word now.
+	first := make([]byte, slots)
+	rand.New(rand.NewSource(1)).Read(first)
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, slots, false, func(slot uint64) []byte {
+		if slot == 0 {
+			return first
+		}
+		return nil
+	})
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	_, _, _, err := snapshots.ReadHeader(102, nil) // the decoder finds no valid length at this offset
+	require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
 }
 
 func TestReadBlockBySlotWithoutTransactionReturnsError(t *testing.T) {

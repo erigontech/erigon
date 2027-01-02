@@ -3396,3 +3396,9 @@ func TestMergeSkipsSmallerRangesWithoutABaseFileOrBodies(t *testing.T) {
 		})
 	}
 }
+
+func TestVisibleSegmentGetWithoutAnIndex(t *testing.T) {
+	segment := &VisibleSegment{src: NewDirtySegment(snaptype.BeaconBlocks, snaptype.Version{}, 0, 10_000, false)}
+	_, err := segment.Get(1)
+	require.ErrorContains(t, err, "no index for segment")
+}

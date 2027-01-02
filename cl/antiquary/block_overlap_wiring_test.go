@@ -619,6 +619,64 @@ func runStartupPrune(t *testing.T, a *Antiquary, cursor uint64) {
 	})
 }
 
+func TestIndexBeaconSnapshotsStopsAtAMissingWord(t *testing.T) {
+	const last = snaptype.CaplinMergeLimit - 1
+	a, _ := antiquaryWithBlockSegments(t, 0, 0)
+	f := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, last+1)
+	writeCaplinSegment(t, a.dirs, snaptype.BeaconBlocks, 0, a.logger)
+	// Write the segment again with one word less, and keep the index.
+	c, err := seg.NewCompressor(t.Context(), "test", f.Path, a.dirs.Tmp, seg.DefaultCfg, log.LvlDebug, a.logger)
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	for range last {
+		require.NoError(t, c.AddWord(nil))
+	}
+	require.NoError(t, c.Compress())
+	require.NoError(t, a.sn.OpenFolder())
+	seedPruneBlocks(t, a, last-1, last)
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, last-1)
+	}))
+
+	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: last - 1}}
+	headerRoot, err := header.Header.HashSSZ()
+	require.NoError(t, err)
+	readHeader := func(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+		if slot == last-1 {
+			return header, 0, common.Hash{}, nil
+		}
+		written, err := beacon_indicies.ReadCanonicalBlockRoot(tx, last-1)
+		require.NoError(t, err)
+		require.EqualValues(t, headerRoot, written)
+		return a.sn.ReadHeader(slot, tx)
+	}
+	_, err = rebuildBeaconSnapshotIndex(t.Context(), a.mainDB, a.sn.BlocksAvailable, readHeader, antiquaryIndexBatchSlots, nil, a.logger)
+	require.ErrorContains(t, err, "cannot read ID 9999 at offset 9999")
+	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+		progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, err)
+		require.EqualValues(t, last-1, progress)
+		for _, slot := range []uint64{last - 1, last} {
+			root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+			require.NoError(t, err)
+			require.Equal(t, pruneBlockRoot(slot), root, "slot %d", slot)
+		}
+		return nil
+	}))
+
+	// The index proves that the slot of the missing word is empty.
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, beacon_indicies.TruncateCanonicalChain(tx, last))
+		require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, pruneBlockRoot(last-1), last-1))
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, last+1, pruneBlockRoot(last+1)))
+		return beacon_indicies.WriteParentBlockRoot(tx, pruneBlockRoot(last+1), pruneBlockRoot(last-1))
+	}))
+	indexedTo, err := rebuildBeaconSnapshotIndex(t.Context(), a.mainDB, a.sn.BlocksAvailable, readHeader, antiquaryIndexBatchSlots, nil, a.logger)
+	require.NoError(t, err)
+	require.EqualValues(t, last, indexedTo)
+}
+
 func TestLoopPrunesOnlyFromFirstVisibleBeaconSegment(t *testing.T) {
 	const L = snaptype.CaplinMergeLimit
 	for _, span := range [][2]uint64{{L, 2 * L}, {3 * L, 5 * L}} {

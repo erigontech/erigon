@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/types"
@@ -74,6 +75,10 @@ func (r *Rebuilder) Prepare(ctx context.Context, tx kv.Tx, slot uint64, blockRoo
 	}
 
 	block, err := r.beaconDB.ReadBlockByRoot(ctx, tx, blockRoot)
+	if errors.Is(err, snapshotsync.ErrMissingWord) {
+		r.unavailable(blockRoot, "block is missing in the snapshot")
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +101,10 @@ func (r *Rebuilder) Prepare(ctx context.Context, tx kv.Tx, slot uint64, blockRoo
 		return nil, nil
 	}
 	child, err := r.beaconDB.ReadBlockByRoot(ctx, tx, childRoot)
+	if errors.Is(err, snapshotsync.ErrMissingWord) {
+		r.unavailable(blockRoot, "canonical child is missing in the snapshot")
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

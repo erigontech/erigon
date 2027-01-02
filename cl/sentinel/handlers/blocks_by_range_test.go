@@ -370,6 +370,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		headParentSlot  uint64
 		headErr         error
 		missingBodies   []uint64
+		missingWords    []uint64
 		start           uint64
 		count           uint64
 		want            []uint64
@@ -435,6 +436,11 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 		{name: "last snapshot has more empty slots than the search limit", frozenTo: 300, indexedFrom: 300, blockSlots: []uint64{100, 310}, start: 300, count: 20, wantUnavailable: true},
 		{name: "range starts after a block of another chain above the last snapshot", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, frozenTo: 101, start: 102, count: 2, wantUnavailable: true},
 		{name: "empty slot after a block of another chain above the last snapshot", anchorSlot: new(uint64(101)), blockSlots: []uint64{100, 103}, frozenTo: 101, headChainSlots: []uint64{110}, start: 102, count: 1, wantUnavailable: true},
+		{name: "no word for the first block in a snapshot", frozenTo: 1000, blockSlots: slots, headChainSlots: []uint64{2000}, missingWords: []uint64{100}, start: 100, count: 2, wantUnavailable: true},
+		{name: "no word after the first block in a snapshot", frozenTo: 1000, blockSlots: slots, headChainSlots: []uint64{2000}, missingWords: []uint64{101}, start: 100, count: 5, want: []uint64{100}},
+		{name: "no word for an empty slot in a snapshot", frozenTo: 1000, blockSlots: slots, headChainSlots: []uint64{2000}, missingWords: []uint64{102}, start: 102, count: 2, want: []uint64{103}},
+		{name: "no word for the parent in a last snapshot that is not indexed", frozenTo: 106, indexedFrom: 106, blockSlots: slots, missingWords: []uint64{103}, start: 108, count: 7, wantUnavailable: true},
+		{name: "no word for an empty slot before the range", frozenTo: 106, indexedFrom: 106, blockSlots: slots, missingWords: []uint64{105}, start: 108, count: 7, want: []uint64{110}},
 		{name: "unknown parent of the first block", blockSlots: []uint64{2}, start: 0, count: 5, wantUnavailable: true},
 		{name: "no canonical block", headChainSlots: []uint64{64}, start: 1, count: 5, wantUnavailable: true},
 		{name: "no head", headErr: errors.New("no justified state"), start: 1, count: 5},
@@ -495,7 +501,7 @@ func TestBeaconBlocksByRangeSeparatesEmptySlotsFromBlocksNotHeld(t *testing.T) {
 			}
 			cfg := clparams.MainnetBeaconConfig
 			c := &ConsensusHandlers{
-				ctx: t.Context(), beaconDB: store, indiciesDB: db, beaconConfig: &cfg,
+				ctx: t.Context(), beaconDB: &missingWordReader{MockBlockReader: store, slots: tc.missingWords}, indiciesDB: db, beaconConfig: &cfg,
 				forkChoiceReader: forkChoice, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter(), now: time.Now,
 			}
 			stream := newHandlerTestStream(t, communication.BeaconBlocksByRangeProtocolV2,

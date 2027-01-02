@@ -192,6 +192,28 @@ func ReadLastCanonicalBlockRootBefore(tx kv.Tx, slot uint64) (common.Hash, error
 	return common.BytesToHash(blockRoot), err
 }
 
+// IsEmptySlot reports whether the index proves that the slot has no canonical block: the next indexed block names a
+// block of an earlier slot as its parent. The index can be behind, so a slot without a root alone is no proof.
+func IsEmptySlot(tx kv.Tx, slot uint64) (bool, error) {
+	var nextSlot uint64
+	var nextRoot common.Hash
+	if err := RangeBlockRoots(tx, slot, math.MaxUint32, func(s uint64, root common.Hash) bool {
+		nextSlot, nextRoot = s, root
+		return false
+	}); err != nil {
+		return false, err
+	}
+	if nextSlot == slot {
+		return false, nil
+	}
+	parentRoot, err := ReadParentBlockRoot(tx, nextRoot)
+	if err != nil {
+		return false, err
+	}
+	parentSlot, err := ReadBlockSlotByBlockRoot(tx, parentRoot)
+	return parentSlot != nil && *parentSlot < slot, err
+}
+
 func ReadCanonicalHead(tx kv.Tx) (uint64, common.Hash, error) {
 	cursor, err := tx.Cursor(kv.CanonicalBlockRoots)
 	if err != nil {

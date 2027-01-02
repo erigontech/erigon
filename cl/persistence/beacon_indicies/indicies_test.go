@@ -338,6 +338,34 @@ func TestReadParentBlockRoot(t *testing.T) {
 	require.Equal(t, mockParentRoot, retrieveParentRoot)
 }
 
+func TestIsEmptySlot(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	requireEmpty := func(want bool, slot uint64) {
+		t.Helper()
+		got, err := IsEmptySlot(tx, slot)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	parent, next := common.Hash{1}, common.Hash{2}
+	require.NoError(t, MarkRootCanonical(tx, 30, parent))
+	requireEmpty(false, 31) // the index can be behind
+
+	require.NoError(t, MarkRootCanonical(tx, 33, next))
+	require.NoError(t, WriteParentBlockRoot(tx, next, parent))
+	requireEmpty(false, 31) // the slot of the parent is not known
+	require.NoError(t, WriteHeaderSlot(tx, parent, 30))
+	requireEmpty(false, 30)
+	requireEmpty(true, 31)
+	requireEmpty(true, 32)
+	requireEmpty(false, 33)
+	requireEmpty(false, 34)
+
+	// The index has the parent of the next block, but not its canonical root.
+	require.NoError(t, WriteHeaderSlot(tx, parent, 31))
+	requireEmpty(false, 31)
+	requireEmpty(true, 32)
+}
+
 func TestDeleteCanonicalRootsBetweenKeepsTheRowsOutsideTheOpenRange(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()

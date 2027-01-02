@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snapshotsync"
 )
 
 func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
@@ -59,7 +60,7 @@ func (c *ConsensusHandlers) beaconBlocksByHeadHandler(s network.Stream) error {
 			break
 		}
 		block, err := c.beaconDB.ReadBlockByRoot(c.ctx, tx, currentRoot)
-		if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
+		if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) || errors.Is(err, snapshotsync.ErrMissingWord) {
 			block, err = nil, nil
 		}
 		if err != nil {

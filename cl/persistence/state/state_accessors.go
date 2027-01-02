@@ -19,6 +19,7 @@ package state_accessors
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -36,7 +37,11 @@ func GetValFnTxAndSnapshot(tx kv.Tx, snapshotRoTx *snapshotsync.CaplinStateView)
 			slot := uint64(binary.BigEndian.Uint32(key))
 			segment, ok := snapshotRoTx.VisibleSegment(slot, table)
 			if ok {
-				return segment.Get(slot)
+				row, err := segment.Get(slot)
+				if errors.Is(err, snapshotsync.ErrMissingWord) {
+					return nil, nil // as for an empty word, because not every reader needs each row
+				}
+				return row, err
 			}
 		}
 		return tx.GetOne(table, key)

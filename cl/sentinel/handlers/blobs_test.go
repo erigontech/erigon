@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/libp2p/go-libp2p"
@@ -51,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -636,6 +638,49 @@ func TestBlobHandlersServeHotBlobsBelowTheFirstSegment(t *testing.T) {
 	stream = newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
 	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
 	require.Equal(t, [][2]uint64{{101, 2}}, readBlobSlotsAndIndices(t, c, stream))
+}
+
+// missingWordBlobSegments fails the reads of slots like a segment that does not have their words.
+type missingWordBlobSegments struct {
+	freezeblocks.BlobSegmentReader
+	slots []uint64
+}
+
+func (s missingWordBlobSegments) ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error) {
+	if slices.Contains(s.slots, slot) {
+		return nil, fmt.Errorf("%w: slot %d", snapshotsync.ErrMissingWord, slot)
+	}
+	return s.BlobSegmentReader.ReadBlobSidecars(slot)
+}
+
+func TestBlobHandlersContinueAfterAMissingSegmentWord(t *testing.T) {
+	_, db := setupStore(t)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	blocks := populateDatabaseWithBlocks(t, tests.NewMockBlockReader(), tx, 100, 2)
+	require.NoError(t, tx.Commit())
+
+	storage := blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs())
+	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](3, 40)
+	for _, block := range blocks {
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		req.Append(&cltypes.BlobIdentifier{BlockRoot: root, Index: 0})
+		if block.Block.Slot == 100 {
+			require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, getTestBlobSidecars(block.SignedBeaconBlockHeader())))
+		}
+	}
+	held := &countingBlobSegments{headers: map[uint64]*cltypes.SignedBeaconBlockHeader{102: blocks[2].SignedBeaconBlockHeader()}}
+	c := newBlobHandlers(t, db, storage, missingWordBlobSegments{BlobSegmentReader: held, slots: []uint64{100, 101}})
+
+	stream := newHandlerTestStream(t, communication.BlobSidecarByRangeProtocolV1, &cltypes.BlobsByRangeRequest{StartSlot: 100, Count: 3})
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByRangeHandlerDeneb))
+	require.Equal(t, [][2]uint64{{100, 0}, {100, 1}, {100, 2}, {100, 3}, {102, 0}, {102, 1}, {102, 2}, {102, 3}}, readBlobSlotsAndIndices(t, c, stream))
+
+	stream = newHandlerTestStream(t, communication.BlobSidecarByRootProtocolV1, req)
+	require.NoError(t, runHandler(t, c, stream, c.blobsSidecarsByIdsHandlerDeneb))
+	require.Equal(t, [][2]uint64{{100, 0}, {102, 0}}, readBlobSlotsAndIndices(t, c, stream))
 }
 
 type countingBlobSegments struct {
