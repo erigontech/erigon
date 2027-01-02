@@ -217,8 +217,16 @@ func TestOverflowKeepsTxnsBeforeLocal(t *testing.T) {
 				txns: []submission{local(0, txpoolcfg.Success), remote(1, 10), local(2, txpoolcfg.Success), paying(2, pool.overflow)},
 			},
 			{
-				name: "no room for the local transaction", limit: 1, kept: []int{0},
-				txns: []submission{remote(0, 10), local(1, pool.overflow)},
+				name: "no room for the local transaction", limit: 1, kept: []int{2},
+				txns: []submission{remote(0, 10), local(1, pool.overflow), paying(2, txpoolcfg.Success)},
+			},
+			{
+				name: "no room for the last of two local transactions", limit: 2, kept: []int{0, 1},
+				txns: []submission{remote(0, 10), local(1, txpoolcfg.Success), local(2, pool.overflow), paying(2, pool.overflow)},
+			},
+			{
+				name: "no room for the local transaction beside another local sender", limit: 2, kept: []int{0, 1},
+				txns: []submission{remote(0, 95), {2, 0, 50, true, txpoolcfg.Success}, local(1, pool.overflow)},
 			},
 			{
 				name: "remote transaction worse than another one before the local one arrives", limit: 3, kept: []int{0, 1, 2},
@@ -289,6 +297,49 @@ func TestTotalCapacityEvictsLowestFeeCapBelowBaseFee(t *testing.T) {
 
 	require.Len(t, pool.byHash, 2)
 	require.NotContains(t, pool.byHash, string(low.IDHash[:]))
+}
+
+func TestTotalCapacityReranksParkedFrameAfterItsLocalSuccessor(t *testing.T) {
+	ctx, pool, _ := framePoolEnv(t)
+	pool.ethBackend.(*frameValidationBackend).balance = common.Ether
+	senders := []common.Address{{1}, {2}}
+	remoteFrame, localFrame := framePoolSlot(t, senders[0], 1, 30), framePoolSlot(t, senders[1], 1, 20)
+	successor := newTestTxnSlot(1, 0, 1, 5, 21_000)
+	successor.IDHash[0] = 1
+	announceBaseFee(t, pool, 1, 100, senders...)
+	for _, txn := range []struct {
+		slot   *TxnSlot
+		sender common.Address
+		local  bool
+	}{{remoteFrame, senders[0], false}, {successor, senders[0], true}, {localFrame, senders[1], true}} {
+		var txns TxnSlots
+		txns.Append(txn.slot, txn.sender[:], txn.local)
+		reasons, err := pool.addNewTxns(ctx, txns, nil)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	}
+
+	pool.lock.Lock()
+	defer pool.lock.Unlock()
+	pool.parkFrameLocked(pool.byHash[string(remoteFrame.IDHash[:])], "test")
+	pool.parkFrameLocked(pool.byHash[string(localFrame.IDHash[:])], "test")
+	pool.pending.limit, pool.baseFee.limit, pool.queued.limit = 1, 0, 0
+	pool.enforceTotalCapacity(100)
+
+	require.Len(t, pool.byHash, 1)
+	require.Contains(t, pool.byHash, string(localFrame.IDHash[:]))
+}
+
+func TestEvictionRanksGappedParkedFrameAndQueuedTxnOneWay(t *testing.T) {
+	queued := newMetaTxn(newTestTxnSlot(1, 1, 1, 100, 21_000), false, 0)
+	frame := newMetaTxn(framePoolSlot(t, common.Address{2}, 1, 200), false, 0)
+	queued.currentSubPool = QueuedSubPool
+	queued.minFeeCap, queued.nonceDistance = *uint256.NewInt(100), 1
+	frame.minFeeCap, frame.nonceDistance = *uint256.NewInt(200), 2
+	queued.subPool, frame.subPool = EnoughBalance|NotTooMuchGas, EnoughBalance|NotTooMuchGas
+
+	require.True(t, frame.worse(queued, *uint256.NewInt(1), 0), "the frame is further from the account nonce")
+	require.False(t, queued.worse(frame, *uint256.NewInt(1), 0))
 }
 
 func TestEvictionRanksParkedFrameAndBlobFeeBlockedTxnOneWay(t *testing.T) {

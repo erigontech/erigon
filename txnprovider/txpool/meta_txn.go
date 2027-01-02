@@ -194,15 +194,15 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int, expiryHorizo
 	case 0, PendingSubPool, BaseFeeSubPool:
 		// Parked frames have no sub-pool. Keep pending fee ordering while their
 		// eligibility markers qualify, even though they cannot be selected yet.
-		if mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits+EnoughFeeCapBlock {
+		if mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits {
 			mtTip := effectiveTip(&mt.minFeeCap, &pendingBaseFee, mt.minTip)
 			thanTip := effectiveTip(&than.minFeeCap, &pendingBaseFee, than.minTip)
 			if mtTip != thanTip {
 				return mtTip.Lt(&thanTip)
 			}
-		}
-		if (mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits) && mt.minFeeCap != than.minFeeCap {
-			return mt.minFeeCap.Lt(&than.minFeeCap)
+			if mt.minFeeCap != than.minFeeCap {
+				return mt.minFeeCap.Lt(&than.minFeeCap)
+			}
 		}
 		fallthrough
 	case QueuedSubPool:

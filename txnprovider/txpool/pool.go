@@ -2850,6 +2850,18 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	if !p.all.hasTxns(mt.TxnSlot.SenderID) {
 		delete(p.sendersToRefreshUntil, mt.TxnSlot.SenderID)
 	}
+	if mt.subPool&IsLocal != 0 {
+		p.all.descendBelow(mt.TxnSlot.SenderID, nil, func(remaining *metaTxn) bool {
+			if remaining.subPool&IsLocal != 0 {
+				return false
+			}
+			if remaining.precedesLocal {
+				remaining.precedesLocal = false
+				p.updateInSubPool(remaining)
+			}
+			return true
+		})
+	}
 	p.discardReasonsLRU.Add(hashStr, reason)
 	if mt.TxnSlot.HasBlobs() {
 		blobHashes := mt.TxnSlot.GetBlobHashes()
