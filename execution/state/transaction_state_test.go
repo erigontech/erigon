@@ -2239,3 +2239,75 @@ func TestFinalizedWritesRemovalVerdictIgnoresSpeculativeNonce(t *testing.T) {
 	_, removed := writes.GetSelfDestruct(target)
 	require.True(t, removed, "tx 2 touched an account its reads saw empty")
 }
+
+func TestDeferredDebit(t *testing.T) {
+	hub := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(10)
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{hub: &account}}
+	var vm *VersionMap
+	start := func(t *testing.T) *TransactionState {
+		vm = NewVersionMap(nil)
+		ts := NewWithVersionMap(reader, vm)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 3)
+		ts.EnableDeferredCredits(accounts.InternAddress(common.HexToAddress("0x5e")), accounts.InternAddress(common.HexToAddress("0xcb")))
+		return ts
+	}
+
+	t.Run("left to validation", func(t *testing.T) {
+		ts := start(t)
+		can, err := ts.DebitMayDefer(hub, *uint256.NewInt(4))
+		require.NoError(t, err)
+		require.True(t, can)
+		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(4), tracing.BalanceChangeTransfer))
+		require.Equal(t, u256.Sub(uint256.Int{}, *uint256.NewInt(4)), ts.DeferredCredits()[hub], "a debit is a negative delta")
+		reads := ts.Reads()
+		_, read := reads.GetBalance(hub)
+		require.False(t, read)
+		can, err = ts.DebitMayDefer(hub, *uint256.NewInt(7))
+		require.NoError(t, err)
+		require.False(t, can, "the base balance covers only 10 in total")
+	})
+
+	t.Run("reverted", func(t *testing.T) {
+		ts := start(t)
+		snap := ts.PushSnapshot()
+		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(4), tracing.BalanceChangeTransfer))
+		ts.RevertToSnapshot(snap, nil)
+		require.Nil(t, ts.DeferredCredits())
+	})
+
+	t.Run("read after the debit", func(t *testing.T) {
+		ts := start(t)
+		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(4), tracing.BalanceChangeTransfer))
+		balance, err := ts.GetBalance(hub)
+		require.NoError(t, err)
+		require.Equal(t, *uint256.NewInt(6), balance)
+		require.Nil(t, ts.DeferredCredits())
+		require.Equal(t, UnknownDep, ts.DepTxIndex())
+	})
+
+	t.Run("credit of 2^255 or more", func(t *testing.T) {
+		ts := start(t)
+		huge := *new(uint256.Int).SetAllOne()
+		huge.Rsh(&huge, 1)
+		huge.AddUint64(&huge, 2)
+		require.NoError(t, ts.AddBalance(hub, huge, tracing.BalanceChangeTransfer))
+		balance, err := ts.GetBalance(hub)
+		require.NoError(t, err)
+		require.Equal(t, u256.Add(huge, *uint256.NewInt(10)), balance)
+		require.Equal(t, UnknownDep, ts.DepTxIndex())
+	})
+
+	t.Run("balance lowered by a lower tx during the run", func(t *testing.T) {
+		ts := start(t)
+		require.NoError(t, ts.SubBalance(hub, *uint256.NewInt(8), tracing.BalanceChangeTransfer))
+		writeFor(vm, hub, BalancePath, accounts.NilKey, Version{TxIndex: 1}, *uint256.NewInt(5), true)
+		balance, err := ts.GetBalance(hub)
+		require.NoError(t, err)
+		require.True(t, balance.IsZero())
+		require.Equal(t, 2, ts.DepTxIndex(), "the run re-runs once every lower tx is committed")
+	})
+}

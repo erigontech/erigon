@@ -2303,22 +2303,21 @@ func precompileCallRunsOutOfGas(txTask *exec.TxTask, to accounts.Address) bool {
 	return err == nil && protocol.PrecompileCallRunsOutOfGas(msg, txTask.Rules())
 }
 
-// applyDeferredCredits returns the published balance writes for a deferred-credit
-// batch. A nil write set means a recipient is absent before this tx, so the caller
-// must re-run the tx without deferral.
-func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, error) {
+// applyDeferredCredits returns the published balance writes for a batch of deferred
+// balance deltas (debits are negative). A nil write set means an account is absent
+// before this tx or holds less than its debits, so the caller must re-run the tx without deferral.
+func applyDeferredCredits(deltas map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, error) {
 	writes := &state.WriteSet{}
 	reader := vm.ApplyView(version.TxIndex, stateReader)
-	for addr, amount := range credits {
+	for addr, delta := range deltas {
 		acc, err := reader.ReadAccountData(addr)
-		if err != nil {
+		if err != nil || acc == nil {
 			return nil, err
 		}
-		if acc == nil {
+		balance, overflow := u256.AddOverflow(acc.Balance, delta)
+		if overflow != (delta.Sign() < 0) {
 			return nil, nil
 		}
-		balance := acc.Balance
-		balance.Add(&balance, &amount)
 		writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: version}, Val: balance})
 	}
 	return writes, nil

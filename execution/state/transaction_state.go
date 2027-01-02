@@ -176,7 +176,7 @@ type TransactionState struct {
 	blockState       *BlockState
 	writes           WriteSet
 	reads            ReadSet
-	deferredCredits  map[accounts.Address]uint256.Int
+	deferredCredits  map[accounts.Address]uint256.Int // net balance delta per address as a signed two's complement value, so each delta stays in (-2^255, 2^255)
 	deferCredits     bool
 	deferredSender   accounts.Address
 	deferredCoinbase accounts.Address
@@ -1174,8 +1174,8 @@ func (ts *TransactionState) tryDeferCredit(addr accounts.Address, amount uint256
 		}
 	}
 	prev := ts.deferredCredits[addr]
-	next, overflow := u256.AddOverflow(prev, amount)
-	if overflow {
+	next := u256.Add(prev, amount)
+	if amount.Sign() < 0 || prev.Sign() >= 0 && next.Sign() < 0 {
 		return false, nil
 	}
 	ts.journal.deferredCredit(addr, prev)
@@ -1204,17 +1204,63 @@ func (ts *TransactionState) DeferredCredits() map[accounts.Address]uint256.Int {
 }
 
 func (ts *TransactionState) materializeDeferredCredit(addr accounts.Address) error {
-	credit := ts.deferredCredits[addr]
-	if credit.IsZero() {
+	delta, ok := ts.deferredCredits[addr]
+	if !ok {
 		return nil
 	}
-	ts.journal.deferredCredit(addr, credit)
+	ts.journal.deferredCredit(addr, delta)
 	delete(ts.deferredCredits, addr)
 	base, wasCommitted, err := ts.getBalance(addr)
 	if err != nil {
 		return err
 	}
-	return ts.writeBalance(addr, &base, u256.Add(base, credit), wasCommitted, tracing.BalanceChangeTransfer)
+	next := u256.Add(base, delta)
+	if delta.Sign() < 0 && next.Gt(&base) {
+		// The debits passed their checks against an older base: a lower tx changed the balance during this run.
+		ts.recordDep(ts.txIndex - 1)
+		next.Clear()
+	}
+	return ts.writeBalance(addr, &base, next, wasCommitted, tracing.BalanceChangeTransfer)
+}
+
+// DebitMayDefer reports whether a transfer of amount out of addr can leave its balance check to validation:
+// addr is a contract whose balance this run has not read, and its base balance plus the deferred delta covers amount.
+func (ts *TransactionState) DebitMayDefer(addr accounts.Address, amount uint256.Int) (bool, error) {
+	if !ts.deferCredits || addr == ts.deferredSender || addr == ts.deferredCoinbase {
+		return false, nil
+	}
+	if _, read := ts.reads.GetBalance(addr); read || ts.hasWrite(addr, BalancePath, accounts.NilKey) {
+		return false, nil
+	}
+	base, _, _, err := ts.accountBase(addr, true)
+	if err != nil || base == nil || base.CodeHash.IsEmpty() {
+		return false, err
+	}
+	delta := ts.deferredCredits[addr]
+	if next := u256.Sub(delta, amount); amount.Sign() < 0 || delta.Sign() < 0 && next.Sign() >= 0 {
+		return false, nil
+	}
+	if delta.Sign() >= 0 && !delta.Lt(&amount) {
+		return true, nil
+	}
+	need := u256.Sub(amount, delta)
+	return !base.Balance.Lt(&need), nil
+}
+
+func (ts *TransactionState) tryDeferDebit(addr accounts.Address, amount uint256.Int, reason tracing.BalanceChangeReason) (bool, error) {
+	if reason != tracing.BalanceChangeTransfer {
+		return false, nil
+	}
+	if ok, err := ts.DebitMayDefer(addr, amount); err != nil || !ok {
+		return false, err
+	}
+	prev := ts.deferredCredits[addr]
+	ts.journal.deferredCredit(addr, prev)
+	if ts.deferredCredits == nil {
+		ts.deferredCredits = make(map[accounts.Address]uint256.Int)
+	}
+	ts.deferredCredits[addr] = u256.Sub(prev, amount)
+	return true, nil
 }
 
 // TouchAccount materializes an empty account and records the zero-balance touch
@@ -1520,6 +1566,9 @@ func (ts *TransactionState) SubBalance(addr accounts.Address, amount uint256.Int
 		return nil
 	}
 
+	if deferred, err := ts.tryDeferDebit(addr, amount, reason); err != nil || deferred {
+		return err
+	}
 	prev, wasCommited, err := ts.getBalance(addr)
 	if err != nil {
 		return err
