@@ -151,10 +151,14 @@ func syncBySmallSteps(db kv.TemporalRwDB, builderConfig buildercfg.BuilderConfig
 	defer tx.Rollback()
 
 	sd, err := execctx.NewSharedDomains(ctx, tx, logger1)
+	defer func() { // closes whichever SD is current after the commit loop swaps it
+		if sd != nil {
+			sd.Close()
+		}
+	}()
 	if err != nil {
 		return err
 	}
-	defer func() { sd.Close() }() // closes whichever SD is current after the commit loop swaps it
 	sd.SetInMemHistoryReads(false)
 
 	var batchSize datasize.ByteSize
@@ -279,11 +283,7 @@ func syncBySmallSteps(db kv.TemporalRwDB, builderConfig buildercfg.BuilderConfig
 			}
 			defer tx.Rollback() //nolint:gocritic
 			// Fresh SD: a committed SD is never reused.
-			fresh, err := execctx.NewSharedDomains(ctx, tx, logger1)
-			if fresh != nil {
-				sd = fresh
-			}
-			if err != nil {
+			if sd, err = execctx.NewSharedDomains(ctx, tx, logger1); err != nil {
 				return err
 			}
 			sd.SetInMemHistoryReads(false)

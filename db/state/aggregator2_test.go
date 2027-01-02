@@ -17,6 +17,7 @@
 package state
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -361,11 +362,29 @@ func TestCheckChaindataTrie(t *testing.T) {
 	}
 }
 
+// childTrackingCtx records that a context derived from it was released.
+type childTrackingCtx struct {
+	context.Context
+	done     chan struct{}
+	released bool
+}
+
+func (c *childTrackingCtx) Done() <-chan struct{} { return c.done }
+
+func (c *childTrackingCtx) AfterFunc(func()) func() bool {
+	return func() bool {
+		c.released = true
+		return true
+	}
+}
+
 func TestOpenErrorClosesHalfBuiltAggregator(t *testing.T) {
 	t.Parallel()
-	agg, err := New(datadir.New(t.TempDir())).Logger(log.New()).GenSaltIfNeed(true).StepSize(0).Open(t.Context())
+	ctx := &childTrackingCtx{Context: context.Background(), done: make(chan struct{})}
+	agg, err := New(datadir.New(t.TempDir())).Logger(log.New()).GenSaltIfNeed(true).StepSize(0).Open(ctx)
 	require.ErrorContains(t, err, "stepSize is 0")
 	require.Nil(t, agg)
+	require.True(t, ctx.released)
 }
 
 func TestCloseHalfConfiguredAggregator(t *testing.T) {
