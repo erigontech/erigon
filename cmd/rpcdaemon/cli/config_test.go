@@ -156,7 +156,7 @@ func TestRemoteServicesErrorClosesDB(t *testing.T) {
 	}
 }
 
-func TestRemoteServicesErrorWaitsForSnapshotReopen(t *testing.T) {
+func TestRemoteServicesTxPoolErrorClosesDB(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{1, 2, 3, 4}, 0o644))
