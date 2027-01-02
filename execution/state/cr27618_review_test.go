@@ -108,6 +108,14 @@ func TestCR27618EqualFlushOverSeedOfARevivedAccount(t *testing.T) {
 	require.NotPanics(t, func() { flush(tx2, 2) })
 }
 
+func TestCR27618OwnBalanceReadDoesNotAllocate(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xa1"))
+	ts := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil)).WithTxContext(1, 5)
+	defer ts.Close()
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(1), 0))
+	require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = ts.GetBalance(addr) }))
+}
+
 func TestCR27618WipedCodeHashAfterBalanceChange(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xcc})
 	vm := NewVersionMap(nil)

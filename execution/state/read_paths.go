@@ -924,7 +924,7 @@ func readFieldCore[T any](
 	s *TransactionState, addr accounts.Address, path AccountPath,
 	readsPtr *map[accounts.Address]VersionedRead[T],
 	committed, skipStorage, warm bool,
-	wsVal, mapVal func(*readPathResult) T, accVal func(*accounts.Account) T,
+	wsVal, mapVal func(readPathResult) T, accVal func(*accounts.Account) T,
 	zero, miss T,
 ) (T, ReadSource, Version, error) {
 	if val, src, ver, ok := warmRead(warm, *readsPtr, addr); ok {
@@ -940,11 +940,11 @@ func readFieldCore[T any](
 	}
 	switch r.outcome {
 	case outcomeWriteSetHit:
-		return wsVal(&r), r.source, r.version, nil
+		return wsVal(r), r.source, r.version, nil
 	case outcomeReadSetHit:
 		return (*readsPtr)[addr].Val, r.source, r.version, nil
 	case outcomeMapDone:
-		v := mapVal(&r)
+		v := mapVal(r)
 		if r.recordVR {
 			readSetPut(readsPtr, addr, VersionedRead[T]{r.hdr, v})
 		}
@@ -970,8 +970,8 @@ func readFieldCore[T any](
 	}
 }
 
-func wsBalance(r *readPathResult) uint256.Int   { return r.vwBalance.Val }
-func rmBalance(r *readPathResult) uint256.Int   { return r.mapBalanceVal }
+func wsBalance(r readPathResult) uint256.Int   { return r.vwBalance.Val }
+func rmBalance(r readPathResult) uint256.Int   { return r.mapBalanceVal }
 func acBalance(a *accounts.Account) uint256.Int { return a.Balance }
 
 // readBalance returns the address's balance using the version-aware read pipeline, with the
@@ -990,8 +990,8 @@ func refreshBalance(s *TransactionState, addr accounts.Address, currentBalance u
 		wsBalance, rmBalance, acBalance, uint256.Int{}, currentBalance)
 }
 
-func wsNonce(r *readPathResult) uint64   { return r.vwNonce.Val }
-func rmNonce(r *readPathResult) uint64   { return r.mapNonceVal }
+func wsNonce(r readPathResult) uint64   { return r.vwNonce.Val }
+func rmNonce(r readPathResult) uint64   { return r.mapNonceVal }
 func acNonce(a *accounts.Account) uint64 { return a.Nonce }
 
 // readNonce returns the nonce using the version-aware read pipeline.
