@@ -305,6 +305,7 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 	msg.SetCheckNonce(false)
 	gp := protocol.NewGasPool(0, 0)
 	getter.askCalldataAddresses(txn.GetData())
+	asked := 0
 	for rounds < runAheadRounds {
 		rounds++
 		getter.startRound()
@@ -313,9 +314,10 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 		if err := applyWarmupMessage(ctx, evm, ts, msg, gp); err != nil {
 			return rounds, err
 		}
-		if !getter.guessing {
+		if !getter.guessing || len(getter.asked) == asked {
 			break
 		}
+		asked = len(getter.asked)
 		getter.loads.Wait()
 	}
 	return rounds, nil
