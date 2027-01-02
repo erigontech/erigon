@@ -21,30 +21,28 @@
 // the transaction from a custom assembled genesis block.
 {
 	// prestate is the genesis that we're building.
-	prestate: null,
+	prestate: {},
 
-	// senderStorage holds the slots that storageAccess reports for the sender
-	// until result reads the sender's account.
-	senderStorage: {},
+	// absent holds the accounts that did not exist when first read. An empty allocation
+	// would create them in a replay, which changes gas that prices account existence, as a
+	// call or SELFDESTRUCT to them does before EIP-161.
+	absent: {},
 
-	// codeBefore and nonceBefore hold the code and nonce an account had before
-	// its first change, until result reads the sender's account. Before ctx.from
-	// is set they keep every account: EIP-7702 authorities and the sender.
-	codeBefore: {},
-	nonceBefore: {},
-
-		// lookupAccount injects the specified account into the prestate object.
-		lookupAccount: function(addr, db) {
-			var acc = toHex(addr);
-			if (this.prestate[acc] === undefined) {
-				this.prestate[acc] = {
-					balance: '0x' + db.getBalance(addr).toString(16),
-					nonce: db.getNonce(addr),
-					code: toHex(db.getCode(addr)),
-					storage: {}
-				};
+	// lookupAccount injects the specified account into the prestate object.
+	lookupAccount: function(addr, db) {
+		var acc = toHex(addr);
+		if (this.prestate[acc] === undefined) {
+			if (!db.exists(addr)) {
+				this.absent[acc] = true;
 			}
-		},
+			this.prestate[acc] = {
+				balance: '0x' + db.getBalance(addr).toString(16),
+				nonce: db.getNonce(addr),
+				code: toHex(db.getCode(addr)),
+				storage: {}
+			};
+		}
+	},
 
 	// lookupStorage injects the specified storage entry of the given account into
 	// the prestate object.
@@ -57,119 +55,67 @@
 		}
 	},
 
+	// txStart is invoked before the transaction changes any state.
+	txStart: function(addrs, db) {
+		for (var i = 0; i < addrs.length; i++) {
+			this.lookupAccount(addrs[i], db);
+		}
+	},
+
 	// result is invoked when all the opcodes have been iterated over and returns
 	// the final result of the tracing.
 	result: function(ctx, db) {
-		if (this.prestate === null) {
-			this.prestate = {};
+		for (var acc in this.absent) {
+			delete this.prestate[acc];
 		}
-		this.lookupAccount(ctx.to, db);
-
-		// At this point, we need to deduct the 'value' from the
-		// outer transaction, and move it back to the origin
-		this.lookupAccount(ctx.from, db);
-		for (var idx in this.senderStorage) {
-			this.prestate[toHex(ctx.from)].storage[idx] = this.senderStorage[idx];
-		}
-		if (this.codeBefore[toHex(ctx.from)] !== undefined) {
-			this.prestate[toHex(ctx.from)].code = this.codeBefore[toHex(ctx.from)];
-		}
-
-		var fromBal = bigInt(this.prestate[toHex(ctx.from)].balance.slice(2), 16);
-		var toBal = bigInt(this.prestate[toHex(ctx.to)].balance.slice(2), 16);
-
-		this.prestate[toHex(ctx.to)].balance = '0x' + toBal.subtract(ctx.value).toString(16);
-		this.prestate[toHex(ctx.from)].balance = '0x' + fromBal.add(ctx.value).add(ctx.gasUsed * ctx.gasPrice).toString(16);
-
-		// Restore the caller's nonce, and remove empty create targets
-		if (this.nonceBefore[toHex(ctx.from)] !== undefined) {
-			this.prestate[toHex(ctx.from)].nonce = this.nonceBefore[toHex(ctx.from)];
-		} else {
-			this.prestate[toHex(ctx.from)].nonce--;
-		}
-		if (ctx.type == 'CREATE') {
-			// We can blibdly delete the contract prestate, as any existing state would
-			// have caused the transaction to be rejected as invalid in the first place.
-			delete this.prestate[toHex(ctx.to)];
-		}
-		// Return the assembled allocations (prestate)
 		return this.prestate;
 	},
 
 	accountRead: function(addr, db, ctx) {
-		// result reads the sender after the gas refund and undoes its payments.
-		if (toHex(addr) === toHex(ctx.from)) {
-			return;
-		}
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
 		this.lookupAccount(addr, db);
 	},
 
 	storageAccess: function(addr, slot, db, ctx) {
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
-		var acc = toHex(addr);
-		// result reads the sender after the gas refund and undoes its payments.
-		if (acc === toHex(ctx.from) && this.prestate[acc] === undefined) {
-			var idx = toHex(slot);
-			if (this.senderStorage[idx] === undefined) {
-				this.senderStorage[idx] = toHex(db.getState(addr, slot));
-			}
-			return;
-		}
 		this.lookupAccount(addr, db);
 		this.lookupStorage(addr, slot, db);
 	},
 
-	codeChange: function(addr, prevCode, db, ctx) {
-		var acc = toHex(addr);
-		if (this.codeBefore[acc] !== undefined) {
-			return;
-		}
-		if (ctx.from === undefined || acc === toHex(ctx.from)) {
-			this.codeBefore[acc] = toHex(prevCode);
-		}
-	},
-
-	nonceChange: function(addr, prevNonce, db, ctx) {
-		var acc = toHex(addr);
-		if (this.nonceBefore[acc] === undefined && (ctx.from === undefined || acc === toHex(ctx.from))) {
-			this.nonceBefore[acc] = prevNonce;
-		}
-	},
-
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
-		// Balance will potentially be wrong here, since this will include the value
-		// sent along with the message. We fix that in 'result()'.
 		this.lookupAccount(log.contract.getAddress(), db);
+		// The gas of an opcode can read the state it names before the opcode runs out of gas,
+		// so a faulted step still reads it, when the stack holds the operands.
+		var operands = log.stack.length();
+		var faulted = log.getError() !== undefined;
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
-			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE":
+			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE": case "SELFDESTRUCT":
+				if (operands < 1) break;
 				this.lookupAccount(toAddress(log.stack.peek(0).toString(16)), db);
 				break;
 			case "CREATE":
+				if (operands < 3) break;
 				var from = log.contract.getAddress();
 				this.lookupAccount(toContract(from, db.getNonce(from)), db);
 				break;
 			case "CREATE2":
+				if (operands < 4) break;
 				var from = log.contract.getAddress();
 				// stack: salt, size, offset, endowment
 				var offset = log.stack.peek(1).valueOf()
 				var size = log.stack.peek(2).valueOf()
 				var end = offset + size
+				// Memory grows after the gas is paid, so a faulted CREATE2 can name init code that memory.slice
+				// cannot read: it zero-fills at most 1 MiB of a non-empty slice past the end of memory.
+				if (faulted && size > 0 && end - Math.max(log.memory.length(), offset) > 1024 * 1024) break;
 				this.lookupAccount(toContract2(from, log.stack.peek(3).toString(16), log.memory.slice(offset, end)), db);
 				break;
 			case "CALL": case "CALLCODE": case "DELEGATECALL": case "STATICCALL":
+				if (operands < 2) break;
 				this.lookupAccount(toAddress(log.stack.peek(1).toString(16)), db);
 				break;
 			case 'SSTORE': case 'SLOAD':
+				if (operands < 1) break;
 				this.lookupStorage(log.contract.getAddress(), toWord(log.stack.peek(0).toString(16)), db);
 				break;
 		}

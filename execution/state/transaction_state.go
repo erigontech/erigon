@@ -1471,6 +1471,12 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 	return readAccount, source, version, nil
 }
 
+// OriginExist reports whether the account existed before the block.
+func (ts *TransactionState) OriginExist(addr accounts.Address) (bool, error) {
+	acc, err := ts.committedAccount(addr)
+	return acc != nil, err
+}
+
 // committedAccount reads the committed (pre-block) account once per tx.
 func (ts *TransactionState) committedAccount(addr accounts.Address) (*accounts.Account, error) {
 	if cached, ok := ts.committedBase[addr]; ok {
@@ -2186,6 +2192,12 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 		if err != nil {
 			return err
 		}
+		// Carry a credit above a pinned wipe without replacing the read that must invalidate.
+		if b.IsZero() && !preTxBalance.IsZero() && !ts.hasWrite(addr, BalancePath, accounts.NilKey) {
+			if prior, ok := ts.reads.GetBalance(addr); ok && prior.wiped && balVersion.TxIndex > prior.Version.TxIndex {
+				b = preTxBalance
+			}
+		}
 		if carryBalanceValid || !b.IsZero() {
 			carryBalance = b
 			carryBalanceValid = true
@@ -2529,12 +2541,6 @@ func (ts *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 		account := after.Account()
 		if err := after.Err(); err != nil {
 			return err
-		}
-		// A ValueDeleted balance write is the removal verdict (an EIP-161 touched-empty or a
-		// burning self-destruct) encoded as data at finalization; compose() does not gate on
-		// it, so force the account absent to take the delete / EIP-8246-preserve path below.
-		if bal, ok := writes.GetBalance(addr); ok && bal.Deletes() {
-			account = nil
 		}
 		if account == nil {
 			if bal, ok := writes.GetBalance(addr); ok && !bal.Deletes() && !bal.Val.IsZero() {

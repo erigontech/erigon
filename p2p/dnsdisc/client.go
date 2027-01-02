@@ -165,6 +165,7 @@ func (c *Client) NewIterator(urls ...string) (enode.Iterator, error) {
 	it := c.newRandomIterator()
 	for _, url := range urls {
 		if err := it.addTree(url); err != nil {
+			it.Close()
 			return nil, err
 		}
 	}

@@ -138,7 +138,9 @@ type blobSnapshotReader interface {
 
 // BlobHistoryDownloader downloads blob history backwards from a head slot
 type BlobHistoryDownloader struct {
-	ctx context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 
 	beaconCfg   *clparams.BeaconChainConfig
 	ethClock    eth_clock.EthereumClock
@@ -224,8 +226,10 @@ func NewBlobHistoryDownloader(
 		panic("ethClock is required")
 	}
 	targetSlot := beaconCfg.DenebForkEpoch * beaconCfg.SlotsPerEpoch
+	ctx, cancel := context.WithCancel(ctx)
 	return &BlobHistoryDownloader{
 		ctx:                       ctx,
+		cancel:                    cancel,
 		beaconCfg:                 beaconCfg,
 		ethClock:                  ethClock,
 		rpc:                       rpc,
@@ -522,17 +526,30 @@ func (b *BlobHistoryDownloader) Start() {
 	if !b.archiveBlobs && !b.immediateBlobsBackfilling {
 		return // nothing to do
 	}
-	if b.running.Swap(true) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.running.Load() {
 		return // already running
 	}
+	publishBackfillCompleted(b.backfillCompleted.Load())
+	b.nextBackfillWarning = time.Now().Add(blobBackfillWarningInterval)
+	if b.ctx.Err() != nil {
+		return
+	}
 
-	go b.run()
+	b.running.Store(true)
+	b.wg.Go(b.run)
+}
+
+func (b *BlobHistoryDownloader) Stop() {
+	b.mu.Lock()
+	b.cancel()
+	b.mu.Unlock()
+	b.wg.Wait()
 }
 
 func (b *BlobHistoryDownloader) run() {
 	defer b.running.Store(false)
-	publishBackfillCompleted(b.backfillCompleted.Load())
-	b.nextBackfillWarning = time.Now().Add(blobBackfillWarningInterval)
 
 	// Do an initial download immediately
 	if err := b.downloadOnce(true); err != nil {
@@ -603,10 +620,8 @@ func (b *BlobHistoryDownloader) downloadOnce(shouldLog bool) error {
 	// a bounded archive stops at its start slot or the serving window, whichever is lower
 	if !b.archiveBlobs || b.archiveFromSlot > 0 {
 		retentionSlot := b.ethClock.GetCurrentSlot()
-		blobRetentionFloor = b.beaconCfg.BlobSidecarServeRangeStartSlot(retentionSlot)
-		if b.archiveBlobs {
-			blobRetentionFloor = clparams.MinBlobRetentionFloor(b.archiveFromSlot, blobRetentionFloor)
-		} else {
+		blobRetentionFloor = b.beaconCfg.BlobBackfillFloor(retentionSlot, clparams.CaplinFloor{Archive: b.archiveBlobs, Slot: b.archiveFromSlot})
+		if !b.archiveBlobs {
 			fuluRetentionFloor = b.beaconCfg.DataColumnSidecarServeRangeStartSlot(retentionSlot)
 		}
 		targetSlot = min(currentSlot, max(targetSlot, blobRetentionFloor))

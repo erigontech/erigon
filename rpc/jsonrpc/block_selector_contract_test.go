@@ -63,8 +63,11 @@ func TestBlockHashSelectorContracts(t *testing.T) {
 		{"debug_accountAt", func(hash common.Hash) (any, error) {
 			return debugAPI.AccountAt(m.Ctx, hash, 0, m.Address)
 		}, emptyResult, func(t *testing.T, err error) { require.EqualError(t, err, "block hash is not canonical") }},
+		{"debug_accountInfoAt", func(hash common.Hash) (any, error) {
+			return debugAPI.AccountInfoAt(m.Ctx, rpc.BlockNumberOrHashWithHash(hash, false), 0, m.Address)
+		}, blockNotFound, nonCanonical},
 		{"debug_storageRangeAt", func(hash common.Hash) (any, error) {
-			return debugAPI.StorageRangeAt(m.Ctx, hash, 0, m.Address, nil, 1)
+			return debugAPI.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(hash, true), 0, m.Address, nil, 1)
 		}, emptyResult, nonCanonical},
 		{"debug_accountRange", func(hash common.Hash) (any, error) {
 			return debugAPI.AccountRange(m.Ctx, rpc.BlockNumberOrHashWithHash(hash, false), m.Address[:], 1, true, true, nil)
@@ -149,6 +152,12 @@ func TestPendingSelectorContracts(t *testing.T) {
 		require.NoError(t, getLogs(pending, head))
 		require.NoError(t, getLogs(head, pending))
 		require.ErrorContains(t, getLogs(pending, big.NewInt(overlayRaceChainSize-1)), "invalid block range")
+	})
+
+	t.Run("debug_accountInfoAt", func(t *testing.T) {
+		debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
+		_, err := debugAPI.AccountInfoAt(m.Ctx, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), 0, m.Address)
+		require.ErrorIs(t, err, errPendingStateNotSupported)
 	})
 
 	t.Run("debug_accountRange", func(t *testing.T) {

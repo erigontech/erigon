@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -91,6 +92,8 @@ type Antiquary struct {
 	balances32          []byte
 	rawBuf              []byte
 	stateScannedThrough uint64
+	stateMerges         retirementStep
+	stateFilesSeeded    bool
 	// maxSlotsPerCommit bounds how many slots the antiquary accumulates into one
 	// mdbx transaction. A very large commit overflows libmdbx's gc_fill_returned
 	// while serializing the transaction's retired-page list; bounding it avoids that.
@@ -114,7 +117,7 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 	blobBackfilled := &atomic.Bool{}
 	backfilled.Store(false)
 	blobBackfilled.Store(false)
-	return &Antiquary{
+	s := &Antiquary{
 		mainDB:          mainDB,
 		blobStorage:     blobStorage,
 		dirs:            dirs,
@@ -143,6 +146,12 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 		statePruneDisabled: dbg.EnvBool("CAPLIN_STATE_PRUNE_DISABLE", false),
 		statePruneTimeout:  dbg.EnvDuration("CAPLIN_STATE_PRUNE_TIMEOUT", 0),
 	}
+	s.stateMerges = retirementStep{
+		run:     s.mergeStates,
+		onError: func(err error) { s.logger.Warn("[Antiquary] Failed to merge state segments", "err", err) },
+		backoff: retirementBackoff{maxSkip: maxStateMergeSkipPasses},
+	}
+	return s
 }
 
 // Antiquate is the function that starts transactions seeding and shit, very cool but very shit too as a name.
@@ -181,6 +190,7 @@ func (s *Antiquary) Loop() error {
 		return err
 	}
 	logInterval := time.NewTicker(30 * time.Second)
+	defer logInterval.Stop()
 	if err := s.sn.OpenFolder(); err != nil {
 		return err
 	}
@@ -189,9 +199,14 @@ func (s *Antiquary) Loop() error {
 		if err := s.stateSn.OpenFolder(); err != nil {
 			return err
 		}
+		if err := s.stateSn.BuildMissingIndices(s.ctx, s.logger); err != nil {
+			if s.shuttingDown() {
+				return nil
+			}
+			s.logger.Warn("[Antiquary] Failed to index state segments", "err", err)
+		}
 	}
 
-	defer logInterval.Stop()
 	indexedTo, err := rebuildBeaconSnapshotIndex(s.ctx, s.mainDB, s.sn.BlocksAvailable, s.sn.ReadHeader,
 		antiquaryIndexBatchSlots, func(slot uint64) {
 			select {
@@ -223,10 +238,13 @@ func (s *Antiquary) Loop() error {
 
 	s.logger.Info("[Antiquary] Restarting Caplin")
 
+	var states sync.WaitGroup
 	if s.states {
-		go s.loopStates(s.ctx)
+		states.Go(func() { s.loopStates(s.ctx) })
 	}
-	return s.retirementLoop()
+	err = s.retirementLoop()
+	states.Wait()
+	return err
 }
 
 func (s *Antiquary) retirementLoop() error {
@@ -365,6 +383,11 @@ func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeacon
 			return err
 		}
 		if err := beacon_indicies.MarkRootCanonical(tx, header.Header.Slot, blockRoot); err != nil {
+			return err
+		}
+		// A block that was reorged out can still have a root at an empty slot. Clear the roots between
+		// parent and child, because a nil header can also mean that no segment covers the slot.
+		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, header.Header.ParentRoot, header.Header.Slot); err != nil {
 			return err
 		}
 		if err := beacon_indicies.WriteHeaderSlot(tx, blockRoot, header.Header.Slot); err != nil {
@@ -536,17 +559,20 @@ func (s *Antiquary) mergeBlocks() error {
 	if len(ranges) == 0 {
 		return nil
 	}
-	var onMerge func([]string) error
-	var onDelete func(context.Context, []string) error
-	if s.downloader != nil {
-		onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
-		onDelete = s.downloader.Delete
-	}
+	onMerge, onDelete := s.mergeHooks()
 	if err := merger.Merge(s.ctx, &s.sn.BaseRoSnapshots, []snaptype.Type{snaptype.BeaconBlocks}, ranges[:1], s.sn.Dir(), true, onMerge, onDelete); err != nil {
 		return err
 	}
 	s.removeBlockOverlaps()
 	return nil
+}
+
+func (s *Antiquary) mergeHooks() (onMerge func([]string) error, onDelete func(context.Context, []string) error) {
+	if s.downloader != nil {
+		onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
+		onDelete = s.downloader.Delete
+	}
+	return onMerge, onDelete
 }
 
 func (s *Antiquary) removeBlockOverlaps() {
@@ -557,6 +583,13 @@ func (s *Antiquary) removeBlockOverlaps() {
 	if err := s.sn.RemoveOverlaps(onDelete); err != nil {
 		s.logger.Warn("[Antiquary] Failed to remove block overlaps", "err", err)
 	}
+}
+
+func (s *Antiquary) GenesisBlockRoot() (common.Hash, error) {
+	if s.genesisState.Slot() != 0 {
+		return common.Hash{}, nil
+	}
+	return s.genesisState.BlockRoot()
 }
 
 func (s *Antiquary) NotifyBackfilled() {
@@ -717,8 +750,8 @@ func (s *Antiquary) antiquateBlobs() error {
 	// perform blob antiquation if it is time to.
 	floor := uint64(0)
 	if s.blobsArchiveFromSlot > 0 {
-		serveFloor := s.cfg.BlobSidecarServeRangeStartSlot(s.currentSlot())
-		floor = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, clparams.MinBlobRetentionFloor(s.blobsArchiveFromSlot, serveFloor))
+		backfillFloor := s.cfg.BlobBackfillFloor(s.currentSlot(), clparams.CaplinFloor{Archive: true, Slot: s.blobsArchiveFromSlot})
+		floor = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, backfillFloor)
 	}
 	currentBlobsProgress, checkFrom, to, backlogTo, ok := nextBlobSegment(s.sn, s.cfg, s.blobsArchiveFromSlot, floor)
 	if !ok {
@@ -737,7 +770,9 @@ func (s *Antiquary) antiquateBlobs() error {
 		if s.blobCheckedTo < floor {
 			return fmt.Errorf("blob snapshots end at slot %d and cannot be extended: the blobs of slot %d are missing and the backfill does not fetch them; "+
 				"remove the blob snapshot files (freezing then starts at the next %d-slot boundary at or above the archive start), "+
-				"or set --caplin.blobs-archive-from-slot from %d to %d or lower, with peers or a --caplin.blobs-backfill-endpoint that still serve these blobs",
+				"or lower the start slot from %d to %d or less in the flag you already use (--caplin.prune.sidecars=from:<slot> or --caplin.blobs-archive-from-slot=<slot>), "+
+				"with peers or a --caplin.blobs-backfill-endpoint that still serve these blobs. "+
+				"If Caplin retention is stored, follow the reset steps in the Caplin retention docs before you lower the start slot",
 				currentBlobsProgress, s.blobCheckedTo, snaptype.CaplinMergeLimit, s.blobsArchiveFromSlot, currentBlobsProgress)
 		}
 		return nil

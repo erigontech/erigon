@@ -17,6 +17,7 @@ import (
 	"github.com/erigontech/erigon/db/preverified"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -41,6 +42,8 @@ type Reset struct {
 	RemoveUnknown        bool
 	// AllowMixedStateBuilds skips the commitment/state build check.
 	AllowMixedStateBuilds bool
+	RemoveCaplin          bool
+	RemoveCaplinBlobs     bool
 	Dirs                  *datadir.Dirs
 
 	stats struct {
@@ -285,13 +288,28 @@ func openHashMap(path string) error {
 
 func (reset *Reset) Run() (err error) {
 	logger := reset.Logger
+	caplinStores, err := reset.caplinStoresWithData()
+	if err != nil {
+		if reset.RemoveCaplin {
+			return fmt.Errorf("checking Caplin stores: %w", err)
+		}
+		logger.Warn("Could not check Caplin stores", "err", err)
+	}
 	if !reset.AllowMixedStateBuilds {
 		if mixed := reset.checkStateBuilds(); mixed != nil {
 			return mixed
 		}
 	}
+	marked, err := snaptype.HasPrivateMarker(reset.Dirs.Snap)
+	if err != nil {
+		return fmt.Errorf("resetting snapshots: %w", err)
+	}
+	retention, err := reset.doCaplin(caplinStores)
+	if err != nil {
+		return fmt.Errorf("removing Caplin data: %w", err)
+	}
 	logger.Info("Resetting snapshots directory", "path", reset.pathForLog(datadir.SnapDir))
-	err = reset.doSnapshots()
+	err = reset.doSnapshots(marked)
 	if err != nil {
 		err = fmt.Errorf("resetting snapshots: %w", err)
 		return
@@ -302,7 +320,6 @@ func (reset *Reset) Run() (err error) {
 	logger.Info("Files removed from snapshots directory",
 		"torrents", reset.stats.removed.TorrentFiles,
 		"data", reset.stats.removed.DataFiles)
-	// Remove chaindata last, so that the config is available if there's an error.
 	// Left over from Polygon support; harmless on chains that never had them.
 	for _, extraDir := range []slashName{
 		"heimdall",
@@ -331,7 +348,105 @@ func (reset *Reset) Run() (err error) {
 		err = fmt.Errorf("removing snapshot lock file: %w", err)
 		return
 	}
+	if retention != "" {
+		if err := reset.RemoveFunc(retention); err != nil {
+			return fmt.Errorf("removing Caplin retention: %w", err)
+		}
+	}
 	return nil
+}
+
+func (reset *Reset) caplinStoresWithData() (stores []string, errs error) {
+	if _, err := dirHasEntries(filepath.Dir(reset.Dirs.CaplinIndexing)); err != nil {
+		return nil, err
+	}
+	for _, store := range []string{
+		reset.Dirs.CaplinIndexing,
+		reset.Dirs.CaplinBlobs,
+		reset.Dirs.CaplinColumnData,
+		reset.Dirs.CaplinLatest,
+		reset.Dirs.CaplinHistory,
+	} {
+		hasData, err := dirHasEntries(store)
+		if hasData {
+			stores = append(stores, store)
+		}
+		if reset.RemoveCaplin && !reset.RemoveCaplinBlobs && reset.isSidecarStore(store) {
+			if err != nil {
+				reset.Logger.Warn("Could not check Caplin stores", "err", err)
+			}
+			continue
+		}
+		if reset.RemoveCaplin && hasData && err == nil {
+			walk := reset.makeRemoveAll(OsFilePath(store))
+			walk.removeFunc = func(OsFilePath, fs.FileInfo) error { return nil }
+			err = walk.dir(walk.root)
+		}
+		errs = errors.Join(errs, err)
+	}
+	return stores, errs
+}
+
+func (reset *Reset) isSidecarStore(store string) bool {
+	return store == reset.Dirs.CaplinBlobs || store == reset.Dirs.CaplinColumnData
+}
+
+func dirHasEntries(path string) (bool, error) {
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s is not a directory", path)
+	}
+	entries, err := os.ReadDir(path)
+	return len(entries) > 0, err
+}
+
+func (reset *Reset) doCaplin(stores []string) (OsFilePath, error) {
+	if !reset.RemoveCaplin {
+		if len(stores) > 0 {
+			reset.Logger.Warn("Caplin stores left in place and may no longer match the node's files. Use --caplin to reset Caplin. Add --caplin-blobs to remove blob sidecars and data columns.", "stores", strings.Join(stores, ", "))
+		}
+		return "", nil
+	}
+	var retention OsFilePath
+	if reset.RemoveCaplinBlobs {
+		path := reset.Dirs.CaplinRetentionPath()
+		info, err := os.Lstat(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return "", err
+		case !info.Mode().IsRegular():
+			return "", fmt.Errorf("%s is not a regular file", path)
+		default:
+			retention = OsFilePath(path)
+		}
+	}
+	if len(stores) == 0 && retention == "" {
+		reset.Logger.Info("No Caplin database or hot stores found (normal with an external consensus client), --caplin removes nothing")
+		return "", nil
+	}
+	if slices.ContainsFunc(stores, reset.isSidecarStore) {
+		if reset.RemoveCaplinBlobs {
+			reset.Logger.Warn("Peers need not serve blob sidecars and data columns older than the network's serving window; after the reset the older ones may come back only from a blob snapshot file or an archive endpoint")
+		} else {
+			reset.Logger.Info("Keeping caplin/blobs and caplin/column. Caplin needs the block index to serve these files. Add --caplin-blobs to remove both stores.")
+			stores = slices.DeleteFunc(stores, reset.isSidecarStore)
+		}
+	}
+	for _, store := range stores {
+		reset.Logger.Info("Removing Caplin dir", "path", reset.pathForLog(store))
+		ra := reset.makeRemoveAll(OsFilePath(store))
+		if err := ra.do(); err != nil {
+			return "", err
+		}
+	}
+	return retention, nil
 }
 
 func (reset *Reset) dataDirOsPath() OsFilePath {
@@ -376,14 +491,20 @@ type resetItemInfo struct {
 	inPreverified bool
 }
 
-func (reset *Reset) doSnapshots() (err error) {
+func (reset *Reset) doSnapshots(marked bool) (err error) {
+	removePrivate := reset.RemoveUnknown && marked
 	snapDir := reset.dataDirOsPath().Join(datadir.SnapDir)
+	marker := snapDir.Join(snaptype.PrivateMarkerName)
 	ra := reset.makeRemoveAll(snapDir)
 	ra.wrapRemove(func(inner removeAllRemoveFunc, filePath OsFilePath, info fs.FileInfo) error {
+		if removePrivate && filePath == marker {
+			return nil
+		}
 		itemName := string(filePath.mustLocalRelSlash(snapDir))
 		itemName, _ = strings.CutSuffix(itemName, ".part")
 		itemName, isTorrent := strings.CutSuffix(itemName, ".torrent")
 		item, ok := reset.PreverifiedSnapshots.Get(itemName)
+		ok = ok && !(removePrivate && snaptype.IsPrivateName(itemName))
 		doRemove := reset.decideRemove(resetItemInfo{
 			filePath:      filePath,
 			snapName:      itemName,
@@ -408,7 +529,14 @@ func (reset *Reset) doSnapshots() (err error) {
 	})
 	// Skip to the contents of the snapshots dir, we don't expect this directory to be empty after
 	// traversal.
-	return ra.dir(snapDir)
+	if err := ra.dir(snapDir); err != nil || !removePrivate {
+		return err
+	}
+	if err := reset.RemoveFunc(marker); err != nil {
+		return fmt.Errorf("removing file %v: %w", marker, err)
+	}
+	reset.stats.removed.DataFiles++
+	return nil
 }
 
 // Decides whether to remove a file, and logs the reasoning.

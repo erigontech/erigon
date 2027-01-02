@@ -108,6 +108,21 @@ func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
 	require.Equal(t, uint64(20_971_520), networkCfg.GossipMaxSize)
 }
 
+func TestCustomConfigHasNoMainnetBootNodes(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte("PRESET_BASE: mainnet\n"), 0o600))
+
+	_, networkCfg, err := CustomConfig(configPath)
+	require.NoError(t, err)
+	require.Empty(t, networkCfg.BootNodes)
+
+	CaplinConfig{BootstrapNodes: []string{"boot"}}.ApplyNetworkOverrides(&networkCfg)
+	require.Equal(t, []string{"boot"}, networkCfg.BootNodes)
+
+	mainnetCfg, _ := GetConfigsByNetwork(chainspec.MainnetChainID)
+	require.Equal(t, MainnetBootstrapNodes, mainnetCfg.BootNodes)
+}
+
 func TestDevnetConfigUsesValidatedSettings(t *testing.T) {
 	root := t.TempDir()
 	cfg := CaplinConfig{
@@ -184,23 +199,32 @@ func TestCustomConfigReadsSlotDuration(t *testing.T) {
 		{name: "less than a second", yaml: "SLOT_DURATION_MS: 500\n", wantErr: "SLOT_DURATION_MS is 500, want a multiple of 1000"},
 		{name: "zero milliseconds", yaml: "SLOT_DURATION_MS: 0\n", wantErr: "a slot has 0 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
 		{name: "zero seconds", yaml: "SECONDS_PER_SLOT: 0\n", wantErr: "a slot has 0 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
-		{name: "fraction of a millisecond", yaml: "SLOT_DURATION_MS: 4000.5\n", wantErr: "SLOT_DURATION_MS must be an integer"},
-		{name: "fraction and part of a second", yaml: "SLOT_DURATION_MS: 4500.5\n", wantErr: "SLOT_DURATION_MS must be an integer"},
-		{name: "fraction below one second", yaml: "SECONDS_PER_SLOT: 0.5\n", wantErr: "SECONDS_PER_SLOT must be an integer"},
-		{name: "fraction below the float precision", yaml: "SLOT_DURATION_MS: 4000.0000000000001\n", wantErr: "SLOT_DURATION_MS must be an integer"},
-		{name: "fraction of a second", yaml: "SECONDS_PER_SLOT: 4.5\n", wantErr: "SECONDS_PER_SLOT must be an integer"},
-		{name: "fraction of a second with equal milliseconds", yaml: "SECONDS_PER_SLOT: 4.5\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be an integer"},
-		{name: "blank milliseconds", yaml: "SLOT_DURATION_MS:\n", wantErr: "SLOT_DURATION_MS must be an integer"},
-		{name: "null milliseconds", yaml: "SECONDS_PER_SLOT: 4\nSLOT_DURATION_MS: null\n", wantErr: "SLOT_DURATION_MS must be an integer"},
-		{name: "blank seconds", yaml: "SECONDS_PER_SLOT:\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be an integer"},
+		{name: "fraction of a millisecond", yaml: "SLOT_DURATION_MS: 4000.5\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction and part of a second", yaml: "SLOT_DURATION_MS: 4500.5\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction below one second", yaml: "SECONDS_PER_SLOT: 0.5\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction below the float precision", yaml: "SLOT_DURATION_MS: 4000.0000000000001\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction of a second", yaml: "SECONDS_PER_SLOT: 4.5\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "whole float seconds", yaml: "SECONDS_PER_SLOT: 12.0\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "seconds above the uint64 range", yaml: "SECONDS_PER_SLOT: 18446744073709551616\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction of a second with equal milliseconds", yaml: "SECONDS_PER_SLOT: 4.5\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "blank milliseconds", yaml: "SLOT_DURATION_MS:\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "null milliseconds", yaml: "SECONDS_PER_SLOT: 4\nSLOT_DURATION_MS: null\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "blank seconds", yaml: "SECONDS_PER_SLOT:\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
 		{name: "longest slot", yaml: "SLOT_DURATION_MS: 3600000\n", want: 3600},
 		{name: "too many milliseconds", yaml: "SLOT_DURATION_MS: 3601000\n", wantErr: "a slot has 3601 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
 		{name: "too many seconds", yaml: "SECONDS_PER_SLOT: 3601\n", wantErr: "a slot has 3601 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
-		{name: "too many seconds for a long epoch", yaml: "SLOTS_PER_EPOCH: 32768\nSECONDS_PER_SLOT: 3600\n", wantErr: "a slot has 3600 seconds, want 1 to 2814: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
-		{name: "longest epoch", yaml: "SLOTS_PER_EPOCH: 92233720\nSECONDS_PER_SLOT: 1\n", want: 1},
-		{name: "fraction of a slot in an epoch", yaml: "SLOTS_PER_EPOCH: 92233720.5\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be an integer"},
-		{name: "blank slots", yaml: "SLOTS_PER_EPOCH:\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be an integer"},
+		{name: "too many seconds for a long epoch", yaml: "SLOTS_PER_EPOCH: 32768\nSLOTS_PER_HISTORICAL_ROOT: 65536\nSECONDS_PER_SLOT: 3600\n", wantErr: "a slot has 3600 seconds, want 1 to 2814: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "longest epoch", yaml: "SLOTS_PER_EPOCH: 92233720\nSLOTS_PER_HISTORICAL_ROOT: 184467440\nSECONDS_PER_SLOT: 1\n", want: 1},
+		{name: "fraction of a slot in an epoch", yaml: "SLOTS_PER_EPOCH: 92233720.5\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be a non-null YAML integer in the uint64 range"},
+		{name: "blank slots", yaml: "SLOTS_PER_EPOCH:\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be a non-null YAML integer in the uint64 range"},
 		{name: "too many slots in an epoch", yaml: "SLOTS_PER_EPOCH: 92233721\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH is 92233721, want at most 92233720"},
+		{name: "epoch longer than the historical root", yaml: "PRESET_BASE: minimal\nSLOTS_PER_EPOCH: 65\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 64, want 2 or more whole epochs of 65 slots"},
+		{name: "historical root with a part of an epoch", yaml: "SLOTS_PER_EPOCH: 24\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 8192, want 2 or more whole epochs of 24 slots"},
+		{name: "zero slots in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 0\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 0, want 2 or more whole epochs of 32 slots"},
+		{name: "one epoch in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 32\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 32, want 2 or more whole epochs of 32 slots"},
+		{name: "two epochs in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 64\n", want: 12},
+		{name: "fraction of a slot in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 8192.5\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT must be a non-null YAML integer in the uint64 range"},
+		{name: "blank historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT:\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT must be a non-null YAML integer in the uint64 range"},
 		{name: "seconds that wrap to the milliseconds", yaml: "SECONDS_PER_SLOT: 2305843009213693956\nSLOT_DURATION_MS: 4000\n", wantErr: "a slot has 2305843009213693956 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -569,6 +593,31 @@ func TestBlobSidecarServeRangeStartSlotHandlesShortAndInvalidChains(t *testing.T
 	require.Zero(t, cfg.BlobSidecarServeRangeStartSlot(math.MaxUint64))
 }
 
+func TestBlobBackfillFloor(t *testing.T) {
+	cfg := BeaconChainConfig{
+		SlotsPerEpoch:                    32,
+		MinEpochsForBlobSidecarsRequests: 4,
+		DenebForkEpoch:                   10,
+	}
+	for _, tc := range []struct {
+		name     string
+		slot     uint64
+		sidecars CaplinFloor
+		want     uint64
+	}{
+		{"default window", 513, CaplinFloor{}, 384},
+		{"distance above the window", 513, CaplinFloor{Distance: 256}, 384},
+		{"archive before the window", 513, CaplinFloor{Archive: true, Slot: 350}, 350},
+		{"archive inside the window", 513, CaplinFloor{Archive: true, Slot: 450}, 384},
+		{"archive from zero", 513, CaplinFloor{Archive: true}, 0},
+		{"before Deneb", 319, CaplinFloor{}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, cfg.BlobBackfillFloor(tc.slot, tc.sidecars))
+		})
+	}
+}
+
 func TestDataColumnSidecarServeRangeStartSlotUsesFuluEpochBoundary(t *testing.T) {
 	cfg := BeaconChainConfig{
 		SlotsPerEpoch:                          16,
@@ -876,6 +925,116 @@ func TestSnapshotBlobsFromSlotIgnoresCutoffUnderCustomConfig(t *testing.T) {
 	require.Zero(t, CaplinConfig{Retention: retention, CustomGenesisStatePath: "genesis.ssz"}.SnapshotBlobsFromSlot())
 }
 
+func TestCaplinRetentionMayChangeTo(t *testing.T) {
+	minimal := CaplinRetention{}
+	window := MainnetBeaconConfig.DefaultSidecarWindowSlots()
+	require.Equal(t, uint64(131_072), window)
+	sidecars := func(slots uint64) CaplinRetention {
+		return CaplinRetention{Sidecars: CaplinFloor{Distance: slots}}
+	}
+	blocks := CaplinRetention{Blocks: true}
+	states := CaplinRetention{Blocks: true, States: true}
+	distance := func(slots uint64) CaplinRetention {
+		return CaplinRetention{Blocks: true, Sidecars: CaplinFloor{Distance: slots}}
+	}
+	from := func(slot uint64) CaplinRetention {
+		return CaplinRetention{Blocks: true, Sidecars: CaplinFloor{Archive: true, Slot: slot}}
+	}
+	for _, tc := range []struct {
+		name          string
+		stored, asked CaplinRetention
+		allowed       bool
+	}{
+		{"same minimal", minimal, minimal, true},
+		{"minimal to one window", minimal, sidecars(window), true},
+		{"minimal beyond the window", minimal, sidecars(window + 1), false},
+		{"one window to minimal", sidecars(window), minimal, true},
+		{"reduce sidecar distance", sidecars(300_000), sidecars(200_000), true},
+		{"increase sidecar distance", sidecars(200_000), sidecars(300_000), false},
+		{"reduce stored distance to 150000", sidecars(200_000), sidecars(150_000), true},
+		{"increase stored distance by one slot", sidecars(200_000), sidecars(200_001), false},
+		{"add blocks", minimal, blocks, false},
+		{"drop blocks", blocks, minimal, true},
+		{"add states", blocks, states, false},
+		{"drop states", states, blocks, true},
+		{"trade states for sidecars", states, from(0), false},
+		{"trade sidecars for states", from(0), states, false},
+		{"window to distance", blocks, distance(window + 10), false},
+		{"distance to window", distance(window + 10), blocks, true},
+		{"window to fixed", blocks, from(10), false},
+		{"fixed to window", from(10), blocks, true},
+		{"same distance", distance(window + 10), distance(window + 10), true},
+		{"shorter distance", distance(window + 10), distance(window + 9), true},
+		{"longer distance", distance(window + 10), distance(window + 11), false},
+		{"same slot", from(10), from(10), true},
+		{"later slot", from(10), from(11), true},
+		{"earlier slot", from(10), from(9), false},
+		{"all to fixed", from(0), from(1), true},
+		{"fixed to all", from(1), from(0), false},
+		{"all to distance", from(0), distance(10), true},
+		{"distance to all", distance(10), from(0), false},
+		{"fixed to one window", from(9_000_000), distance(window), true},
+		{"fixed beyond one window", from(9_000_000), distance(window + 1), false},
+		{"distance to fixed", distance(10), from(11), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.allowed, tc.stored.MayChangeTo(tc.asked, window))
+		})
+	}
+}
+
+func TestCaplinRetentionSidecarWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		blobs, columns uint64
+	}{
+		{"shorter column window", 10, 5},
+		{"shorter blob window", 5, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := MainnetBeaconConfig
+			cfg.MinEpochsForBlobSidecarsRequests = tc.blobs
+			cfg.MinEpochsForDataColumnSidecarsRequests = tc.columns
+			window := cfg.DefaultSidecarWindowSlots()
+			require.Equal(t, uint64(160), window)
+			minimal := CaplinRetention{}
+			require.True(t, minimal.MayChangeTo(CaplinRetention{Sidecars: CaplinFloor{Distance: 160}}, window))
+			require.False(t, minimal.MayChangeTo(CaplinRetention{Sidecars: CaplinFloor{Distance: 320}}, window))
+		})
+	}
+}
+
+func TestSidecarDistanceFloors(t *testing.T) {
+	const head = uint64(1_000_017)
+	forked := MainnetBeaconConfig
+	forked.DenebForkEpoch, forked.FuluForkEpoch = 0, 0
+	beforeDeneb := MainnetBeaconConfig
+	beforeDeneb.DenebForkEpoch, beforeDeneb.FuluForkEpoch = math.MaxUint64, math.MaxUint64
+	beforeFulu := MainnetBeaconConfig
+	beforeFulu.DenebForkEpoch, beforeFulu.FuluForkEpoch = 0, math.MaxUint64
+	window := forked.BlobSidecarServeRangeStartSlot(head)
+
+	for _, tc := range []struct {
+		name                 string
+		beacon               *BeaconChainConfig
+		distance             uint64
+		wantBlob, wantColumn uint64
+	}{
+		{"zero distance uses the serving window", &forked, 0, window, window},
+		{"above the window", &forked, 300_000, head - 300_000, head - 300_000},
+		{"equal to the window", &forked, forked.MinSlotsForBlobsSidecarsRequest(), window, window},
+		{"longer than the chain", &forked, 2_000_000, 0, 0},
+		{"before Deneb", &beforeDeneb, 300_000, 0, 0},
+		{"before Fulu", &beforeFulu, 300_000, head - 300_000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caplin := CaplinConfig{Retention: CaplinRetention{Sidecars: CaplinFloor{Distance: tc.distance}}}
+			require.Equal(t, tc.wantBlob, caplin.BlobRetentionFloor(tc.beacon, head), "blob floor")
+			require.Equal(t, tc.wantColumn, caplin.ColumnRetentionFloor(tc.beacon, head), "column floor")
+		})
+	}
+}
+
 func TestChiadoUsesTheGnosisPartialWithdrawalsSweep(t *testing.T) {
 	require.EqualValues(t, 6, chiadoConfig().MaxPendingPartialsPerWithdrawalsSweep)
 }
@@ -970,7 +1129,9 @@ func TestCaplinConfigColumnRetentionFloor(t *testing.T) {
 		head uint64
 		want uint64
 	}{
+		{name: "at the first Fulu slot", head: 100 * 16, want: 100 * 16},
 		{name: "unset uses the spec window", head: 5_000 * 16, want: specFloor},
+		{name: "one window inside an epoch", keep: 4_096 * 16, head: 5_000*16 + 7, want: specFloor},
 		{name: "head below keep", keep: 11, head: 10, want: 0},
 		{name: "head equals keep", keep: 11, head: 11, want: 0},
 		{name: "keep forever", keep: ^uint64(0), head: 11, want: 0},

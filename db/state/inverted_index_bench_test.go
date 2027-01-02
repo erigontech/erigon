@@ -78,6 +78,57 @@ func requireIISeekCache(b *testing.B) {
 	}
 }
 
+func BenchmarkIdxRangeLimitOne(b *testing.B) {
+	const steps, stepSize = 16, 64
+	const last = steps*stepSize - 1
+	db, ii, _ := filledInvIndexOfSize(b, last, stepSize, last)
+	tx := beginRo(b, db)
+	for step := range kv.Step(steps) {
+		if err := ii.collateBuildIntegrate(b.Context(), step, tx, background.NewProgressSet()); err != nil {
+			b.Fatal(err)
+		}
+	}
+	ic := ii.beginForTests()
+	defer ic.Close()
+	if len(ic.files) != steps {
+		b.Fatalf("got %d files, want %d", len(ic.files), steps)
+	}
+	for _, tc := range []struct {
+		name     string
+		key      uint64
+		from, to int
+		asc      order.By
+		want     uint64
+	}{
+		{"sparse/asc", 513, 0, last + 1, order.Asc, 513},
+		{"sparse/desc", 513, last, -1, order.Desc, 513},
+		{"dense/asc", 1, 0, last + 1, order.Asc, 1},
+		{"dense/desc", 1, last, -1, order.Desc, last},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			key := binary.BigEndian.AppendUint64(nil, tc.key)
+			b.ReportAllocs()
+			var lookups int
+			for b.Loop() {
+				it, err := ic.IdxRange(key, tc.from, tc.to, tc.asc, 1, tx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if !it.HasNext() {
+					b.Fatal("missing result")
+				}
+				n, err := it.Next()
+				if err != nil || n != tc.want || it.HasNext() {
+					b.Fatalf("got %d, %v, want only %d", n, err, tc.want)
+				}
+				lookups += len(ic.files) - len(it.(*InvertedIdxStreamFiles).files)
+				it.Close()
+			}
+			b.ReportMetric(float64(lookups)/float64(b.N), "lookups/op")
+		})
+	}
+}
+
 func BenchmarkInvertedIndexIntersectOnFiles(b *testing.B) {
 	const txs, sparseEvery = 1 << 16, 1000
 	db, ii := testDbAndInvertedIndex(b, 1024)

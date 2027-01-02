@@ -20,20 +20,130 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/handler"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
 type LayeredBeaconHandler struct {
 	ArchiveApi *handler.ApiHandler
+}
+
+func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.RouterConfiguration) http.Handler {
+	mux := chi.NewRouter()
+
+	// An empty origin list means allow all in go-chi/cors.
+	if len(routerCfg.AllowedOrigins) > 0 {
+		mux.Use(cors.Handler(cors.Options{
+			AllowedOrigins:   routerCfg.AllowedOrigins,
+			AllowedMethods:   routerCfg.AllowedMethods,
+			AllowCredentials: routerCfg.AllowCredentials,
+			MaxAge:           4,
+		}))
+	}
+
+	mux.HandleFunc("/*", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && !supportedBody(r) && !emptyBody(r) {
+			beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, errors.New("unsupported content type")).WriteTo(w)
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, chi.NewRouteContext()))
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Trace("[Beacon API] Request", "uri", r.URL.String(), "path", r.URL.Path, "time", time.Since(start))
+	})
+	mux.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		log.Warn("[Beacon API] Not found", "method", r.Method, "path", r.URL.Path)
+		http.Error(w, "Not found", http.StatusNotFound)
+	})
+
+	bind, _, _ := net.SplitHostPort(routerCfg.Address)
+	hosts := []string{"localhost", bind}
+	anyHost := false
+	for _, name := range routerCfg.VirtualHosts {
+		name = strings.TrimSpace(name)
+		if name == "*" {
+			// '*' turns off the hostname check, as --http.vhosts and --authrpc.vhosts do.
+			anyHost = true
+			continue
+		}
+		if name == "" || strings.ContainsAny(name, "*:[]") || !httpguts.ValidHostHeader(name) {
+			log.Warn("[Beacon API] Ignoring invalid --beacon.api.vhosts entry", "host", name)
+			continue
+		}
+		hosts = append(hosts, name)
+	}
+	protection := http.NewCrossOriginProtection()
+	for _, origin := range routerCfg.AllowedOrigins {
+		if origin == "*" {
+			continue
+		}
+		if err := protection.AddTrustedOrigin(strings.ToLower(origin)); err != nil {
+			log.Warn("[Beacon API] --beacon.api.cors.allow-origins entry cannot allow a cross-origin POST", "origin", origin, "err", err)
+		}
+	}
+	if len(routerCfg.AllowedMethods) > 0 && !containsFold(routerCfg.AllowedMethods, http.MethodPost) {
+		// Without POST, the listed origins can only read.
+		protection = http.NewCrossOriginProtection()
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !anyHost && !allowedHost(r, hosts) {
+			beaconhttp.NewEndpointError(http.StatusForbidden, errors.New("host not allowed, check --beacon.api.vhosts")).WriteTo(w)
+			return
+		}
+		if protection.Check(r) != nil {
+			beaconhttp.NewEndpointError(http.StatusForbidden, errors.New("origin not allowed, check --beacon.api.cors.allow-origins and --beacon.api.cors.allow-methods")).WriteTo(w)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func allowedHost(r *http.Request, hosts []string) bool {
+	if r.Host == "" {
+		// HTTP/1.0 health checks can omit Host.
+		return r.ProtoMajor == 1 && r.ProtoMinor == 0 && (r.Method == http.MethodGet || r.Method == http.MethodHead)
+	}
+	host := (&url.URL{Host: r.Host}).Hostname()
+	return host != "" && (containsFold(hosts, host) || net.ParseIP(host) != nil)
+}
+
+func containsFold(values []string, value string) bool {
+	return slices.ContainsFunc(values, func(item string) bool { return strings.EqualFold(value, item) })
+}
+
+// Only probe a body we would otherwise reject. A chunked request can be empty.
+func emptyBody(r *http.Request) bool {
+	if r.ContentLength >= 0 {
+		return r.ContentLength == 0
+	}
+	var first [1]byte
+	_, err := io.ReadFull(r.Body, first[:])
+	return err == io.EOF
+}
+
+func supportedBody(r *http.Request) bool {
+	contentType := r.Header.Get("Content-Type")
+	if contentType == "" {
+		// Native clients may omit Content-Type for JSON.
+		return r.Header.Get("Origin") == "" && r.Header.Get("Sec-Fetch-Site") == ""
+	}
+	media, _, err := mime.ParseMediaType(contentType)
+	return err == nil && (media == "application/json" || media == "application/octet-stream")
 }
 
 func ListenAndServe(ctx context.Context, beaconHandler *LayeredBeaconHandler, routerCfg beacon_router_configuration.RouterConfiguration) error {
@@ -43,30 +153,9 @@ func ListenAndServe(ctx context.Context, beaconHandler *LayeredBeaconHandler, ro
 		return fmt.Errorf("failed to start listening on %s: %w", routerCfg.Address, err)
 	}
 	defer listener.Close()
-	mux := chi.NewRouter()
-
-	mux.Use(cors.Handler(
-		cors.Options{
-			AllowedOrigins:   routerCfg.AllowedOrigins,
-			AllowedMethods:   routerCfg.AllowedMethods,
-			AllowCredentials: routerCfg.AllowCredentials,
-			MaxAge:           4,
-		},
-	))
-
-	mux.HandleFunc("/*", func(w http.ResponseWriter, r *http.Request) {
-		r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, chi.NewRouteContext()))
-		start := time.Now()
-		beaconHandler.ArchiveApi.ServeHTTP(w, r)
-		log.Trace("[Beacon API] Request", "uri", r.URL.String(), "path", r.URL.Path, "time", time.Since(start))
-	})
-	mux.NotFound(func(w http.ResponseWriter, r *http.Request) {
-		log.Warn("[Beacon API] Not found", "method", r.Method, "path", r.URL.Path)
-		http.Error(w, "Not found", http.StatusNotFound)
-	})
-
+	log.Info("[Beacon API] Listening", "addr", listener.Addr())
 	server := &http.Server{
-		Handler:      mux,
+		Handler:      beaconRouter(beaconHandler.ArchiveApi, routerCfg),
 		ReadTimeout:  routerCfg.ReadTimeTimeout,
 		IdleTimeout:  routerCfg.IdleTimeout,
 		WriteTimeout: routerCfg.WriteTimeout,
@@ -90,6 +179,5 @@ func ListenAndServe(ctx context.Context, beaconHandler *LayeredBeaconHandler, ro
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("failed to serve on %s: %w", routerCfg.Address, err)
 	}
-	log.Info("[Beacon API] Listening", "addr", routerCfg.Address)
 	return nil
 }

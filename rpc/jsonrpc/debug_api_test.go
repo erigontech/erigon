@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -114,6 +115,7 @@ var debugTraceTransactionNoRefundTests = []struct {
 
 func TestGetRawBlockAccessListRPCSpec(t *testing.T) {
 	chainPack, client := newBlockAccessListRPCFixture(t)
+	stored, pruned := nonCanonicalBlockAccessListHeaders(chainPack)
 	availableRaw := marshalBlockAccessListBytesJSON(t, chainPack.Blocks[1].BlockAccessList())
 	emptyRaw := marshalBlockAccessListBytesJSON(t, chainPack.Blocks[2].BlockAccessList())
 	cases := []blockAccessListRPCCase{
@@ -132,6 +134,8 @@ func TestGetRawBlockAccessListRPCSpec(t *testing.T) {
 		{name: "pruned by number", selector: "0x4", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by tag", selector: "finalized", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by hash", selector: chainPack.Blocks[3].Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
+		{name: "non-canonical stored", selector: stored.Hash().Hex(), want: availableRaw},
+		{name: "non-canonical pruned", selector: pruned.Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
 	}
 	runBlockAccessListRPCCases(t, client, "debug_getRawBlockAccessList", cases)
 }
@@ -1219,7 +1223,7 @@ func TestStorageRangeAt(t *testing.T) {
 		require.NoError(t, err)
 		addr := common.HexToAddress("0x537e697c7ab75a26f9ecf0ce810e3154dfcaaf55")
 		expect := StorageRangeResult{storageMap{}, nil}
-		result, err := api.StorageRangeAt(m.Ctx, block4.Hash(), 0, addr, nil, 100)
+		result, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(block4.Hash(), true), 0, addr, nil, 100)
 		require.NoError(t, err)
 		require.Equal(t, expect, result)
 	})
@@ -1240,7 +1244,7 @@ func TestStorageRangeAt(t *testing.T) {
 		}
 		expect := StorageRangeResult{storageMap{keys[0]: storage[keys[0]]}, nil}
 
-		result, err := api.StorageRangeAt(m.Ctx, block4.Hash(), 0, addr, nil, 100)
+		result, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(block4.Hash(), true), 0, addr, nil, 100)
 		require.NoError(t, err)
 		require.Equal(t, expect, result)
 	})
@@ -1276,14 +1280,14 @@ func TestStorageRangeAt(t *testing.T) {
 			nil,
 		}
 
-		result, err := api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, 100)
+		result, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, 100)
 		require.NoError(t, err)
 		if !reflect.DeepEqual(result, expect) {
 			t.Fatalf("wrong result:\ngot %s\nwant %s", dumper.Sdump(result), dumper.Sdump(&expect))
 		}
 
 		// limited — default Erigon mode returns nextKey as raw key
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, 2)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, 2)
 		require.NoError(t, err)
 		expect = StorageRangeResult{storageMap{keys[0]: storage[keys[0]], keys[2]: storage[keys[2]]}, &keys[5]}
 		if !reflect.DeepEqual(result, expect) {
@@ -1291,7 +1295,7 @@ func TestStorageRangeAt(t *testing.T) {
 		}
 
 		// start from something, limited
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, expect.NextKey[:], 2)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, expect.NextKey[:], 2)
 		require.NoError(t, err)
 		expect = StorageRangeResult{storageMap{keys[4]: storage[keys[4]], keys[6]: storage[keys[6]]}, nil}
 		if !reflect.DeepEqual(result, expect) {
@@ -1336,14 +1340,14 @@ func TestStorageRangeAtGethCompat(t *testing.T) {
 			storageMap{keys[0]: storage[keys[0]], keys[2]: storage[keys[2]], keys[4]: storage[keys[4]], keys[6]: storage[keys[6]]},
 			nil,
 		}
-		result, err := api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, 100)
+		result, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, 100)
 		require.NoError(t, err)
 		if !reflect.DeepEqual(result, expect) {
 			t.Fatalf("wrong result:\ngot %s\nwant %s", dumper.Sdump(result), dumper.Sdump(&expect))
 		}
 
 		// limited — geth-compat mode returns nextKey as hashed key (seckey)
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, 2)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, 2)
 		require.NoError(t, err)
 		expect = StorageRangeResult{storageMap{keys[0]: storage[keys[0]], keys[2]: storage[keys[2]]}, &keys[4]}
 		if !reflect.DeepEqual(result, expect) {
@@ -1351,7 +1355,7 @@ func TestStorageRangeAtGethCompat(t *testing.T) {
 		}
 
 		// start from nextKey (hashed), limited — pagination
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, expect.NextKey[:], 2)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, expect.NextKey[:], 2)
 		require.NoError(t, err)
 		expect = StorageRangeResult{storageMap{keys[4]: storage[keys[4]], keys[6]: storage[keys[6]]}, nil}
 		if !reflect.DeepEqual(result, expect) {
@@ -1359,14 +1363,14 @@ func TestStorageRangeAtGethCompat(t *testing.T) {
 		}
 
 		// negative maxResult should be handled safely and must not panic.
-		result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, -1)
+		result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, -1)
 		require.NoError(t, err)
 		require.Empty(t, result.Storage)
 		require.NotNil(t, result.NextKey)
 		require.Equal(t, keys[0], *result.NextKey)
 
 		for _, maxResult := range []int{100_000_000_000, math.MaxInt} {
-			result, err = api.StorageRangeAt(m.Ctx, latestBlock.Hash(), 0, addr, nil, maxResult)
+			result, err = api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(latestBlock.Hash(), true), 0, addr, nil, maxResult)
 			require.NoError(t, err)
 			expect = StorageRangeResult{storage, nil}
 			if !reflect.DeepEqual(result, expect) {
@@ -1374,6 +1378,64 @@ func TestStorageRangeAtGethCompat(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStorageRangeAtBlockSelector(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	server := rpc.NewServer(1, false, false, false, log.New(), 0)
+	defer server.Stop()
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(newDebugApiForTest(m))))
+	client := rpc.DialInProc(server, log.New())
+	defer client.Close()
+
+	addr := common.HexToAddress("0x537e697c7ab75a26f9ecf0ce810e3154dfcaaf44")
+	call := func(block any) (json.RawMessage, error) {
+		var result json.RawMessage
+		err := client.CallContext(m.Ctx, &result, "debug_storageRangeAt", block, 0, addr, "0x", 100)
+		return result, err
+	}
+	var block4, latest *types.Block
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) (err error) {
+		if block4, err = m.BlockReader.BlockByNumber(m.Ctx, tx, 4); err != nil {
+			return err
+		}
+		latest, err = m.BlockReader.CurrentBlock(tx)
+		return err
+	}))
+
+	for _, tt := range []struct {
+		name     string
+		selector any
+		block    *types.Block
+	}{
+		{"latest tag", "latest", latest},
+		{"number", "0x4", block4},
+		{"number object", map[string]any{"blockNumber": "0x4"}, block4},
+		{"hash object", map[string]any{"blockHash": block4.Hash()}, block4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			want, err := call(tt.block.Hash())
+			require.NoError(t, err)
+			require.Contains(t, string(want), `"value"`)
+			got, err := call(tt.selector)
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), string(got))
+		})
+	}
+
+	for _, tt := range []struct {
+		name     string
+		selector any
+		message  string
+	}{
+		{"pending tag", "pending", errPendingStateNotSupported.Error()},
+		{"number above the head", hexutil.Uint64(latest.NumberU64() + 1), "not found"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := call(tt.selector)
+			require.ErrorContains(t, err, tt.message)
+		})
+	}
 }
 
 func TestAccountRange(t *testing.T) {
@@ -1480,6 +1542,39 @@ func TestAccountRange(t *testing.T) {
 			require.ErrorContains(t, err, "invalid byte value", "element %v", b)
 		}
 	})
+}
+
+func TestAccountRangeNextIsTheStartOfTheNextPage(t *testing.T) {
+	t.Parallel()
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newDebugApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	type accountPage struct {
+		Accounts map[common.Address]any
+		Next     string
+	}
+	readPage := func(start string, maxResults int) accountPage {
+		result, err := api.AccountRange(m.Ctx, latest, start, maxResults, true, true, nil)
+		require.NoError(t, err)
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		var page accountPage
+		require.NoError(t, json.Unmarshal(encoded, &page))
+		return page
+	}
+
+	all := readPage("0x00", 0)
+	require.Empty(t, all.Next)
+	require.Greater(t, len(all.Accounts), 2)
+
+	paged := map[common.Address]any{}
+	for start := "0x00"; start != ""; {
+		page := readPage(start, 2)
+		require.NotEmpty(t, page.Accounts)
+		maps.Copy(paged, page.Accounts)
+		start = page.Next
+	}
+	require.Equal(t, all.Accounts, paged)
 }
 
 func TestAccountRangeResolvesCommittedBlockTags(t *testing.T) {
@@ -1811,6 +1906,60 @@ func TestAccountAt(t *testing.T) {
 		require.NoError(err)
 		require.Equal(0, int(results.Nonce))
 	})
+}
+
+func TestAccountInfoAt(t *testing.T) {
+	m, key, sender := fundedBankGenesis(t, chain.TestChainBerlinConfig)
+	miner := common.Address{0xaa}
+	contract := types.CreateAddress(sender, 1)
+	initCode := program.New().ReturnData([]byte{byte(vm.STOP)}).Bytes()
+	blocks, err := m.GenerateChain(2, func(i int, block *blockgen.BlockGen) {
+		if i != 0 {
+			return
+		}
+		block.SetCoinbase(miner)
+		for _, txn := range []types.Transaction{
+			types.NewTransaction(0, miner, uint256.NewInt(1), 21_000, nil, nil),
+			types.NewContractCreation(1, uint256.NewInt(7), 100_000, nil, initCode),
+		} {
+			signed, err := types.SignTx(txn, *types.LatestSignerForChainID(nil), key)
+			require.NoError(t, err)
+			block.AddTx(signed)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(blocks))
+
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(newDebugApiForTest(m))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() { client.Close(); server.Stop() })
+	call := func(block, index any, address common.Address) json.RawMessage {
+		t.Helper()
+		var raw json.RawMessage
+		require.NoError(t, client.Call(&raw, "debug_accountInfoAt", block, index, address))
+		return raw
+	}
+
+	hash := blocks.Blocks[0].Hash()
+	require.JSONEq(t, `{"balance":"0x0","nonce":"0x0","code":"0x"}`, string(call(hash, 0, contract)))
+	require.JSONEq(t, `{"balance":"0x7","nonce":"0x1","code":"0x00"}`, string(call("0x1", "0x1", contract)))
+	var senderInfo AccountInfo
+	require.NoError(t, json.Unmarshal(call(hash, 0, sender), &senderInfo))
+	require.EqualValues(t, 1, senderInfo.Nonce)
+	require.JSONEq(t, `{"balance":"0x1","nonce":"0x0","code":"0x"}`, string(call(hash, 1, miner)), "the block reward comes after the last user transaction")
+
+	for _, tc := range []struct {
+		block any
+		index any
+	}{
+		{hash, 2}, {hash, "0xffffffffffffffff"}, {hash, -1}, {"latest", 0},
+	} {
+		var rpcErr rpc.Error
+		err := client.Call(new(AccountInfo), "debug_accountInfoAt", tc.block, tc.index, sender)
+		require.ErrorAs(t, err, &rpcErr)
+		require.Equal(t, -32602, rpcErr.ErrorCode())
+	}
 }
 
 func TestAccountAtKeepsCodeAfterLaterWrites(t *testing.T) {

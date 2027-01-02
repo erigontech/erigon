@@ -22,13 +22,16 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
@@ -49,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/program"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/filters"
@@ -587,6 +591,164 @@ func TestOverlayGetLogsReturnsWorkerBeginError(t *testing.T) {
 
 	_, err := setup.api.GetLogs(setup.m.Ctx, crit, nil, setup.rules)
 	require.ErrorContains(t, err, "worker begin failed")
+}
+
+// TestOverlayGetLogsReorgDuringRequest checks that a reorg between the request's view and a worker's view, or behind a
+// worker's view, never gives the logs of a block the request did not resolve: the answer is the requested fork or an error.
+func TestOverlayGetLogsReorgDuringRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reorgAt   int // the read tx after whose opening the reorg comes: 1 is the request's, 2 the first worker's
+		byHash    bool
+		reorgFrom int // the first replaced block
+		wantErr   bool
+	}{
+		{"before the workers, by hash", 1, true, 1, true},
+		{"before the workers, range", 1, false, 1, true},
+		{"before the workers, last block of the range", 1, false, 2, true},
+		{"before the workers, above the range", 1, false, 3, false},
+		{"after the only worker, by hash", 2, true, 1, false},
+		{"between two workers", 2, false, 1, true},
+	} {
+		for _, remote := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/remote=%t", tc.name, remote), func(t *testing.T) {
+				m := newLogsTestModule(t)
+				chain := func(length, from int) *blockgen.ChainPack {
+					pack, err := m.GenerateChain(length, func(i int, b *blockgen.BlockGen) {
+						topic := common.Hash{1, byte(i)}
+						if i+1 >= from {
+							topic[0] = 2
+						}
+						logTopicAt(t, -1, topic)(i, b)
+					})
+					require.NoError(t, err)
+					return pack
+				}
+				requested, replacement := chain(3, 4), chain(4, tc.reorgFrom)
+				require.NoError(t, m.InsertChain(requested))
+				db, base := kv.TemporalRoDB(m.DB), newBaseApiForTest(m)
+				if remote {
+					_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+					db, _ = remoteHistoryDB(t, m.DB)
+					base = remoteLogBase(m, db, remoteproto.NewETHBACKENDClient(conn))
+				}
+				opened := 0
+				var counted *openTxCountingDB
+				if !remote {
+					counted = &openTxCountingDB{TemporalRoDB: db}
+					counted.left.Store(100)
+					t.Cleanup(counted.rollbackLeaked)
+					db = counted
+				}
+				reorging := &beginHookDB{TemporalRoDB: db, t: t, hook: func() error {
+					if opened++; opened == tc.reorgAt {
+						return m.InsertChain(replacement)
+					}
+					return nil
+				}}
+				crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(2)}
+				want := requested.Blocks[:2]
+				if tc.byHash {
+					want = requested.Blocks[1:2]
+					crit = filters.FilterCriteria{BlockHash: new(want[0].Hash())}
+				}
+
+				logs, err := NewOverlayAPI(base, reorging, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil).GetLogs(m.Ctx, crit, nil, nil)
+				if counted != nil {
+					require.Zero(t, counted.open.Load(), "read txs left open")
+				}
+				// A second worker needs a second CPU, and a remote reader a third read tx.
+				if tc.wantErr && (tc.reorgAt == 1 || opened > 2) {
+					require.ErrorIs(t, err, errBlockNotCanonical)
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, logs, len(want))
+				for i, block := range want {
+					require.Equal(t, block.Hash(), logs[i].BlockHash)
+					require.Equal(t, block.Transactions()[0].Hash(), logs[i].TxHash)
+				}
+			})
+		}
+	}
+}
+
+type onBodyClient struct {
+	remoteproto.ETHBACKENDClient
+	onBody func()
+}
+
+func (c onBodyClient) CanonicalBodyForStorage(ctx context.Context, req *remoteproto.CanonicalBodyForStorageRequest, opts ...grpc.CallOption) (*remoteproto.CanonicalBodyForStorageReply, error) {
+	defer c.onBody()
+	return c.ETHBACKENDClient.CanonicalBodyForStorage(ctx, req, opts...)
+}
+
+// TestOverlayGetLogsReorgAfterHashLookup checks a reorg right after a remote request found the block of its hash: the
+// hash the workers compare with is of the request's view, not of the backend's newer one.
+func TestOverlayGetLogsReorgAfterHashLookup(t *testing.T) {
+	m := newLogsTestModule(t)
+	chain := func(topic byte, length int) *blockgen.ChainPack {
+		pack, err := m.GenerateChain(length, logTopicAt(t, -1, common.Hash{topic}))
+		require.NoError(t, err)
+		return pack
+	}
+	requested, replacement := chain(1, 1), chain(2, 2)
+	require.NoError(t, m.InsertChain(requested))
+	_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	db, _ := remoteHistoryDB(t, m.DB)
+	reorg := sync.OnceFunc(func() { require.NoError(t, m.InsertChain(replacement)) })
+	client := onBodyClient{remoteproto.NewETHBACKENDClient(conn), reorg}
+	api := NewOverlayAPI(remoteLogBase(m, db, client), db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil)
+	_, err := api.GetLogs(m.Ctx, filters.FilterCriteria{BlockHash: new(requested.Blocks[0].Hash())}, nil, nil)
+	require.ErrorIs(t, err, errBlockNotCanonical)
+}
+
+// TestOverlayGetLogsRangePastHead checks that a range past the head names the missing block, not a reorg.
+func TestOverlayGetLogsRangePastHead(t *testing.T) {
+	setup, crit := newOverlayGetLogsSingleLogSetup(t)
+	crit.ToBlock = big.NewInt(10)
+	_, err := setup.api.GetLogs(setup.m.Ctx, crit, nil, nil)
+	require.EqualError(t, err, "block not found: 10")
+}
+
+// TestOverlayGetLogsRangeErrorsAreInvalidParams checks that a reversed range, a range over
+// --rpc.blockrange.limit and a result over --rpc.logs.maxresults return -32602, as in eth_getLogs.
+func TestOverlayGetLogsRangeErrorsAreInvalidParams(t *testing.T) {
+	setup, crit := newOverlayGetLogsSingleLogSetup(t)
+
+	reversed := crit
+	reversed.FromBlock, reversed.ToBlock = big.NewInt(2), big.NewInt(1)
+	_, err := setup.api.GetLogs(setup.m.Ctx, reversed, nil, nil)
+	require.EqualError(t, err, "end (1) < begin (2)")
+	requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+
+	setup.api.blockRangeLimit = 1
+	overLimit := crit
+	overLimit.FromBlock, overLimit.ToBlock = big.NewInt(1), big.NewInt(3)
+	_, err = setup.api.GetLogs(setup.m.Ctx, overLimit, nil, nil)
+	require.ErrorContains(t, err, errExceedBlockRange)
+	requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+
+	setup.api.getLogsMaxResults = 1
+	twoLogs := hexutil.Bytes{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG0), byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG0)}
+	overrides := ethapi.StateOverrides{accounts.InternAddress(crit.Addresses[0]): {Code: &twoLogs}}
+	_, err = setup.api.GetLogs(setup.m.Ctx, crit, &overrides, setup.rules)
+	require.ErrorContains(t, err, errExceedLogResults)
+	requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+}
+
+// TestOverlayGetLogsRemoteBlockMissing checks that a block the backend no longer has is an error, not an empty answer.
+func TestOverlayGetLogsRemoteBlockMissing(t *testing.T) {
+	m := newLogsTestModule(t)
+	pack, err := m.GenerateChain(1, logTopicAt(t, 0, common.Hash{1}))
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	db, _ := remoteHistoryDB(t, m.DB)
+	client := &logBlockClient{ETHBACKENDClient: remoteproto.NewETHBACKENDClient(conn), override: &remoteproto.BlockReply{}}
+	api := NewOverlayAPI(remoteLogBase(m, db, client), db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil)
+	_, err = api.GetLogs(m.Ctx, singleBlock(1), nil, nil)
+	require.ErrorContains(t, err, "not found")
 }
 
 func TestCallConstructorReturnsOverlayError(t *testing.T) {

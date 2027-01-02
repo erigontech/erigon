@@ -383,6 +383,23 @@ func TestMessages(t *testing.T) {
 	require.Equal(t, 50, messageCount)
 }
 
+func TestPeerEventSourceSharesProtocol(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	first, second := newClient(ctrl, 1, nil), newClient(ctrl, 2, nil)
+	mux := libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{first, second})
+	sources := libsentry.Sources(mux)
+	require.Len(t, sources, 2)
+	_, err := sources[1].HandShake(t.Context(), &emptypb.Empty{})
+	require.NoError(t, err)
+	request := &sentryproto.SendMessageByIdRequest{
+		Data:   &sentryproto.OutboundMessageData{Id: sentryproto.MessageId_BLOCK_BODIES_66},
+		PeerId: gointerfaces.ConvertHashToH512([64]byte{2}),
+	}
+	second.EXPECT().SendMessageById(gomock.Any(), request).Return(&sentryproto.SentPeers{}, nil)
+	_, err = mux.SendMessageById(t.Context(), request)
+	require.NoError(t, err)
+}
+
 func TestPeers(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -400,21 +417,6 @@ func TestPeers(t *testing.T) {
 				defer mu.Unlock()
 				statusCount++
 				return &sentryproto.AddPeerReply{}, nil
-			},
-		)
-		client.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(ctx context.Context, in *sentryproto.PeerEventsRequest, opts ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
-				streamServer, streamClient := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
-
-				go func() {
-					for range 5 {
-						_ = streamServer.Send(&sentryproto.PeerEvent{})
-					}
-
-					streamServer.Close()
-				}()
-
-				return streamClient, nil
 			},
 		)
 		client.EXPECT().PeerById(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
@@ -447,25 +449,6 @@ func TestPeers(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, addPeerReply)
 	require.Equal(t, 10, statusCount)
-
-	client, err := mux.PeerEvents(context.Background(), &sentryproto.PeerEventsRequest{})
-	require.NoError(t, err)
-	require.NotNil(t, client)
-
-	var eventCount int
-
-	for {
-		message, err := client.Recv()
-		if err != nil {
-			require.ErrorIs(t, err, io.EOF)
-			break
-		}
-
-		eventCount++
-		require.NotNil(t, message)
-	}
-
-	require.Equal(t, 50, eventCount)
 
 	statusCount = 0
 

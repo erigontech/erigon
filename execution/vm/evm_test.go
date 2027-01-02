@@ -627,7 +627,7 @@ func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	// distinguishes parking from a pool round-trip.
 	require.Contains(t, parked, nested[0], "the returned nested context parks on the EVM")
 	require.Nil(t, evm.spareFrame, "the outermost frame returns the spare context to the pool")
-	require.Nil(t, evm.frameStacks, "the outermost frame returns the operand stacks to the pool")
+	require.Nil(t, evm.callStack, "the outermost frame returns the call stack to the pool")
 }
 
 func TestOutermostFrameDropsLentOutput(t *testing.T) {
@@ -1030,4 +1030,99 @@ func TestCreateDoesNotReadRuntimeCode(t *testing.T) {
 	reads := ts.Reads()
 	_, recorded := reads.GetCode(created)
 	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
+}
+
+type staticCallTouchReader struct {
+	state.NoopReader
+	accounts map[accounts.Address]accounts.Account
+	code     map[accounts.Address][]byte
+}
+
+func (r *staticCallTouchReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
+	account, ok := r.accounts[addr]
+	if !ok {
+		return nil, nil
+	}
+	return &account, nil
+}
+
+func (r *staticCallTouchReader) ReadAccountCode(addr accounts.Address) ([]byte, error) {
+	return r.code[addr], nil
+}
+
+func (r *staticCallTouchReader) ReadAccountCodeSize(addr accounts.Address) (int, error) {
+	return len(r.code[addr]), nil
+}
+
+func TestStaticCallTouch(t *testing.T) {
+	absent := accounts.InternAddress(common.HexToAddress("0xabcdef"))
+	empty := accounts.InternAddress(common.HexToAddress("0xe0"))
+	contract := accounts.InternAddress(common.HexToAddress("0xc0"))
+	code := []byte{byte(STOP)}
+	contractAccount := accounts.NewAccount()
+	contractAccount.Nonce = 1
+	contractAccount.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+
+	run := func(t *testing.T, addr accounts.Address, aura bool) (*state.TransactionState, *state.WriteSet) {
+		ts := state.New(&staticCallTouchReader{
+			accounts: map[accounts.Address]accounts.Account{empty: accounts.NewAccount(), contract: contractAccount},
+			code:     map[accounts.Address][]byte{contract: code},
+		})
+		t.Cleanup(ts.Close)
+		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+		evm.ChainRules().IsAura = aura
+		prepareTx(evm, ts, addr)
+		_, _, _, err := evm.StaticCall(accounts.ZeroAddress, addr, nil, mdgas.MdGas{Execution: 100_000})
+		require.NoError(t, err)
+		writes, err := ts.FinalizedWrites(evm.ChainRules())
+		require.NoError(t, err)
+		return ts, writes
+	}
+
+	for _, aura := range []bool{false, true} {
+		t.Run(fmt.Sprintf("absent account is not created, aura=%t", aura), func(t *testing.T) {
+			ts, _ := run(t, absent, aura)
+			exist, err := ts.Exist(absent)
+			require.NoError(t, err)
+			require.False(t, exist)
+		})
+	}
+	t.Run("existing empty account is removed", func(t *testing.T) {
+		_, writes := run(t, empty, false)
+		bal, ok := writes.GetBalance(empty)
+		require.True(t, ok && bal.Deletes())
+	})
+	t.Run("absent account is not read", func(t *testing.T) {
+		ts, _ := run(t, absent, false)
+		reads := ts.Reads()
+		_, read := reads.GetAddress(absent)
+		require.False(t, read)
+	})
+	t.Run("account with code is not touched", func(t *testing.T) {
+		ts, _ := run(t, contract, false)
+		reads := ts.Reads()
+		_, read := reads.GetBalance(contract)
+		require.False(t, read)
+	})
+	t.Run("absent AuRa system account is kept", func(t *testing.T) {
+		_, writes := run(t, params.SystemAddress, true)
+		_, ok := writes.GetAddress(params.SystemAddress)
+		require.True(t, ok)
+	})
+}
+
+func TestDelegateReadNotReportedWhenItsCodeReadFails(t *testing.T) {
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	authority := accounts.InternAddress(common.HexToAddress("0x2000"))
+	delegate := accounts.InternAddress(common.HexToAddress("0x3000"))
+	readFailed := errors.New("delegate read failed")
+	ts := state.New(beneficiaryErrReader{StateReader: state.NewNoopReader(), fail: delegate, err: readFailed})
+	t.Cleanup(ts.Close)
+	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(delegate), tracing.CodeChangeUnspecified))
+	var reported []accounts.Address
+	hooks := &tracing.Hooks{OnDelegateRead: func(addr accounts.Address) { reported = append(reported, addr) }}
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	_, _, _, err := evm.Call(caller, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.ErrorIs(t, err, readFailed)
+	require.Empty(t, reported)
 }

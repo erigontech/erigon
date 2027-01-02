@@ -145,7 +145,8 @@ type TxPool struct {
 	unprocessedRemoteByHash map[string]*TxnSlot // to reject duplicates
 	unprocessedRemoteBytes  uint64
 	unprocessedRemoteAuths  int
-	byHash                  map[string]*metaTxn                             // All pooled transactions by hash, including parked frames
+	byHash                  map[string]*metaTxn                             // All pooled transactions by IDHash, including parked frames
+	framesByTxnHash         map[common.Hash]*metaTxn                        // Pooled frame transactions by transaction hash, which JSON-RPC uses
 	discardReasonsLRU       *simplelru.LRU[string, txpoolcfg.DiscardReason] // txn_hash => discard_reason : non-persisted
 	pending                 *PendingPool
 	baseFee                 *SubPool
@@ -194,7 +195,6 @@ type TxPool struct {
 	blobs                   *blobStore
 	frameValidationGate     chan struct{}
 	remoteFrames            remoteFrameQueue
-	frameReservations       map[common.Address]frameReservation
 	frameSignerReservations map[frameSignerShare]int
 	frameAccountsToRefresh  map[common.Address]struct{}
 	frameRejections         *simplelru.LRU[string, frameRejection]
@@ -264,6 +264,7 @@ func New(
 
 	res := &TxPool{
 		byHash:                  map[string]*metaTxn{},
+		framesByTxnHash:         map[common.Hash]*metaTxn{},
 		isLocalLRU:              localsHistory,
 		discardReasonsLRU:       discardHistory,
 		all:                     byNonce,
@@ -729,13 +730,34 @@ func (p *TxPool) kickKZGOffenders(ctx context.Context, txns []txnAdmission) {
 	}()
 }
 
-// GetRlp returns the wire encoding for hash, or nil if it is unavailable.
+// GetRlp returns the wire encoding for an IDHash, or nil if it is unavailable.
 // Callers can keep or modify the returned bytes after tx ends.
 func (p *TxPool) GetRlp(tx kv.Tx, hash []byte) ([]byte, error) {
 	p.lock.Lock()
 	slot, raw := p.txnRlpLocked(hash)
 	p.lock.Unlock()
 	return readTxnRlp(tx, hash, slot, raw)
+}
+
+// GetRlpByTxnHash is GetRlp for JSON-RPC, which names a transaction by its
+// transaction hash. For a frame transaction that is not its IDHash.
+func (p *TxPool) GetRlpByTxnHash(tx kv.Tx, hash common.Hash) ([]byte, error) {
+	p.lock.Lock()
+	mt := p.framesByTxnHash[hash]
+	if mt != nil {
+		hash = mt.TxnSlot.IDHash
+	}
+	slot, raw := p.txnRlpLocked(hash[:])
+	p.lock.Unlock()
+	if mt == nil && slot != nil && slot.TxType() == FrameTxnType {
+		return nil, nil
+	}
+	rlp, err := readTxnRlp(tx, hash[:], slot, raw)
+	// A stored row can precede its slot.
+	if mt == nil && len(rlp) != 0 && rlp[0] == FrameTxnType {
+		return nil, err
+	}
+	return rlp, err
 }
 
 func (p *TxPool) txnRlpLocked(hash []byte) (*TxnSlot, []byte) {
@@ -1143,7 +1165,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		mt := best.ms[i]
 		slot := mt.TxnSlot
 
-		if yielded != nil && yielded.ContainsOne(slot.IDHash) {
+		if yielded != nil && yielded.ContainsOne(slot.txnHash()) {
 			continue
 		}
 		var limits mdgas.MdGas
@@ -1253,7 +1275,7 @@ func (p *TxPool) selectBestLocked(n int, txns *TxnsRlp, onTopOf uint64,
 		copy(txns.Senders.At(count), sender[:])
 		txns.IsLocal[count] = mt.subPool&IsLocal != 0
 		if yielded != nil && warmupCtx == nil {
-			yielded.Add(slot.IDHash)
+			yielded.Add(slot.txnHash())
 		}
 		count++
 	}
@@ -1660,7 +1682,6 @@ func (p *TxPool) addedBlobs(txn *TxnSlot, penalty senderPenalty) uint64 {
 
 // validateBlobSidecar verifies the sidecar against the transaction using the active fork's
 // proof rules. Fork checks use atomic flags, so verification can run without the pool lock.
-// From Amsterdam onward, callers can collect the derived cells in cellsByHash.
 func (p *TxPool) validateBlobSidecar(txn *TxnSlot, cellsByHash blobCells) txpoolcfg.DiscardReason {
 	blobHashes := txn.GetBlobHashes()
 	blobCount := len(blobHashes)
@@ -1698,7 +1719,7 @@ func (p *TxPool) validateBlobSidecar(txn *TxnSlot, cellsByHash blobCells) txpool
 		if err != nil {
 			return txpoolcfg.UnmatchedBlobTxExt
 		}
-		if p.isAmsterdam() && cellsByHash != nil {
+		if cellsByHash != nil {
 			for i, h := range blobHashes {
 				cellsByHash.add(h, cells[i])
 			}
@@ -1737,7 +1758,7 @@ func (p *TxPool) reusePooledSidecar(txn *TxnSlot, cells blobCells) bool {
 			return false
 		}
 	}
-	if cells != nil && p.isAmsterdam() {
+	if cells != nil {
 		// Collect cells only after the entire sidecar matches. GetBlobsV4 can
 		// derive any cells missing from the bounded cache.
 		for i, hash := range hashes {
@@ -2253,13 +2274,12 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
 			} else if !a.canReuseSidecarCheck {
-				canReuse := p.frameSidecarRulesStable()
 				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
 					a.reason = reason
 					a.fixedReason = reason
 					return nil
 				}
-				a.canReuseSidecarCheck = canReuse
+				a.canReuseSidecarCheck = true
 			}
 		}
 		return nil
@@ -2343,7 +2363,8 @@ const localAdmissionTimeout = 30 * time.Second
 // When the error is nil, AddLocalTxns returns one result per input in order.
 // Success means the entry added by that input was still pooled after promotion.
 // For a local input, DuplicateHash means it passed validation and its hash
-// was already pooled at insertion.
+// was already pooled at insertion, or that it is a pooled frame transaction
+// with other proofs, which is dropped before validation.
 func (p *TxPool) AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error) {
 	ctx, cancel := context.WithTimeout(ctx, localAdmissionTimeout)
 	defer cancel()
@@ -2769,6 +2790,9 @@ func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *A
 	mt.TxnSlot.ensureSize()
 	hashStr := string(mt.TxnSlot.IDHash[:])
 	p.byHash[hashStr] = mt
+	if mt.TxnSlot.TxType() == FrameTxnType {
+		p.framesByTxnHash[mt.TxnSlot.Txn.Hash()] = mt
+	}
 	p.reserveFrame(mt.TxnSlot)
 	p.discardReasonsLRU.Remove(hashStr)
 	p.frameRejections.Remove(hashStr)
@@ -2815,6 +2839,9 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	p.releaseFrame(mt.TxnSlot)
 	if frame, ok := mt.TxnSlot.Txn.(*types.FrameTransaction); ok {
 		p.frameAccountsToRefresh[frame.SenderAddress] = struct{}{}
+		if p.framesByTxnHash[frame.Hash()] == mt {
+			delete(p.framesByTxnHash, frame.Hash())
+		}
 	}
 	hashStr := string(mt.TxnSlot.IDHash[:])
 	delete(p.byHash, hashStr)
@@ -3179,9 +3206,9 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 	// A frame awaiting restoration or revalidation cannot advance the account
 	// nonce. Keep its chain queued and defer gap eviction until it is usable or removed.
 	nonceChainBlocked := p.parkedFrame(senderID) != nil
-	reserved := p.frameReservations[sender]
-	if senderBalance.Gt(&reserved.cost) {
-		senderBalance.Sub(&senderBalance, &reserved.cost)
+	reserved := p.frameReserved(senderID)
+	if senderBalance.Gt(&reserved) {
+		senderBalance.Sub(&senderBalance, &reserved)
 	} else {
 		senderBalance.Clear()
 	}
@@ -3276,7 +3303,7 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 		}
 
 		// Compare ordinary costs in account-nonce order with the unreserved balance.
-		// Frame fees are already reserved against the payer, which may differ from the sender.
+		// Frame fees are already reserved against the sender's balance.
 		mt.subPool &^= EnoughBalance
 		mt.cumulativeBalanceDistance = math.MaxUint64
 		if mt.TxnSlot.Nonce >= senderNonce {
@@ -3843,6 +3870,7 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	}
 
 	var restored TxnSlots
+	movedRows := map[common.Hash]common.Hash{} // IDHash => the key the row is stored under
 	parseCtx := NewTxnParseContext(p.chainID)
 	parseCtx.WithSender(false)
 
@@ -3867,7 +3895,15 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 			p.logger.Warn("[txpool] discarding undecodable stored transaction", "hash", fmt.Sprintf("%x", key), "err", err)
 			continue
 		}
-		if !txn.HasBlobs() {
+		moved := !bytes.Equal(key, txn.IDHash[:])
+		if moved {
+			// Keeping Rlp makes the next flush write the row under its IDHash.
+			movedRows[txn.IDHash] = common.BytesToHash(key)
+			if p.isLocalLRU.Remove(string(key)) {
+				p.isLocalLRU.Add(string(txn.IDHash[:]), struct{}{})
+			}
+		}
+		if !txn.HasBlobs() && !moved {
 			txn.Rlp = nil // means that we don't need store it in db anymore
 		} else if cached := p.minedBlobTxnsByHash[string(txn.IDHash[:])]; cached != nil && len(cached.TxnSlot.BlobBundles) == 0 {
 			// Mining can precede startup restoration. Preserve the sidecar before
@@ -3878,7 +3914,19 @@ func (p *TxPool) fromDBLocked(tx kv.Tx, cacheView kvcache.CacheView) (frameReval
 	}
 
 	immediate, frames := p.splitRestoredTxns(restored)
+	rejected := len(p.deletedTxns)
 	parked := p.restoreFramesLocked(cacheView, p.lastSeenBlock.Load(), frames, true)
+	// A moved row is deleted once its transaction is rejected or pooled. A row
+	// whose restoration is retried at the next start stays where it is.
+	settled := map[common.Hash]struct{}{}
+	for _, mt := range p.deletedTxns[rejected:] {
+		settled[mt.TxnSlot.IDHash] = struct{}{}
+	}
+	for idHash, key := range movedRows {
+		if _, ok := settled[idHash]; ok || p.byHash[string(idHash[:])] != nil {
+			p.deletedTxns = append(p.deletedTxns, newMetaTxn(&TxnSlot{IDHash: key}, false, 0))
+		}
+	}
 	txns := make([]txnAdmission, 0, len(immediate.Txns))
 	cells := make(blobCells)
 	view := admissionView{state: cacheView}

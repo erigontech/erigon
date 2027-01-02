@@ -83,7 +83,7 @@ var historyCmd = &cobra.Command{
 	Use: "history",
 }
 
-func openHistory(ctx context.Context, dirs datadir.Dirs, domainName string, scanToStep uint64, logger log.Logger) (*state.History, *state.ErigonDBSettings, error) {
+func openHistory(ctx context.Context, dirs datadir.Dirs, domainName string, scanToStep uint64, logger log.Logger) (_ *state.History, _ *state.ErigonDBSettings, err error) {
 	settings, err := state.ResolveErigonDBSettings(dirs, logger, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve erigondb settings: %w", err)
@@ -102,6 +102,11 @@ func openHistory(ctx context.Context, dirs datadir.Dirs, domainName string, scan
 	if err != nil {
 		return nil, nil, fmt.Errorf("init history: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			history.Close()
+		}
+	}()
 	scanToTxNum, err := stepToTxNum(scanToStep, settings.StepSize)
 	if err != nil {
 		return nil, nil, err

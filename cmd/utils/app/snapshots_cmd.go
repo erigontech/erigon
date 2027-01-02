@@ -117,6 +117,20 @@ func joinFlags(lists ...[]cli.Flag) (res []cli.Flag) {
 
 // This needs to run *after* subcommand arguments are parsed, in case they alter root flags like data dir.
 func commonBeforeSnapshotCommand(ctx context.Context, cliCtx *cli.Command) (context.Context, error) {
+	if cliCtx.Name == "ls" {
+		dir := cliCtx.String(utils.DataDirFlag.Name)
+		if _, err := os.Stat(dir); err != nil {
+			if os.IsNotExist(err) {
+				return ctx, fmt.Errorf("datadir does not exist: %s", dir)
+			}
+			return ctx, err
+		}
+		if !slices.ContainsFunc(cliCtx.FlagNames(), func(name string) bool { return strings.HasPrefix(name, "log.dir.") }) {
+			if err := cliCtx.Set(logging.LogDirDisableFlag.Name, "true"); err != nil {
+				return ctx, err
+			}
+		}
+	}
 	go mem.LogMemStats(ctx, log.New())
 	go disk.UpdateDiskStats(ctx, log.New())
 	_, err := debug.SetupSimple(ctx, cliCtx, true /* rootLogger */)
@@ -151,8 +165,7 @@ var snapshotCommand = cli.Command{
 		{
 			Name: "ls",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				dirs := datadir.New(c.String(utils.DataDirFlag.Name))
-				return doLS(ctx, dirs)
+				return doLS(ctx, datadir.Open(c.String(utils.DataDirFlag.Name)))
 			},
 			Usage: "List all files with their words count",
 			Flags: joinFlags([]cli.Flag{
@@ -332,6 +345,8 @@ var snapshotCommand = cli.Command{
 				&keepLocalSnapshotsFlag,
 				&removeLocalFlag,
 				&allowMixedStateFlag,
+				&resetCaplinFlag,
+				&resetCaplinBlobsFlag,
 				&PreverifiedFlag,
 			},
 		},
@@ -442,13 +457,13 @@ var snapshotCommand = cli.Command{
 			Description: "run slow validation of files. use --check to run multiple/single",
 			Flags: joinFlags([]cli.Flag{
 				&utils.DataDirFlag,
-				&cli.StringFlag{Name: "check", Usage: fmt.Sprintf("comma separated list from: %s", integrity.AllChecks)},
+				&cli.StringFlag{Name: "check", Usage: fmt.Sprintf("comma separated list from: %s. CodeHashLatest detects stale or mismatched code entries. It cannot detect missing code.", integrity.AllChecks)},
 				&cli.StringFlag{Name: "skip-check", Usage: fmt.Sprintf("comma separated list from: %s, plus %s", integrity.FastChecks, integrity.TorrentPieces)},
 				&cli.BoolFlag{Name: "failFast", Value: true, Usage: "stop after the 1st problem, or WARN and keep checking (a torrent piece-hash mismatch still fails the run)"},
 				&cli.Uint64Flag{Name: "fromStep", Value: 0, Usage: "skip files before given step"},
 				&cli.StringFlag{Name: "file-integrity-cache", Usage: "path to integrity check cache file (disabled when TorrentPieces is skipped; speeds up repeated runs)"},
 				&cli.Int64Flag{Name: "seed", Usage: "random seed for sampling (auto-generated if not set)"},
-				&cli.Float64Flag{Name: "sample", Usage: "fraction of items to check via pseudo-random sampling (0.0-1.0); slow checks use 1/10000 of it", Value: 1.0},
+				&cli.Float64Flag{Name: "sample", Usage: "fraction of items to check (0, 1]. CodeHashLatest checks this fraction of current code entries. CodeHash, StorageOfAbsentAccount, CommitmentHistVal, StateRootVerifyByHistory and CaplinStateReplay use 1/10000 of it", Value: 1.0},
 				&cli.DurationFlag{Name: "integrity.budget", Value: 0, Usage: "total wall-clock budget for the run; the run fails if it ends before every check has finished. 0 (default) means no limit"},
 			}),
 		},
@@ -1664,6 +1679,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 	type genesisRoots struct {
 		block *common.Hash
 		state *common.Hash
+		time  *uint64
 	}
 	loadGenesisRoots := sync.OnceValues(func() (genesisRoots, error) {
 		if res.BeaconConfig == nil {
@@ -1681,11 +1697,17 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 				return genesisRoots{}, fmt.Errorf("compute caplin genesis block root: %w", rootErr)
 			}
 			rootHash := common.Hash(root)
-			return genesisRoots{block: &rootHash, state: &stateRootHash}, nil
+			return genesisRoots{block: &rootHash, state: &stateRootHash, time: new(genesisState.GenesisTime())}, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return genesisRoots{}, fmt.Errorf("read caplin genesis state: %w", err)
 		}
 		return genesisRoots{}, nil
+	})
+	loadCaplinFloors := sync.OnceValues(func() (caplinIntegrityFloors, error) {
+		return readCaplinIntegrityFloors(dirs, res.BeaconConfig, func() (*uint64, error) {
+			roots, err := loadGenesisRoots()
+			return roots.time, err
+		}, blobsFromSlot, logger)
 	})
 
 	runCheck := func(ctx context.Context, chk integrity.Check) error {
@@ -1713,13 +1735,21 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		case integrity.CaplinStateRoots:
 			return integrity.CheckCaplinStateRoots(ctx, dirs, failFast, logger)
 		case integrity.CaplinBlobSidecars:
-			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, blobsFromSlot, failFast, cache, logger)
+			floors, err := loadCaplinFloors()
+			if err != nil {
+				return err
+			}
+			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, floors.blobs, floors.blobArchive, failFast, cache, logger)
 		case integrity.CaplinBlocks:
+			floors, err := loadCaplinFloors()
+			if err != nil {
+				return err
+			}
 			roots, err := loadGenesisRoots()
 			if err != nil {
 				return err
 			}
-			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, failFast, logger)
+			return integrity.CheckCaplinBlocks(ctx, res.CaplinSnaps, res.BeaconConfig, roots.block, floors.blocksFromZero, failFast, logger)
 		case integrity.CaplinState:
 			roots, err := loadGenesisRoots()
 			if err != nil {
@@ -1738,9 +1768,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		case integrity.CommitmentRoot:
 			return integrity.CheckCommitmentRoot(ctx, db, blockReader, failFast, logger)
 		case integrity.CommitmentKvi:
-			scCopy := sc
-			scCopy.SampleRatio = 0 // Sudeep will try to speedup it different way: by use `cache`
-			return integrity.CheckCommitmentKvi(ctx, scCopy, db, cache, failFast, logger)
+			return integrity.CheckCommitmentKvi(ctx, sc, db, cache, failFast, logger)
 		case integrity.CommitmentKvDeref:
 			return integrity.CheckCommitmentKvDeref(ctx, db, cache, failFast, logger)
 		case integrity.CommitmentHistVal:
@@ -1763,6 +1791,8 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 			return integrity.CheckCommitmentHistAtBlkRange(ctx, scCopy, db, blockReader, 1, to+1, logger)
 		case integrity.StateVerify:
 			return integrity.CheckStateVerify(ctx, db, failFast, fromStep, logger)
+		case integrity.CodeHashLatest:
+			return integrity.CheckCodeHashLatest(ctx, sc, db, failFast, logger)
 		case integrity.CodeHash:
 			scCopy := sc
 			scCopy.SampleRatio /= 10_000 // it's very slow check
@@ -2838,15 +2868,17 @@ func doDiff(ctx context.Context, cliCtx *cli.Command) error {
 	i := 0
 	srcG, dstG := src.MakeGetter(), dst.MakeGetter()
 	var srcBuf, dstBuf []byte
-	for srcG.HasNext() {
+	for srcG.HasNext() && dstG.HasNext() {
 		i++
 		srcBuf, _ = srcG.Next(srcBuf[:0])
 		dstBuf, _ = dstG.Next(dstBuf[:0])
 
 		if !bytes.Equal(srcBuf, dstBuf) {
-			log.Error(fmt.Sprintf("found difference: %d, %x, %x\n", i, srcBuf, dstBuf))
-			return nil
+			return fmt.Errorf("segments differ at word %d: src=%x dst=%x", i, srcBuf, dstBuf)
 		}
+	}
+	if srcG.HasNext() || dstG.HasNext() {
+		return fmt.Errorf("segment lengths differ at word %d", i+1)
 	}
 	return nil
 }

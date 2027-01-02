@@ -17,6 +17,7 @@
 package state
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -31,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
@@ -178,6 +181,57 @@ func TestCheckSnapshotsCompatibilityV3RecordsRequiresFlag(t *testing.T) {
 	require.ErrorContains(t, CheckSnapshotsCompatibility(dirs), "run erigon with --experimental.commitment-v3 (other tools: ERIGON_COMMITMENT_V3=true), or roll back an interrupted conversion with `integration commitment convert --restore`")
 }
 
+func TestOpenFolderReportsLateCommitmentFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v3   bool
+		hint string
+	}{
+		{"v2.0-commitment.0-1.kv", true, "--experimental.commitment-v3=false"},
+		{"v2.0-commitment.0-1.v", true, "--experimental.commitment-v3=false"},
+		{"v3.0-commitment.0-1.kv", false, "requires commitment v3"},
+		{"v3.0-commitment.0-1.v", false, "requires commitment v3"},
+		{"v4.0-commitment.0-1.kv", true, "upgrade Erigon"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			dirs := datadir.New(t.TempDir())
+			agg, err := NewTest(dirs).SanityOldNaming().Open(t.Context())
+			require.NoError(t, err)
+			defer agg.Close()
+			folder := dirs.SnapDomain
+			if filepath.Ext(tc.name) == ".v" {
+				folder = dirs.SnapHistory
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(folder, tc.name), nil, 0o644))
+			err = agg.OpenFolder(nil)
+			require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+			require.ErrorContains(t, err, tc.name)
+			require.ErrorContains(t, err, tc.hint)
+		})
+	}
+}
+
+func TestReloadFilesDropsClosedFilesOnVersionError(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testAggregatorWithStateFilesOnly(t)
+	require.NotEmpty(t, agg.Files())
+	path := filepath.Join(agg.Dirs().SnapDomain, "v9.0-commitment.0-1.kv")
+	require.NoError(t, os.WriteFile(path, nil, 0o644))
+	err := agg.ReloadFiles()
+	require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		at := agg.BeginFilesRo()
+		defer at.Close()
+		_, _, _, err := at.GetLatest(kv.AccountsDomain, make([]byte, 20), tx, kv.GetLatestOptions{})
+		require.Empty(t, at.Files(kv.AccountsDomain))
+		return err
+	}))
+	require.NoError(t, dir.RemoveFile(path))
+	require.NoError(t, agg.ReloadFiles())
+	require.NotEmpty(t, agg.Files())
+}
+
 func TestOpenRefusesMixedCommitmentVersions(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
@@ -306,4 +360,45 @@ func TestCheckChaindataTrie(t *testing.T) {
 			require.EqualError(t, err, strings.ReplaceAll(tc.wantErr, "{db}", dbPath))
 		})
 	}
+}
+
+// childTrackingCtx records that a context derived from it was released.
+type childTrackingCtx struct {
+	context.Context
+	done     chan struct{}
+	released bool
+}
+
+func (c *childTrackingCtx) Done() <-chan struct{} { return c.done }
+
+func (c *childTrackingCtx) AfterFunc(func()) func() bool {
+	return func() bool {
+		c.released = true
+		return true
+	}
+}
+
+func TestOpenErrorClosesHalfBuiltAggregator(t *testing.T) {
+	t.Parallel()
+	ctx := &childTrackingCtx{Context: context.Background(), done: make(chan struct{})}
+	agg, err := New(datadir.New(t.TempDir())).Logger(log.New()).GenSaltIfNeed(true).StepSize(0).Open(ctx)
+	require.ErrorContains(t, err, "stepSize is 0")
+	require.Nil(t, agg)
+	require.True(t, ctx.released)
+}
+
+func TestCloseHalfConfiguredAggregator(t *testing.T) {
+	t.Parallel()
+	dirs := datadir.New(t.TempDir())
+	a, err := newAggregator(t.Context(), dirs, log.New())
+	require.NoError(t, err)
+	a.stepSize.Store(10)
+	a.stepsInFrozenFile.Store(1)
+	salt, err := getStateIndicesSalt(dirs, true, true, log.New())
+	require.NoError(t, err)
+	a.savedSalt = salt
+	require.NoError(t, a.RegisterII(statecfg.Schema.TracesFromIdx, salt, dirs, log.New()))
+	require.ErrorContains(t, a.ConfigureDomains(), "already registered")
+	require.NotNil(t, a.d[kv.AccountsDomain])
+	a.Close()
 }

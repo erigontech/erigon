@@ -275,17 +275,30 @@ func TestTargetBeaconCommitteeRejectsTargetOutsideFinalizedChain(t *testing.T) {
 	graph := fixture.forkGraph(false)
 	graph.states[fixture.targetRoot] = fixture.targetState
 	store := newAttestationTestStore(t, fixture.cfg, fixture.headState, fixture.headRoot, fixture.attestationSlot, graph)
-	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: fixture.targetEpoch - 1, Root: common.Hash{0xff}})
+	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: fixture.targetEpoch - 1, Root: fixture.targetDependentRoot})
 
-	_, _, err := store.TargetBeaconCommittee(
-		solid.Checkpoint{Epoch: fixture.targetEpoch, Root: fixture.targetRoot},
-		fixture.attestationSlot,
-		fixture.committeeIndex,
-		nil,
-	)
-	require.Error(t, err)
+	target := solid.Checkpoint{Epoch: fixture.targetEpoch, Root: fixture.targetRoot}
+	_, err := store.CachedTargetCommittees(target)
+	require.NoError(t, err)
+	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, func() bool {
+		store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: fixture.targetEpoch - 1, Root: common.Hash{0xff}})
+		return true
+	})
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
+	_, err = store.CachedTargetCommittees(target)
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
+	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, func() bool {
+		t.Error("a refused target must not use the build claim")
+		return true
+	})
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 	require.Empty(t, graph.stateRoots())
 	require.Empty(t, store.targetStateBuilds)
+
+	_, err = store.getCheckpointState(target)
+	require.NoError(t, err)
+	_, err = store.CachedTargetCommittees(target)
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 
 	t.Run("target is finalized root", func(t *testing.T) {
 		graph := fixture.forkGraph(false)
@@ -340,9 +353,6 @@ func TestTargetBeaconCommitteeLimitsUncachedBuilds(t *testing.T) {
 	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 	require.Empty(t, graph.stateRoots())
 	require.Len(t, store.targetStateBuilds, maxConcurrentTargetCommitteeBuilds)
-	headerCalls, blockCalls := graph.forkGraphCalls()
-	require.Equal(t, 1, headerCalls)
-	require.Zero(t, blockCalls)
 
 	setBuildsInFlight(maxConcurrentTargetCommitteeBuilds - 1)
 	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
@@ -381,11 +391,19 @@ func TestTargetBeaconCommitteeClaimsOnlyUncachedBuilds(t *testing.T) {
 	_, _, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(false))
 	require.Error(t, err)
 	require.Empty(t, graph.stateRoots())
+	cached, err := store.CachedTargetCommittees(target)
+	require.NoError(t, err)
+	require.Nil(t, cached)
 
 	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(true))
 	require.NoError(t, err)
-	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(false))
+	committee, committeesPerSlot, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(false))
 	require.NoError(t, err)
+	cached, err = store.CachedTargetCommittees(target)
+	require.NoError(t, err)
+	cachedCommittee, cachedCommitteesPerSlot := cached(fixture.attestationSlot, fixture.committeeIndex)
+	require.Equal(t, committee, cachedCommittee)
+	require.Equal(t, committeesPerSlot, cachedCommitteesPerSlot)
 	require.Equal(t, []common.Hash{fixture.targetRoot}, graph.stateRoots())
 	require.Equal(t, 2, claims)
 }

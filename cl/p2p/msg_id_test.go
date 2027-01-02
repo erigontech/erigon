@@ -17,8 +17,10 @@
 package p2p
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -29,6 +31,8 @@ import (
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/pool"
+	"github.com/erigontech/erigon/common/race"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -103,4 +107,73 @@ func TestMsgIDUsesInvalidDomainAbovePayloadBounds(t *testing.T) {
 	}
 	msg = &pubsubpb.Message{Data: inefficient, Topic: &blockTopic}
 	require.Equal(t, expectedID(n.MessageDomainInvalidSnappy, blockTopic, inefficient), s.msgId(msg), "data above max_compressed_len")
+}
+
+func TestMsgIDAllocatesOnlyTheID(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_attestation_1/ssz_snappy"
+	msg := &pubsubpb.Message{Data: snappy.Encode(nil, make([]byte, 300)), Topic: &topic}
+	// The returned string is the only allocation a warm call needs. AllocsPerRun rounds the average down,
+	// so a rare sync.Pool miss fits; the race detector drops pool puts at random and needs more room.
+	limit := 1.0
+	if race.Enabled {
+		limit = 4
+	}
+	allocs := testing.AllocsPerRun(100, func() { MsgID(msg, &clparams.MainnetBeaconConfig, &n) })
+	require.LessOrEqual(t, allocs, limit)
+}
+
+func TestMsgIDOfAMessageWithoutTopic(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	data := snappy.Encode(nil, []byte("valid"))
+	empty := ""
+	withEmptyTopic := MsgID(&pubsubpb.Message{Data: data, Topic: &empty}, &clparams.MainnetBeaconConfig, &n)
+	require.Equal(t, withEmptyTopic, MsgID(&pubsubpb.Message{Data: data}, &clparams.MainnetBeaconConfig, &n))
+}
+
+func TestMsgIDKeepsTheOldBufferWhenThePreimageGrowsAboveThePoolLimit(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_block/ssz_snappy"
+	payload := make([]byte, pool.MaxBufferCap+1)
+	corrupt := append(binary.AppendUvarint(nil, pool.MaxBufferCap+1), 0xff, 0xff)
+	for name, tc := range map[string]struct {
+		domain       [4]byte
+		data, hashed []byte
+	}{
+		"valid":   {n.MessageDomainValidSnappy, snappy.Encode(nil, payload), payload},
+		"corrupt": {n.MessageDomainInvalidSnappy, corrupt, corrupt},
+	} {
+		t.Run(name, func(t *testing.T) {
+			array := make([]byte, 1024)
+			buf := bytes.NewBuffer(array[:0])
+			id := msgID(buf, &pubsubpb.Message{Data: tc.data, Topic: &topic}, &clparams.MainnetBeaconConfig, &n)
+			want := crypto.Sha256(tc.domain[:], utils.Uint64ToLE(uint64(len(topic))), []byte(topic), tc.hashed)
+			require.Equal(t, string(want[:20]), id)
+			require.Equal(t, 1024, buf.Cap())
+			require.Same(t, &array[0], &buf.AvailableBuffer()[:1][0])
+		})
+	}
+}
+
+func TestMsgIDKeepsAPreimageOfExactlyThePoolLimit(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_block/ssz_snappy"
+	payload := make([]byte, pool.MaxBufferCap-len(n.MessageDomainValidSnappy)-8-len(topic))
+	buf := bytes.NewBuffer(make([]byte, 0, 1024))
+	msgID(buf, &pubsubpb.Message{Data: snappy.Encode(nil, payload), Topic: &topic}, &clparams.MainnetBeaconConfig, &n)
+	require.Equal(t, pool.MaxBufferCap, buf.Cap())
+}
+
+func TestMsgIDInvalidSnappyDoesNotCopyData(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_block/ssz_snappy"
+	msg := &pubsubpb.Message{Data: bytes.Repeat([]byte{0xff}, 4<<20), Topic: &topic}
+	MsgID(msg, &clparams.MainnetBeaconConfig, &n)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range 10 {
+		MsgID(msg, &clparams.MainnetBeaconConfig, &n)
+	}
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(msg.Data)))
 }

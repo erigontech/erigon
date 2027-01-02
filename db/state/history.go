@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -1508,6 +1509,7 @@ func (ht *HistoryRoTx) HistoryRange(fromTxNum, toTxNum int, asc order.By, limit 
 	}
 	itOnDB, err := ht.iterateChangedRecent(fromTxNum, toTxNum, asc, limit, roTx)
 	if err != nil {
+		itOnFiles.Close()
 		return nil, err
 	}
 	return stream.UnionKV(itOnFiles, itOnDB, limit), nil
@@ -1529,6 +1531,7 @@ func (ht *HistoryRoTx) HistoryKeyTxNumRange(fromTxNum, toTxNum int, asc order.By
 	}
 	itOnDB, err := ht.iterateKeyTxNumRecent(dbFrom, toTxNum, asc, limit, roTx)
 	if err != nil {
+		itOnFiles.Close()
 		return nil, err
 	}
 	return stream.MultisetKU64(itOnFiles, itOnDB, limit), nil
@@ -1546,7 +1549,8 @@ func (ht *HistoryRoTx) HistoryDump(fromTxNum, toTxNum int, keyToDump *[]byte, du
 		return nil
 	}
 
-	var histKeyBuf, pageBuf []byte
+	var histKeyBuf []byte
+	var page seg.Page
 
 	for _, item := range ht.iit.files {
 		if fromTxNum >= 0 && item.endTxNum <= uint64(fromTxNum) {
@@ -1561,14 +1565,29 @@ func (ht *HistoryRoTx) HistoryDump(fromTxNum, toTxNum int, keyToDump *[]byte, du
 			return fmt.Errorf("HistoryDump: no .v file paired with %s", item.src.decompressor.FileName())
 		}
 
+		var offset, keyOrdinal uint64
+		indexed := keyToDump != nil && item.src.index != nil && item.src.index.Enums()
+		if indexed {
+			idx := item.src.index.Reader()
+			offset, keyOrdinal, ok = idx.TwoLayerLookupByHashWithOrdinal(idx.Sum(*keyToDump))
+			if !ok {
+				continue
+			}
+		}
+		paged := ht.h.valuesPerPage(viFile.src.decompressor) > 1
+		reader := ht.statelessGetter(viFile.i)
+		pageOffset := uint64(math.MaxUint64)
 		efGetter := ht.iit.dataReader(item.src.decompressor)
-		efGetter.Reset(0)
+		efGetter.Reset(offset)
 
-		for keyOrdinal := uint64(0); efGetter.HasNext(); keyOrdinal++ {
+		for ; efGetter.HasNext(); keyOrdinal++ {
 			key, _ := efGetter.Next(nil)
 			val, _ := efGetter.Next(nil) // encoded EF sequence
 
 			if keyToDump != nil && !bytes.Equal(key, *keyToDump) {
+				if indexed {
+					break
+				}
 				continue
 			}
 
@@ -1583,25 +1602,27 @@ func (ht *HistoryRoTx) HistoryDump(fromTxNum, toTxNum int, keyToDump *[]byte, du
 					return fmt.Errorf("HistoryDump: failed to resolve offset in %s for key [%x]", viFile.Fullpath(), key)
 				}
 
-				compressedPageValuesCount := viFile.src.decompressor.CompressedPageValuesCount()
-
-				if viFile.src.decompressor.CompressionFormatVersion() == seg.FileCompressionFormatV0 {
-					compressedPageValuesCount = ht.h.HistoryValuesOnCompressedPage
-				}
-
-				vReader := ht.statelessGetter(viFile.i)
-				vReader.Reset(vOffset)
-
-				val, _ := vReader.Next(nil)
-
-				if compressedPageValuesCount > 1 {
+				var val []byte
+				if !paged {
+					reader.Reset(vOffset)
+					val, _ = reader.Next(nil)
+				} else {
+					if vOffset != pageOffset {
+						reader.Reset(vOffset)
+						raw, _ := reader.Next(nil)
+						page.Reset(raw, true)
+						pageOffset = vOffset
+					}
 					histKeyBuf = historyKey(txNum, key, histKeyBuf)
-					val, pageBuf = seg.GetFromPage(histKeyBuf, val, pageBuf, true)
+					val, _ = page.Get(histKeyBuf)
 				}
 
-				if err := dumpTo(key, txNum, val); err != nil {
+				if err := dumpTo(key, txNum, slices.Clip(val)); err != nil {
 					return err
 				}
+			}
+			if indexed {
+				break
 			}
 		}
 	}
@@ -1673,8 +1694,12 @@ func (ht *HistoryRoTx) IdxRange(key []byte, startTxNum, endTxNum int, asc order.
 	if err != nil {
 		return nil, err
 	}
+	if limit == 0 {
+		return frozenIt, nil
+	}
 	recentIt, err := ht.idxRangeOnDB(key, startTxNum, endTxNum, asc, limit, roTx)
 	if err != nil {
+		frozenIt.Close()
 		return nil, err
 	}
 	return stream.Union(frozenIt, recentIt, asc, limit), nil

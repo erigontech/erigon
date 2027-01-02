@@ -44,7 +44,7 @@ type BlobStorage interface {
 	BlobSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, idx uint64) (bool, error)
 	WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error // Used for P2P networking
 	KzgCommitmentsCount(ctx context.Context, blockRoot common.Hash) (uint32, error)
-	PruneBelow(slot uint64) error
+	PruneBelow(ctx context.Context, slot uint64) error
 	KeepHistory(ctx context.Context, floor, window uint64) (end uint64, err error)
 	ForgetHistory(ctx context.Context) error
 }
@@ -57,7 +57,7 @@ type BlobStore struct {
 	historyRead atomic.Bool
 }
 
-func NewBlobStore(db kv.RwDB, fs afero.Fs) BlobStorage {
+func NewBlobStore(db kv.RwDB, fs afero.Fs) *BlobStore {
 	bs := &BlobStore{db: db}
 	bs.bucketStore.init(fs)
 	bs.dropRows = deleteRootRows(db, kv.BlockRootToKzgCommitments)
@@ -98,6 +98,9 @@ func (bs *BlobStore) WriteBlobSidecars(ctx context.Context, blockRoot common.Has
 		defer bs.finishWrite()
 		err := func() error {
 			defer lock.Unlock()
+			if bs.closed {
+				return io.ErrClosedPipe
+			}
 			for _, blobSidecar := range blobSidecars {
 				if _, err := bs.writeAdmitted(blobSidecar.SignedBlockHeader.Header.Slot, blockRoot, blobSidecar.Index, blobSidecar); err != nil {
 					return err
@@ -108,19 +111,19 @@ func (bs *BlobStore) WriteBlobSidecars(ctx context.Context, blockRoot common.Has
 		if err != nil {
 			return err
 		}
+	} else {
+		bs.pruneMutex.RLock()
+		defer bs.pruneMutex.RUnlock()
+		if bs.closed {
+			return io.ErrClosedPipe
+		}
 	}
 	val := make([]byte, 4)
 	binary.LittleEndian.PutUint32(val, uint32(len(blobSidecars)))
-	tx, err := bs.db.BeginRw(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	// Wait for the blob to be written on disk and then write the index on mdbx
-	if err := tx.Put(kv.BlockRootToKzgCommitments, blockRoot[:], val); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return bs.db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.BlockRootToKzgCommitments, blockRoot[:], val)
+	})
 }
 
 // ReadBlobSidecars reads the sidecars from the database. it assumes that all blobSidecars are for the same blockRoot and we have all of them.
@@ -159,14 +162,18 @@ func (bs *BlobStore) ReadBlobSidecars(ctx context.Context, slot uint64, blockRoo
 	return blobSidecars, true, nil
 }
 
-func (bs *BlobStore) PruneBelow(slot uint64) error {
-	return bs.pruneBetween(bs.keepBelow.Load(), slot)
+func (bs *BlobStore) PruneBelow(ctx context.Context, slot uint64) error {
+	return bs.pruneBetween(ctx, bs.keepBelow.Load(), slot)
 }
 
 func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uint64, error) {
 	if bs.historyRead.Load() {
 		return 0, nil
 	}
+	if err := bs.startMaintenance(); err != nil {
+		return 0, err
+	}
+	defer bs.maintenance.Done()
 	buckets, err := bs.buckets()
 	if err != nil {
 		return 0, err
@@ -198,6 +205,10 @@ func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uin
 }
 
 func (bs *BlobStore) ForgetHistory(ctx context.Context) error {
+	if err := bs.startMaintenance(); err != nil {
+		return err
+	}
+	defer bs.maintenance.Done()
 	return bs.db.Update(ctx, func(tx kv.RwTx) error {
 		return tx.Delete(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
 	})
@@ -246,6 +257,10 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 	lock := bs.forSlot(slot)
 	lock.Lock()
 	defer lock.Unlock()
+	if err := bs.startMaintenance(); err != nil {
+		return err
+	}
+	defer bs.maintenance.Done()
 
 	tx, err := bs.db.BeginRw(ctx)
 	if err != nil {
@@ -281,7 +296,7 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 }
 
 // BlobsStored reports whether the store holds every sidecar of a block. The count row alone is
-// not enough: pruning deletes the sidecar files and keeps the row.
+// not enough: an operator can delete bucket folders by hand, which keeps the row.
 func BlobsStored(ctx context.Context, storage BlobStorage, slot uint64, root common.Hash, commitments int) (bool, error) {
 	count, err := storage.KzgCommitmentsCount(ctx, root)
 	if err != nil || count != uint32(commitments) {

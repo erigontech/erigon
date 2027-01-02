@@ -151,10 +151,14 @@ func syncBySmallSteps(db kv.TemporalRwDB, builderConfig buildercfg.BuilderConfig
 	defer tx.Rollback()
 
 	sd, err := execctx.NewSharedDomains(ctx, tx, logger1)
+	defer func() { // closes whichever SD is current after the commit loop swaps it
+		if sd != nil {
+			sd.Close()
+		}
+	}()
 	if err != nil {
 		return err
 	}
-	defer func() { sd.Close() }() // closes whichever SD is current after the commit loop swaps it
 
 	var batchSize datasize.ByteSize
 	must(batchSize.UnmarshalText([]byte(batchSizeStr)))

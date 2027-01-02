@@ -122,8 +122,8 @@ func testTwoOperandOp(t *testing.T, tests []TwoOperandTestcase, opFn executionFu
 		x := *uint256.NewInt(0).SetBytes(common.Hex2Bytes(test.X))
 		y := *uint256.NewInt(0).SetBytes(common.Hex2Bytes(test.Y))
 		expected := new(uint256.Int).SetBytes(common.Hex2Bytes(test.Expected))
-		callContext.Stack.push(x)
-		callContext.Stack.push(y)
+		callContext.Stack.push(&x)
+		callContext.Stack.push(&y)
 		opFn(pc, evm, callContext)
 		if callContext.Stack.top != 1 {
 			t.Errorf("Expected one item on stack after %v, got %d: ", name, callContext.Stack.top)
@@ -241,9 +241,9 @@ func TestAddMod(t *testing.T) {
 		y := *new(uint256.Int).SetBytes(common.Hex2Bytes(test.y))
 		z := *new(uint256.Int).SetBytes(common.Hex2Bytes(test.z))
 		expected := new(uint256.Int).SetBytes(common.Hex2Bytes(test.expected))
-		callContext.Stack.push(z)
-		callContext.Stack.push(y)
-		callContext.Stack.push(x)
+		callContext.Stack.push(&z)
+		callContext.Stack.push(&y)
+		callContext.Stack.push(&x)
 		opAddmod(pc, evm, callContext)
 		actual := callContext.Stack.popCopy()
 		if actual.Cmp(expected) != 0 {
@@ -265,18 +265,18 @@ func TestMulModAcrossModuli(t *testing.T) {
 	y := hex("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
 	for i, m := range []*big.Int{m1, m1, m2, m1, m3, m2} {
 		want := new(big.Int).Mod(new(big.Int).Mul(x, y), m)
-		callContext.Stack.push(*uint256.MustFromBig(m))
-		callContext.Stack.push(*uint256.MustFromBig(y))
-		callContext.Stack.push(*uint256.MustFromBig(x))
+		callContext.Stack.push(uint256.MustFromBig(m))
+		callContext.Stack.push(uint256.MustFromBig(y))
+		callContext.Stack.push(uint256.MustFromBig(x))
 		opMulmod(0, evm, callContext)
 		got := callContext.Stack.popCopy()
 		require.Zero(t, want.Cmp(got.ToBig()), "call %d", i)
 	}
 
 	cached := callContext.mulmodModulus
-	callContext.Stack.push(*uint256.MustFromBig(m1))
-	callContext.Stack.push(*uint256.MustFromBig(y))
-	callContext.Stack.push(uint256.Int{})
+	callContext.Stack.push(uint256.MustFromBig(m1))
+	callContext.Stack.push(uint256.MustFromBig(y))
+	callContext.Stack.push(new(uint256.Int))
 	opMulmod(0, evm, callContext)
 	got := callContext.Stack.popCopy()
 	require.True(t, got.IsZero())
@@ -294,8 +294,8 @@ func TestMulModAcrossModuli(t *testing.T) {
 // 	for i, param := range args {
 // 		x := new(uint256.Int).SetBytes(common.Hex2Bytes(param.x))
 // 		y := new(uint256.Int).SetBytes(common.Hex2Bytes(param.y))
-// 		stack.push(x)
-// 		stack.push(y)
+// 		stack.push(&x)
+// 		stack.push(&y)
 // 		opFn(&pc, evm, &callCtx{nil, stack, nil})
 // 		actual := stack.pop()
 // 		result[i] = TwoOperandTestcase{param.x, param.y, fmt.Sprintf("%064x", actual)}
@@ -366,14 +366,14 @@ func TestOpMstore(t *testing.T) {
 	callContext.Memory.Resize(64)
 	pc := uint64(0)
 	v := "abcdef00000000000000abba000000000deaf000000c0de00100000000133700"
-	callContext.Stack.push(*new(uint256.Int).SetBytes(common.Hex2Bytes(v)))
-	callContext.Stack.push(uint256.Int{})
+	callContext.Stack.push(new(uint256.Int).SetBytes(common.Hex2Bytes(v)))
+	callContext.Stack.push(new(uint256.Int))
 	opMstore(pc, evm, callContext)
 	if got := common.Bytes2Hex(callContext.Memory.GetCopy(0, 32)); got != v {
 		t.Fatalf("Mstore fail, got %v, expected %v", got, v)
 	}
-	callContext.Stack.push(*new(uint256.Int).SetOne())
-	callContext.Stack.push(uint256.Int{})
+	callContext.Stack.push(new(uint256.Int).SetOne())
+	callContext.Stack.push(new(uint256.Int))
 	opMstore(pc, evm, callContext)
 	if common.Bytes2Hex(callContext.Memory.GetCopy(0, 32)) != "0000000000000000000000000000000000000000000000000000000000000001" {
 		t.Fatalf("Mstore failed to overwrite previous value")
@@ -391,12 +391,12 @@ func TestStaticCallTraceReadsStackTop(t *testing.T) {
 	wantAddr := common.HexToAddress("0x1122334455667788990011223344556677889900")
 
 	// STATICCALL operands, top-down: gas, addr, inOffset, inSize, retOffset, retSize
-	callContext.Stack.push(uint256.Int{})                           // retSize
-	callContext.Stack.push(uint256.Int{})                           // retOffset
-	callContext.Stack.push(*uint256.NewInt(4))                      // inSize
-	callContext.Stack.push(uint256.Int{})                           // inOffset
-	callContext.Stack.push(*new(uint256.Int).SetBytes(wantAddr[:])) // addr
-	callContext.Stack.push(*uint256.NewInt(21000))                  // gas
+	callContext.Stack.push(new(uint256.Int))                       // retSize
+	callContext.Stack.push(new(uint256.Int))                       // retOffset
+	callContext.Stack.push(uint256.NewInt(4))                      // inSize
+	callContext.Stack.push(new(uint256.Int))                       // inOffset
+	callContext.Stack.push(new(uint256.Int).SetBytes(wantAddr[:])) // addr
+	callContext.Stack.push(uint256.NewInt(21000))                  // gas
 
 	got := stStaticCall(0, callContext)
 	wantHex := fmt.Sprintf("%x", wantAddr)
@@ -414,10 +414,10 @@ func TestCreate2TraceWiring(t *testing.T) {
 	callContext.Memory.Set(0, 4, []byte{0xde, 0xad, 0xbe, 0xef})
 
 	// CREATE2 operands, top-down: endowment, offset, size, salt
-	callContext.Stack.push(*uint256.NewInt(0xcafe)) // salt
-	callContext.Stack.push(*uint256.NewInt(4))      // size
-	callContext.Stack.push(uint256.Int{})           // offset
-	callContext.Stack.push(*uint256.NewInt(7))      // endowment
+	callContext.Stack.push(uint256.NewInt(0xcafe)) // salt
+	callContext.Stack.push(uint256.NewInt(4))      // size
+	callContext.Stack.push(new(uint256.Int))       // offset
+	callContext.Stack.push(uint256.NewInt(7))      // endowment
 
 	got := jt[CREATE2].string(0, callContext)
 	if !strings.HasPrefix(got, "CREATE2 ") {
@@ -442,10 +442,10 @@ func TestCreate2InitCodeAllocations(t *testing.T) {
 			scope.Memory.store = scope.Memory.store[:memorySize]
 			scope.Memory.lastGasCost = 0
 			scope.Stack.Reset()
-			scope.Stack.push(uint256.Int{})
-			scope.Stack.push(*uint256.NewInt(initCodeSize))
-			scope.Stack.push(uint256.Int{})
-			scope.Stack.push(uint256.Int{})
+			scope.Stack.push(new(uint256.Int))
+			scope.Stack.push(uint256.NewInt(initCodeSize))
+			scope.Stack.push(new(uint256.Int))
+			scope.Stack.push(new(uint256.Int))
 			if _, err := gasCreate2Eip3860(evm, scope, scope.Gas(), 64); err != nil {
 				t.Fatal(err)
 			}
@@ -467,8 +467,8 @@ func TestStackPopHelpers(t *testing.T) {
 	st := &Stack{data: new([stackLimit]uint256.Int)}
 
 	// pop2Uint64 returns the low 64 bits of (top, next) and shrinks by two.
-	st.push(*uint256.NewInt(0xAAAA)) // next
-	st.push(*uint256.NewInt(0xBBBB)) // top
+	st.push(uint256.NewInt(0xAAAA)) // next
+	st.push(uint256.NewInt(0xBBBB)) // top
 	if x, y := st.pop2Uint64(); x != 0xBBBB || y != 0xAAAA {
 		t.Fatalf("pop2Uint64 = (%#x, %#x), want (0xbbbb, 0xaaaa)", x, y)
 	}
@@ -478,8 +478,8 @@ func TestStackPopHelpers(t *testing.T) {
 
 	// popRef returns a pointer to the just-popped slot, shrinks by one, and the
 	// pointed-to value stays valid until the next push reuses that slot.
-	st.push(*uint256.NewInt(1)) // stays below
-	st.push(*uint256.NewInt(2)) // popped by popRef
+	st.push(uint256.NewInt(1)) // stays below
+	st.push(uint256.NewInt(2)) // popped by popRef
 	ref := st.pop()
 	if st.len() != 1 {
 		t.Fatalf("popRef len = %d, want 1", st.len())
@@ -493,7 +493,7 @@ func TestStackPopHelpers(t *testing.T) {
 	if ref.Uint64() != 2 {
 		t.Fatalf("popRef pointer invalidated before push: got %d, want 2", ref.Uint64())
 	}
-	st.push(*uint256.NewInt(9))
+	st.push(uint256.NewInt(9))
 	if ref.Uint64() != 9 {
 		t.Fatalf("push did not reuse popRef slot: ref = %d, want 9", ref.Uint64())
 	}
@@ -501,9 +501,9 @@ func TestStackPopHelpers(t *testing.T) {
 	// popRef2Peek1 returns (top, next, third), shrinks by two, and leaves the
 	// third slot as the new top so the result can be built in place.
 	st.Reset()
-	st.push(*uint256.NewInt(3)) // third: stays as new top
-	st.push(*uint256.NewInt(2)) // next
-	st.push(*uint256.NewInt(1)) // top
+	st.push(uint256.NewInt(3)) // third: stays as new top
+	st.push(uint256.NewInt(2)) // next
+	st.push(uint256.NewInt(1)) // top
 	x, y, z := st.pop2Peek1()
 	if x.Uint64() != 1 || y.Uint64() != 2 || z.Uint64() != 3 {
 		t.Fatalf("popRef2Peek1 = (%d, %d, %d), want (1, 2, 3)", x.Uint64(), y.Uint64(), z.Uint64())
@@ -517,8 +517,8 @@ func TestStackPopHelpers(t *testing.T) {
 
 	// dup takes a depth below the top: dup(0) duplicates the top item.
 	st.Reset()
-	st.push(*uint256.NewInt(7)) // depth 1
-	st.push(*uint256.NewInt(8)) // depth 0
+	st.push(uint256.NewInt(7)) // depth 1
+	st.push(uint256.NewInt(8)) // depth 0
 	st.dup(1)
 	if st.len() != 3 || st.peek().Uint64() != 7 {
 		t.Fatalf("dup(1) = (len %d, top %d), want (3, 7)", st.len(), st.peek().Uint64())
@@ -539,16 +539,16 @@ func TestOpTstore(t *testing.T) {
 
 	pc := uint64(0)
 	// push the value to the stack
-	callContext.Stack.push(*new(uint256.Int).SetBytes(value))
+	callContext.Stack.push(new(uint256.Int).SetBytes(value))
 	// push the location to the stack
-	callContext.Stack.push(uint256.Int{})
+	callContext.Stack.push(new(uint256.Int))
 	opTstore(pc, evm, callContext)
 	// there should be no elements on the stack after TSTORE
 	if callContext.Stack.len() != 0 {
 		t.Fatal("stack wrong size")
 	}
 	// push the location to the stack
-	callContext.Stack.push(uint256.Int{})
+	callContext.Stack.push(new(uint256.Int))
 	opTload(pc, evm, callContext)
 	// there should be one element on the stack after TLOAD
 	if callContext.Stack.len() != 1 {
@@ -731,9 +731,9 @@ func TestOpMCopy(t *testing.T) {
 		src, _ := uint256.FromHex(tc.src)
 		dst, _ := uint256.FromHex(tc.dst)
 
-		callContext.Stack.push(*len)
-		callContext.Stack.push(*src)
-		callContext.Stack.push(*dst)
+		callContext.Stack.push(len)
+		callContext.Stack.push(src)
+		callContext.Stack.push(dst)
 		wantErr := (tc.wantGas == 0)
 		// Calc mem expansion
 		var memorySize uint64
@@ -800,7 +800,7 @@ func TestOpCLZ(t *testing.T) {
 				val.SetFromHex(tc.inputHex)
 			}
 
-			callContext.Stack.push(*val)
+			callContext.Stack.push(val)
 			opCLZ(pc, evm, callContext)
 
 			if gotLen := callContext.Stack.len(); gotLen != 1 {
@@ -832,8 +832,8 @@ func TestOpDifficulty(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			evm := NewEVM(tc.blockCtx, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
 			callContext := withTestStack(&CallContext{})
-			callContext.Stack.push(*uint256.NewInt(1))
-			callContext.Stack.push(*uint256.MustFromHex("0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
+			callContext.Stack.push(uint256.NewInt(1))
+			callContext.Stack.push(uint256.MustFromHex("0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
 			callContext.Stack.pop()
 			pc, res, err := opDifficulty(42, evm, callContext)
 			require.NoError(t, err)
@@ -1191,10 +1191,10 @@ func TestLogDataSurvivesMemoryAndArenaReuse(t *testing.T) {
 		data := bytes.Repeat([]byte{byte(i + 1)}, size)
 		scope.Memory.Set(6, uint64(size), data)
 		for range 3 {
-			scope.Stack.push(uint256.Int{})
+			scope.Stack.push(new(uint256.Int))
 		}
-		scope.Stack.push(*uint256.NewInt(uint64(size)))
-		scope.Stack.push(*uint256.NewInt(6))
+		scope.Stack.push(uint256.NewInt(uint64(size)))
+		scope.Stack.push(uint256.NewInt(6))
 		_, _, err := op(0, evm, scope)
 		require.NoError(t, err)
 		clear(scope.Memory.Data())
@@ -1213,8 +1213,8 @@ func TestExpSmallOperandBoundaries(t *testing.T) {
 	for _, base := range []uint64{0, 1, 2, 3, 7, 13, 136279841, 1 << 31, 1 << 32, 1 << 63, ^uint64(0)} {
 		for power := range uint64(66) {
 			scope := withTestStack(&CallContext{})
-			scope.Stack.push(*uint256.NewInt(power))
-			scope.Stack.push(*uint256.NewInt(base))
+			scope.Stack.push(uint256.NewInt(power))
+			scope.Stack.push(uint256.NewInt(base))
 			_, _, err := opExp(0, nil, scope)
 			require.NoError(t, err)
 			want := new(big.Int).Exp(new(big.Int).SetUint64(base), new(big.Int).SetUint64(power), modulus)
@@ -1256,8 +1256,8 @@ func TestExpMatchesBigInt(t *testing.T) {
 	for _, base := range bases {
 		for _, exponent := range exponents {
 			scope := withTestStack(&CallContext{})
-			scope.Stack.push(exponent)
-			scope.Stack.push(base)
+			scope.Stack.push(&exponent)
+			scope.Stack.push(&base)
 			_, _, err := opExp(0, nil, scope)
 			require.NoError(t, err)
 			want := new(big.Int).Exp(base.ToBig(), exponent.ToBig(), modulus)
@@ -1283,8 +1283,8 @@ func TestExpNegativeOneParity(t *testing.T) {
 	base := new(uint256.Int).SetAllOne()
 	for _, exponent := range []uint256.Int{{}, {1}, {2}, {3}, {0, 1}, {1, 1}, {0, 0, 0, 1}, {1, 0, 0, 1}, *new(uint256.Int).SetAllOne()} {
 		scope := withTestStack(&CallContext{})
-		scope.Stack.push(exponent)
-		scope.Stack.push(*base)
+		scope.Stack.push(&exponent)
+		scope.Stack.push(base)
 		_, _, err := opExp(0, nil, scope)
 		want := new(big.Int).Exp(base.ToBig(), exponent.ToBig(), modulus)
 		if err != nil || scope.Stack.peek().ToBig().Cmp(want) != 0 {
@@ -1322,7 +1322,7 @@ func TestContextAddressWordsReusedFrame(t *testing.T) {
 			value := tc.address.Value()
 			want := new(uint256.Int).SetBytes(value[:])
 			for range 2 {
-				scope.Stack.push(*uint256.MustFromHex("0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
+				scope.Stack.push(uint256.MustFromHex("0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
 				scope.Stack.pop()
 				_, _, err := tc.op(0, evm, scope)
 				if err != nil || *scope.Stack.peek() != *want {
@@ -1360,7 +1360,7 @@ func TestBlockhashRecordsAHeaderReadError(t *testing.T) {
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 9, byte(BLOCKHASH)}
 
-	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := runFrom(evm, evm.run, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 	require.ErrorIs(t, err, readErr)
 	require.ErrorIs(t, ts.StateReadError(), readErr)
 }
@@ -1423,12 +1423,12 @@ func runExtCodeCopy(t *testing.T, segments bool, memOffset, codeOffset, length u
 	callContext := withTestStack(&CallContext{cacheGen: 1})
 	callContext.Memory.Resize(memSize)
 	callContext.Memory.Set(0, memSize, bytes.Repeat([]byte{0xff}, int(memSize)))
-	callContext.Stack.push(length)
-	callContext.Stack.push(codeOffset)
-	callContext.Stack.push(memOffset)
+	callContext.Stack.push(&length)
+	callContext.Stack.push(&codeOffset)
+	callContext.Stack.push(&memOffset)
 	var addrWord uint256.Int
 	addrWord.SetBytes(addrBytes[:])
-	callContext.Stack.push(addrWord)
+	callContext.Stack.push(&addrWord)
 
 	_, _, err := opExtCodeCopy(0, evm, callContext)
 	require.NoError(t, err)
@@ -1480,9 +1480,9 @@ func TestMulmodMatchesBig(t *testing.T) {
 			for _, m := range moduli {
 				want, _ := uint256.FromBig(new(big.Int).Mod(new(big.Int).Mul(x.ToBig(), y.ToBig()), m.ToBig()))
 				cached := scope.mulmodModulus
-				scope.Stack.push(m)
-				scope.Stack.push(y)
-				scope.Stack.push(x)
+				scope.Stack.push(&m)
+				scope.Stack.push(&y)
+				scope.Stack.push(&x)
 				_, _, err := opMulmod(0, nil, scope)
 				require.NoError(t, err)
 				require.Equal(t, want, scope.Stack.pop(), "x %x y %x m %x", &x, &y, &m)
@@ -1512,8 +1512,8 @@ func TestSignExtendMatchesUint256(t *testing.T) {
 		for _, b := range byteNums {
 			want := new(uint256.Int).ExtendSign(&x, &b)
 			scope := withTestStack(&CallContext{})
-			scope.Stack.push(x)
-			scope.Stack.push(b)
+			scope.Stack.push(&x)
+			scope.Stack.push(&b)
 			_, _, err := opSignExtend(0, nil, scope)
 			require.NoError(t, err)
 			require.Equal(t, want, scope.Stack.peek(), "x %x byte %d", &x, &b)
@@ -1540,8 +1540,8 @@ func TestShiftsMatchUint256(t *testing.T) {
 					tc.want(want, &x, uint(n[0]))
 				}
 				scope := withTestStack(&CallContext{})
-				scope.Stack.push(x)
-				scope.Stack.push(n)
+				scope.Stack.push(&x)
+				scope.Stack.push(&n)
 				_, _, err := tc.op(0, nil, scope)
 				require.NoError(t, err)
 				require.Equal(t, want, scope.Stack.peek(), "x %x shift %d", &x, &n)
@@ -1574,8 +1574,8 @@ func TestSdivMatchesBig(t *testing.T) {
 			}
 			want := uint256.MustFromBig(math.U256(q))
 			scope := withTestStack(&CallContext{})
-			scope.Stack.push(y)
-			scope.Stack.push(x)
+			scope.Stack.push(&y)
+			scope.Stack.push(&x)
 			_, _, err := opSdiv(0, nil, scope)
 			require.NoError(t, err)
 			require.Equal(t, want, scope.Stack.peek(), "x %x y %x", &x, &y)

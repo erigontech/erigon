@@ -207,24 +207,12 @@ func (sd *SharedDomains) cacheViewFor(tx kv.TemporalTx) cache.ReadView {
 	if sd.stateCache == nil {
 		return cache.ReadView{}
 	}
-	return sd.withFillsSwitch(sd.stateCache.View(sd.cacheFrontierFor(tx)))
+	return sd.stateCache.View(sd.cacheFrontierFor(tx))
 }
 
 // cacheReader is a frontier-less view: admission-gated fills are disabled,
-// content-addressed fills follow the sd fills switch. Safe on a nil cache.
-func (sd *SharedDomains) cacheReader() cache.ReadView {
-	return sd.withFillsSwitch(sd.stateCache.View(nil))
-}
-
-func (sd *SharedDomains) withFillsSwitch(v cache.ReadView) cache.ReadView {
-	if sd.noFills {
-		return v.WithoutFills()
-	}
-	return v
-}
-
-// WithoutFills turns off state cache fills from every read through sd.
-func (sd *SharedDomains) WithoutFills() { sd.noFills = true }
+// content-addressed fills still work. Safe on a nil cache.
+func (sd *SharedDomains) cacheReader() cache.ReadView { return sd.stateCache.View(nil) }
 
 func IsDomainAheadOfBlocks(ctx context.Context, tx kv.TemporalRwTx, logger log.Logger) bool {
 	doms, err := NewSharedDomains(ctx, tx, logger)
@@ -293,7 +281,6 @@ type SharedDomains struct {
 	cacheUnwind      cacheUnwindState
 	localCacheUnwind bool
 	commitmentV3     bool
-	noFills          bool
 
 	// Backing frontiers stay fixed while writes and staged unwinds remain in
 	// mem; both reach the transaction during flush, which resets the memo.
@@ -424,14 +411,16 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 
 	_, blockNum, err := sd.SeekCommitment(ctx, tx)
 	if err != nil {
-		return sd, err
+		sd.Close()
+		return nil, err
 	}
 
 	// ErrBehindCommitment is an environmental signal; sd is fully initialized.
 	if blockNum > 0 {
 		lastBn, _, err := rawdbv3.TxNums.Last(tx)
 		if err != nil {
-			return sd, err
+			sd.Close()
+			return nil, err
 		}
 		if lastBn < blockNum {
 			return sd, fmt.Errorf("%w: TxNums index is at block %d and behind commitment %d", commitmentdb.ErrBehindCommitment, lastBn, blockNum)
@@ -885,6 +874,9 @@ func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.H
 
 // Unwind drops [txNumUnwindTo, ∞)
 func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) {
+	if sd.sdCtx == nil {
+		panic("assert: SharedDomains.Unwind after Close")
+	}
 	if sd.wipedStorage != nil {
 		panic("assert: SharedDomains.Unwind with in-memory storage wipes enabled")
 	}
@@ -1594,7 +1586,7 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	if useBranchCache && !sd.hasLocalCacheUnwind() {
 		getOpts = getOpts.WithBranchCache()
 	}
-	willFill := !opts.noFill && view.Fills() && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache.Caches(domain)
+	willFill := !opts.noFill && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache != nil && sd.stateCache.Caches(domain)
 	fillsCode := willFill && len(opts.codeHash) == len(common.Hash{})
 	if fillsCode || opts.noFill {
 		getOpts = getOpts.WithBuf(opts.buf)

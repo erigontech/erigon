@@ -103,9 +103,7 @@ func TestForwardBeaconDownloaderEmptyGloasScanCrossesForkBoundary(t *testing.T) 
 }
 
 func TestForwardBeaconDownloaderCrossesForkBoundaryAfterEmptySlot(t *testing.T) {
-	previous := forwardBeaconRequestInterval
-	forwardBeaconRequestInterval = time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestInterval = previous })
+	fastForwardRequests(t)
 
 	cfg := gloasFromGenesisConfig()
 	cfg.GloasForkEpoch = 6
@@ -744,6 +742,7 @@ func TestForwardRequestMoreRejectsHTTPFallbackWhenFrontierAdvances(t *testing.T)
 				downloader.onRequestComplete = func(response *peerAndBlocks, _ bool) {
 					if response != nil && response.fromHTTP {
 						accepted = true
+						downloader.httpPreferred.Store(true)
 						downloader.SetHighestProcessedSlot(20)
 					}
 				}
@@ -761,6 +760,7 @@ func TestForwardRequestMoreRejectsHTTPFallbackWhenFrontierAdvances(t *testing.T)
 				default:
 					require.Fail(t, "no peer was asked")
 				}
+				require.False(t, downloader.httpPreferred.Load(), "stale HTTP response kept the HTTP preference")
 				require.False(t, processed, "HTTP response was not revalidated before processing")
 			})
 		})
@@ -1910,6 +1910,7 @@ func TestForwardBeaconDownloaderNoProgressRestartsOverlap(t *testing.T) {
 }
 
 func TestForwardBeaconDownloaderMissingFirstEnvelopeRestartsOverlap(t *testing.T) {
+	fastForwardRequests(t)
 	const frontier = uint64(100)
 	overlap1 := makeGloasBlock(frontier-2, hash(0x91), common.Hash{})
 	overlap2 := makeGloasBlock(frontier-1, hash(0x92), common.Hash{})
@@ -1920,7 +1921,7 @@ func TestForwardBeaconDownloaderMissingFirstEnvelopeRestartsOverlap(t *testing.T
 
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
-	requests := make(chan cltypes.BeaconBlocksByRangeRequest, 2)
+	requests := make(chan cltypes.BeaconBlocksByRangeRequest, maxConcurrentForwardBeaconRequests)
 	downloader := &ForwardBeaconDownloader{
 		beaconCfg:       gloasFromGenesisConfig(),
 		httpFallbackURL: server.URL,
@@ -1934,12 +1935,17 @@ func TestForwardBeaconDownloaderMissingFirstEnvelopeRestartsOverlap(t *testing.T
 		return highest, nil
 	})
 
+	// RequestMore waits for its probes, so draining after each call keeps every send non-blocking.
+	requireEveryRequestRestartsOverlap := func() {
+		require.NotEmpty(t, requests)
+		for len(requests) > 0 {
+			require.Equal(t, frontier-2, (<-requests).StartSlot)
+		}
+	}
 	downloader.RequestMore(t.Context())
-	firstRequest := <-requests
-	require.Equal(t, frontier-2, firstRequest.StartSlot)
+	requireEveryRequestRestartsOverlap()
 	downloader.RequestMore(t.Context())
-	secondRequest := <-requests
-	require.Equal(t, frontier-2, secondRequest.StartSlot)
+	requireEveryRequestRestartsOverlap()
 }
 
 func TestForwardBeaconDownloaderOverlapOnlyProgressRetainsLookahead(t *testing.T) {

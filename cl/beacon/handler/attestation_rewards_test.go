@@ -375,3 +375,50 @@ func TestAttestationRewardsAltairForkChoice(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
 	})
 }
+
+func TestAttestationRewardsWithoutCurrentActiveIndices(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.CapellaVersion, clparams.ElectraVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, version, log.New(), true)
+			head := blocks[len(blocks)-1].Block
+			root, err := head.HashSSZ()
+			require.NoError(t, err)
+			fcu.HeadVal, fcu.HeadSlotVal, fcu.FinalizedSlotVal = root, head.Slot, math.MaxUint64
+			slots := h.beaconChainCfg.SlotsPerEpoch
+			epoch := head.Slot / slots
+			writeFinalizedCheckpoint(t, db, h.beaconChainCfg, epoch*slots, (epoch+1)*slots, epoch-2)
+			if version == clparams.ElectraVersion {
+				vote := head.Body.Attestations.Get(0).Copy()
+				vote.Data.Slot = epoch * slots
+				vote.Data.Target.Epoch = epoch
+				head.Body.Attestations.Append(vote)
+			}
+			path := "/eth/v1/beacon/rewards/attestations/" + epochStr(epoch-1)
+			status, want := dutiesSpecStatusRequest(t, h, http.MethodPost, path, "")
+			require.Equal(t, http.StatusOK, status, want)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Delete(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(epoch*slots))
+			}))
+			status, got := dutiesSpecStatusRequest(t, h, http.MethodPost, path, "")
+			require.Equal(t, http.StatusOK, status, got)
+			require.Equal(t, want, got)
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				_, err := h.readHistoricalState(t.Context(), tx, head.Slot)
+				requireStatus(t, err, http.StatusNotFound)
+				return nil
+			}))
+		})
+	}
+}
+
+// Epoch 257 has no blocks. The rewards of epoch 256 are read from its end.
+func TestAttestationRewardsOfEpochWithoutBlocks(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.New(), true)
+	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
+	for source, lowestAvailableSlot := range map[string]uint64{"historical states": math.MaxUint64, "fork choice": 0} {
+		fcu.LowestAvailableSlotVal = new(lowestAvailableSlot)
+		rec := postAttestationRewards(t, handler, 256)
+		require.Equal(t, http.StatusNotFound, rec.Code, source)
+		require.Contains(t, rec.Body.String(), "no block found for epoch 257", source)
+	}
+}

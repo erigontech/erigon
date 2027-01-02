@@ -86,6 +86,7 @@ func createTestSegmentFile(t *testing.T, from, to uint64, name snaptype.Enum, di
 			TmpDir:     dir,
 			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.TxnHash2BlockNum.Name)),
 			LeafSize:   8,
+			NoFsync:    true,
 		}, logger)
 		require.NoError(t, err)
 		err = idx.AddKey([]byte{1}, 0)
@@ -231,6 +232,72 @@ func TestFindMergeRange(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.expectTargets.String(), Ranges(merger.FindMergeRanges(tc.ranges, tc.snapType)).String())
+		})
+	}
+}
+
+func TestFindMergeRangeCaplinState(t *testing.T) {
+	merger := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, nil)
+	files := func(from, to, width uint64) (ranges Ranges) {
+		for ; from < to; from += width {
+			ranges = append(ranges, NewRange(from, from+width))
+		}
+		return ranges
+	}
+	targets := func(ranges Ranges) Ranges {
+		return merger.FindMergeRanges(ranges, snaptype.ValidatorBalance.Enum())
+	}
+	for _, tc := range []struct {
+		name          string
+		ranges        Ranges
+		expectTargets Ranges
+	}{
+		{
+			name:          "ten 10k files",
+			ranges:        files(0, 100_000, 10_000),
+			expectTargets: Ranges{NewRange(0, 100_000)},
+		},
+		{
+			name:          "two 50k files",
+			ranges:        files(0, 100_000, 50_000),
+			expectTargets: Ranges{NewRange(0, 100_000)},
+		},
+		{
+			name:          "an odd 50k file and five 10k files",
+			ranges:        slices.Concat(files(15_800_000, 15_850_000, 50_000), files(15_850_000, 15_900_000, 10_000)),
+			expectTargets: Ranges{NewRange(15_800_000, 15_900_000)},
+		},
+		{
+			name:          "nine 100k, nine 10k and ten 1k files",
+			ranges:        slices.Concat(files(0, 900_000, 100_000), files(900_000, 990_000, 10_000), files(990_000, 1_000_000, 1_000)),
+			expectTargets: Ranges{NewRange(900_000, 1_000_000)},
+		},
+		{
+			name:   "ten 1k files",
+			ranges: files(0, 10_000, 1_000),
+		},
+		{
+			name:          "50k files up to 1m",
+			ranges:        files(0, 1_000_000, 50_000),
+			expectTargets: files(0, 1_000_000, 100_000),
+		},
+		{
+			name:   "a 1m file and ten 100k files are final",
+			ranges: slices.Concat(files(0, 1_000_000, 1_000_000), files(1_000_000, 2_000_000, 100_000)),
+		},
+		{
+			name:          "a wide published file that ends on the 100k grid",
+			ranges:        slices.Concat(Ranges{NewRange(0, 10_500_000)}, files(10_500_000, 12_000_000, 50_000)),
+			expectTargets: files(10_500_000, 12_000_000, 100_000),
+		},
+		{
+			name:          "a wide file that ends inside the next 100k",
+			ranges:        slices.Concat(Ranges{NewRange(0, 11_250_000)}, files(11_250_000, 11_400_000, 50_000)),
+			expectTargets: Ranges{NewRange(11_300_000, 11_400_000)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.expectTargets.String(), targets(tc.ranges).String())
 		})
 	}
 }
@@ -1970,6 +2037,7 @@ func createTestIdxFile(t *testing.T, from, to uint64, name snaptype.Enum, dir st
 			TmpDir:     dir,
 			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.TxnHash2BlockNum.Name)),
 			LeafSize:   8,
+			NoFsync:    true,
 		}, logger)
 		require.NoError(t, err)
 		defer idx.Close()

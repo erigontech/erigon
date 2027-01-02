@@ -28,6 +28,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
@@ -245,4 +247,106 @@ func drainMessages(t *testing.T, c *libsentry.SentryStreamC[*sentryproto.Inbound
 		}
 		messages = append(messages, message)
 	}
+}
+
+func TestPeerEventBackpressure(t *testing.T) {
+	for _, action := range []string{"receive", "close", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				server, client := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+				for range libsentry.MessagesQueueSize / 2 {
+					require.NoError(t, server.Send(&sentryproto.PeerEvent{}))
+				}
+				done := make(chan error, 1)
+				go func() { done <- server.Send(&sentryproto.PeerEvent{}) }()
+				synctest.Wait()
+				require.Empty(t, done)
+				switch action {
+				case "receive":
+					_, err := client.Recv()
+					require.NoError(t, err)
+					require.NoError(t, <-done)
+				case "close":
+					server.Close()
+					require.ErrorIs(t, <-done, io.EOF)
+				case "cancel":
+					cancel()
+					require.ErrorIs(t, <-done, context.Canceled)
+				}
+			})
+		})
+	}
+}
+
+func TestMessagesSingleSourceUsesUpstreamStream(t *testing.T) {
+	client := sentryproto.NewMockSentryClient(gomock.NewController(t))
+	_, upstream := libsentry.NewSentryStream[*sentryproto.InboundMessage](t.Context())
+	request := &sentryproto.MessagesRequest{}
+	client.EXPECT().Messages(gomock.Any(), request).Return(upstream, nil)
+	mux := libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{client})
+	stream, err := mux.Messages(t.Context(), request)
+	require.NoError(t, err)
+	require.Same(t, upstream, stream)
+}
+
+func TestPeerEventsMultiplexerLargeReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		senders := make(chan *libsentry.SentryStreamS[*sentryproto.PeerEvent], 2)
+		var clients []sentryproto.SentryClient
+		for range 2 {
+			client := sentryproto.NewMockSentryClient(ctrl)
+			client.EXPECT().PeerEvents(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ *sentryproto.PeerEventsRequest, _ ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
+					sender, source := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+					senders <- sender
+					return source, nil
+				})
+			clients = append(clients, client)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stream, err := libsentry.NewSentryMultiplexer(clients).PeerEvents(ctx, &sentryproto.PeerEventsRequest{})
+		require.NoError(t, err)
+		first, second := <-senders, <-senders
+		for range libsentry.MessagesQueueSize/4 + 1 {
+			require.NoError(t, first.Send(&sentryproto.PeerEvent{}))
+			require.NoError(t, second.Send(&sentryproto.PeerEvent{}))
+		}
+		synctest.Wait()
+		for range libsentry.MessagesQueueSize/2 + 2 {
+			_, err = stream.Recv()
+			require.NoError(t, err)
+		}
+		first.Close()
+		synctest.Wait()
+		require.NoError(t, second.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect}))
+		got, err := stream.Recv()
+		require.NoError(t, err)
+		require.Equal(t, sentryproto.PeerEvent_Disconnect, got.EventId)
+		second.Close()
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+	})
+}
+
+func TestPeerEventByteBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, client := libsentry.NewSentryStream[*sentryproto.PeerEvent](t.Context())
+		// A length-delimited unknown field puts two events just over the byte limit.
+		const size = libsentry.MessagesQueueByteLimit / 2
+		field := binary.AppendUvarint([]byte{0x7a}, size)
+		event := new(sentryproto.PeerEvent)
+		event.ProtoReflect().SetUnknown(append(field, make([]byte, size)...))
+		require.NoError(t, server.Send(event))
+		done := make(chan error, 1)
+		go func() { done <- server.Send(event) }()
+		synctest.Wait()
+		require.Empty(t, done)
+		_, err := client.Recv()
+		require.NoError(t, err)
+		require.NoError(t, <-done)
+	})
 }

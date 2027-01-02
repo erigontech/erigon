@@ -91,19 +91,49 @@ func TestCacheStatsLogIsTraceDuringForkValidation(t *testing.T) {
 	}
 }
 
-func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
+func newProgressTestExecutor(t *testing.T) *parallelExecutor {
+	t.Helper()
+	disableExecGaugeReset()
 	_, tx := temporaltest.NewTestTx(t)
 	quiet := log.New()
 	quiet.SetHandler(log.DiscardHandler())
 	doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
 	require.NoError(t, err)
-	defer doms.Close()
-	pe := &parallelExecutor{txExecutor: txExecutor{
+	t.Cleanup(doms.Close)
+	return &parallelExecutor{txExecutor: txExecutor{
 		rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
-		progress:        NewProgress(0, 0, 0, "test", quiet),
+		progress:        NewProgress(5, 100, 0, "test", quiet),
 		taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
 	}}
-	flush := func() { pe.progress.FlushReruns(&pe.txExecutor) }
+}
+
+func TestProgressCountsTransactionsAcrossBlockBoundaries(t *testing.T) {
+	pe := newProgressTestExecutor(t)
+	pe.lastExecutedBlockNum.Store(5)
+	pe.lastExecutedTxNum.Store(200)
+	pe.progress.blockApplied(99)
+	pe.LogExecution()
+	pe.lastExecutedTxNum.Store(260)
+	pe.LogExecution()
+	require.Equal(t, 99.0, mxExecTxnPerBlock.GetValue())
+	pe.lastExecutedBlockNum.Store(6)
+	pe.lastExecutedTxNum.Store(300)
+	pe.progress.blockApplied(98)
+	pe.LogExecution()
+	require.Equal(t, 98.0, mxExecTxnPerBlock.GetValue())
+
+	pe.progress.blockApplied(0)
+	pe.progress.FlushExecution(&pe.txExecutor)
+	require.Zero(t, mxExecTxnPerBlock.GetValue())
+}
+
+func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
+	pe := newProgressTestExecutor(t)
+	pe.progress.blockApplied(100)
+	pe.progress.blockApplied(200)
+	pe.lastExecutedBlockNum.Store(6)
+	pe.lastExecutedTxNum.Store(403)
+	flush := func() { pe.progress.FlushExecution(&pe.txExecutor) }
 
 	for _, tick := range []struct {
 		publish       func()
@@ -118,8 +148,18 @@ func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
 		pe.keptRuns.Add(tick.kept)
 		pe.reruns[rerunAbort].Add(tick.aborted)
 		tick.publish()
+		require.Equal(t, 150.0, mxExecTxnPerBlock.GetValue())
 		require.Equal(t, float64(tick.kept+tick.aborted), sumExecMetric(mxExecsTotal)-execs)
 		require.Equal(t, float64(tick.aborted), sumExecMetric(mxRepeatsTotal)-repeats)
 		require.Equal(t, float64(tick.aborted), sumExecMetric(mxDiscardsTotal, "abort")-aborts)
 	}
+}
+
+func disableExecGaugeReset() {
+	execResetTask.Lock()
+	defer execResetTask.Unlock()
+	if execResetTask.Timer == nil {
+		execResetTask.Timer = time.NewTimer(resetDelay)
+	}
+	execResetTask.gauges = nil
 }

@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -57,4 +58,69 @@ func BenchmarkEmitTouched(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func BenchmarkAccumulateBAL(b *testing.B) {
+	list := make(types.BlockAccessList, 2048)
+	for i := range list {
+		ac := &list[i]
+		binary.BigEndian.PutUint64(ac.Address[12:], uint64(i+1))
+		ac.BalanceChanges = []*types.BalanceChange{{Index: 1}, {Index: 3}}
+		ac.NonceChanges = []*types.NonceChange{{Index: 1}}
+		ac.StorageChanges = []types.SlotChanges{{Slot: accounts.ZeroKey, Changes: []*types.StorageChange{{Index: 2}}}}
+	}
+	cc := &commitmentCalculator{updates: newTestUpdates(), balBlock: true}
+	defer cc.updates.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		cc.clearTouched()
+		cc.accumulateBAL(list, 1, 3)
+	}
+}
+
+func BenchmarkTouchedSlots(b *testing.B) {
+	const slots = 4096
+	addr := accounts.InternAddress([20]byte{1})
+	writes := newWS().nonce(addr, state.Version{}, 1)
+	list := types.BlockAccessList{{
+		Address:        addr.Value(),
+		NonceChanges:   []*types.NonceChange{{Index: 1, Value: 1}},
+		StorageChanges: make([]types.SlotChanges, slots),
+	}}
+	for i := range slots {
+		var key [32]byte
+		binary.BigEndian.PutUint64(key[24:], uint64(i))
+		slot, value := accounts.InternKey(key), uint256.Int{uint64(i + 1)}
+		writes.stor(addr, slot, state.Version{}, value)
+		list[0].StorageChanges[i] = types.SlotChanges{Slot: slot, Changes: []*types.StorageChange{{Index: 1, Value: value}}}
+	}
+	vm := state.NewVersionMap(nil)
+	ws := writes.build()
+	vm.FlushWrites(ws, true)
+	b.Run("feed", func(b *testing.B) {
+		cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords(), balBlock: true}
+		b.ReportAllocs()
+		for b.Loop() {
+			cc.clearTouched()
+			cc.accumulateTouched(ws, nil)
+			if err := cc.emitTouchedFeed(vm.View(1, nil)); err != nil || cc.feed.Keys != slots+1 {
+				b.Fatal(cc.feed.Keys, err)
+			}
+		}
+	})
+	b.Run("prefetch", func(b *testing.B) {
+		p := newPrefetchRecords()
+		p.work = make(chan prefetchItem, slots+1)
+		cc := &commitmentCalculator{branchPrefetch: p}
+		b.ReportAllocs()
+		for b.Loop() {
+			cc.prefetchBAL(list, hashBALKeys(list))
+			if len(p.work) != slots+1 {
+				b.Fatal(len(p.work))
+			}
+			for len(p.work) != 0 {
+				<-p.work
+			}
+		}
+	})
 }

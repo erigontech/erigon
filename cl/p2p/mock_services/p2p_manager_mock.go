@@ -167,6 +167,18 @@ func (mr *MockP2PManagerMockRecorder) SetENRAttSubnets(subnets any) *gomock.Call
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetENRAttSubnets", reflect.TypeOf((*MockP2PManager)(nil).SetENRAttSubnets), subnets)
 }
 
+// SetRefusePolicy mocks base method.
+func (m *MockP2PManager) SetRefusePolicy(arg0 func(peer.ID) bool) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetRefusePolicy", arg0)
+}
+
+// SetRefusePolicy indicates an expected call of SetRefusePolicy.
+func (mr *MockP2PManagerMockRecorder) SetRefusePolicy(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetRefusePolicy", reflect.TypeOf((*MockP2PManager)(nil).SetRefusePolicy), arg0)
+}
+
 // UDPv5Listener mocks base method.
 func (m *MockP2PManager) UDPv5Listener() *discover.UDPv5 {
 	m.ctrl.T.Helper()
