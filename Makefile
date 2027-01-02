@@ -578,12 +578,19 @@ kurtosis-cleanup:
 ## lintci:                            run golangci-lint linters (full run, used in CI; skips the fast-only pass)
 lintci:
 	@$(GOLANGCI) run --config ./.golangci.yml
+	@$(MAKE) errclose
 	@$(MAKE) check-generated
+
+## errclose:                          check that constructors close what they opened when they return an error
+errclose:
+	go build -o "$(GOBIN)/errclose" ./tools/errclose
+	go vet -vettool="$(GOBIN)/errclose" ./...
 
 ## lint:                              run all linters (fast-only first for quick feedback, then full)
 lint:
 	@$(GOLANGCI) run --config ./.golangci.yml --fast-only
 	@$(GOLANGCI) run --config ./.golangci.yml
+	@$(MAKE) errclose
 	@$(MAKE) check-generated
 
 ## tidy:                              `go mod tidy`

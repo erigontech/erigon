@@ -132,6 +132,21 @@ Follow [Local verification](#local-verification) before commits, pushes, and PR 
 
 Keep benchmarks in a separate `xyz_bench_test.go` file, not in `xyz_test.go`.
 
+### Constructors
+
+If a constructor returns an error, it first closes everything it opened: its caller gets nothing to close. `make errclose` checks this.
+
+```go
+db, err := OpenDB(path)
+if err != nil {
+	return nil, err
+}
+if err := db.Ping(); err != nil {
+	db.Close()
+	return nil, err
+}
+```
+
 ### Comments
 
 **Default: no comment.** Clear names and small focused functions read on their own. Before adding a comment, ask whether renaming, extracting a helper, or restructuring would remove the need
