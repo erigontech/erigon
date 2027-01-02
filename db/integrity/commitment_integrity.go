@@ -236,14 +236,14 @@ func extractCommitmentStateRoot(stateKey, value []byte) ([]byte, uint64, uint64,
 func checkCommitmentRootViaSd(ctx context.Context, tx kv.TemporalTx, f state.VisibleFile, info commitmentRootInfo, logger log.Logger) (_ *execctx.SharedDomains, err error) {
 	maxTxNum := f.EndRootNum() - 1
 	sd, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithSequentialCommitment())
-	if err != nil {
-		return nil, err
-	}
 	defer func() {
-		if err != nil {
+		if err != nil && sd != nil {
 			sd.Close()
 		}
 	}()
+	if err != nil {
+		return nil, err
+	}
 	if logger.Enabled(ctx, log.LvlTrace) {
 		sd.GetCommitmentCtx().SetTraceWriter(os.Stderr)
 	} else {
