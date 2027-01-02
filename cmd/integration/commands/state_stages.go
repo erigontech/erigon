@@ -280,10 +280,12 @@ func syncBySmallSteps(db kv.TemporalRwDB, builderConfig buildercfg.BuilderConfig
 			defer tx.Rollback() //nolint:gocritic
 			// Fresh SD: a committed SD is never reused.
 			fresh, err := execctx.NewSharedDomains(ctx, tx, logger1)
+			if fresh != nil {
+				sd = fresh
+			}
 			if err != nil {
 				return err
 			}
-			sd = fresh
 			sd.SetInMemHistoryReads(false)
 		}
 
