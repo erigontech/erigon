@@ -1166,7 +1166,10 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 			}
 			justifiedCheckpoint, finalizedCheckpoint = f.JustifiedCheckpoint(), f.FinalizedCheckpoint()
 		}
-		blockHash, _ := f.eth2Roots.Get(blockRoot)
+		blockHash, isGloas := f.executionHead(ForkChoiceNode{Root: blockRoot, PayloadStatus: cltypes.PayloadStatusFull})
+		if !isGloas {
+			blockHash, _ = f.eth2Roots.Get(blockRoot)
+		}
 
 		forkNodes = append(forkNodes, ForkNode{
 			Weight:         weight,
@@ -1175,14 +1178,106 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 			JustifiedEpoch: justifiedCheckpoint.Epoch,
 			FinalizedEpoch: finalizedCheckpoint.Epoch,
 			Slot:           header.Slot,
-			Validity:       "valid",
 			ExecutionBlock: blockHash,
 		})
 	}
 	slices.SortFunc(forkNodes, func(a, b ForkNode) int {
 		return cmp.Compare(a.Slot, b.Slot)
 	})
-	return forkNodes
+	f.setValidity(forkNodes)
+	// A prune does not hold f.mu, and the validity of a block that it removed in the meantime can be wrong.
+	return slices.DeleteFunc(forkNodes, func(node ForkNode) bool {
+		_, has := f.forkGraph.GetHeader(node.BlockRoot)
+		return !has
+	})
+}
+
+// setValidity sets the validity of each node's own payload, as the Beacon API names it. A Gloas block without
+// an envelope has no payload to check yet, so it has the validity of the chain it builds on.
+func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
+	// A block that builds on an invalid block is invalid too. Not every ancestor is exported, so this walks
+	// the whole chain of each node and checks each block once.
+	invalid := make(map[common.Hash]bool)
+	type chainBlock struct {
+		root common.Hash
+		slot uint64
+	}
+	var unchecked []chainBlock
+	for i := range forkNodes {
+		node := &forkNodes[i]
+		// Another block of the slot can have the same bid, so look for this block's own envelope.
+		hasEnvelope := f.HasEnvelope(node.BlockRoot)
+		// An envelope that gets INVALID before it is stored is never stored, but its payload is marked unavailable. An
+		// answer without a status sets the same mark, in Gloas only for a stored envelope.
+		rejected := !hasEnvelope && f.forkGraph.IsPayloadUnavailable(node.BlockRoot) && f.executionPayloadBid(node.BlockRoot) != nil
+		// OnBlock can publish an INVALID verdict without f.mu, and the block is not optimistic from then on.
+		// Read this before the walk, so that a node is not valid between its optimistic and its invalid state.
+		optimistic := f.IsRootOptimistic(node.BlockRoot) || f.ownEnvelopeOptimistic(node.BlockRoot, node.ExecutionBlock, hasEnvelope)
+		root := node.BlockRoot
+		for {
+			if _, checked := invalid[root]; checked {
+				break
+			}
+			header, has := f.forkGraph.GetHeader(root)
+			if !has {
+				break
+			}
+			unchecked = append(unchecked, chainBlock{root, header.Slot})
+			root = header.ParentRoot
+		}
+		chainInvalid := invalid[root]
+		for _, block := range slices.Backward(unchecked) {
+			chainInvalid = chainInvalid || f.nodeInvalid(block.root, block.slot)
+			invalid[block.root] = chainInvalid
+		}
+		unchecked = unchecked[:0]
+
+		switch {
+		case chainInvalid, rejected, hasEnvelope && f.fullPayloadInvalid(node.BlockRoot):
+			// The block's own rejected payload is not recorded for its children: they can build on EMPTY.
+			node.Validity = "invalid"
+		case optimistic:
+			node.Validity = "optimistic"
+		default:
+			node.Validity = "valid"
+		}
+	}
+}
+
+// ownEnvelopeOptimistic reports whether the payload of the block's own envelope has no verdict yet. The execution client
+// can answer before the envelope is stored, so a block without a stored envelope can also have an optimistic payload.
+func (f *ForkChoiceStore) ownEnvelopeOptimistic(root, executionHash common.Hash, hasEnvelope bool) bool {
+	entry, optimistic := f.optimisticPayloads.Load(executionHash)
+	return optimistic && (hasEnvelope || entry.(*optimisticPayload).roots[root] != payloadInBeaconBlock)
+}
+
+// nodeInvalid reports whether a block and all its children are invalid. It does not look at the older ancestors,
+// or at the block's own payload in Gloas.
+func (f *ForkChoiceStore) nodeInvalid(root common.Hash, slot uint64) bool {
+	if f.cutOffByInvalidation(root) {
+		return true
+	}
+	if bid := f.executionPayloadBid(root); bid != nil {
+		return f.executionHashMarkedInvalid(bid.ParentBlockHash)
+	}
+	// A prune can remove a Gloas block and its bid during the walk. The checks below would find its own payload.
+	if f.computeEpochAtSlot(slot) >= f.beaconCfg.GloasForkEpoch {
+		return false
+	}
+	if f.payloadExecutionHashInvalidated(root) {
+		return true
+	}
+	// The checkpoint anchor has no stored block.
+	block, ok := f.forkGraph.GetBlock(root)
+	if !ok || block == nil || !hasInlinePayload(block) {
+		return false
+	}
+	// OnBlock publishes the verdict of the root before the one of the hash.
+	if f.rootMarkedInvalid(root) {
+		return true
+	}
+	// The parent block can be pruned, so its header does not lead to its verdict anymore.
+	return f.executionHashMarkedInvalid(block.Block.Body.ExecutionPayload.ParentHash)
 }
 
 func (f *ForkChoiceStore) Synced() bool {

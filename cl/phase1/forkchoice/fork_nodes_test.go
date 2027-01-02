@@ -17,6 +17,8 @@
 package forkchoice
 
 import (
+	"cmp"
+	"fmt"
 	"testing"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -25,6 +27,8 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/optimistic"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -33,6 +37,31 @@ type forkNodesTestGraph struct {
 	missingJustified    map[common.Hash]bool
 	missingFinalized    map[common.Hash]bool
 	finalizedCheckpoint solid.Checkpoint
+	payloadsUndecided   bool
+	unavailable         map[common.Hash]bool
+	accepted            map[common.Hash]bool
+}
+
+func (g *forkNodesTestGraph) HasEnvelope(root common.Hash) bool {
+	if root == g.anchorRoot && g.blocks[root] == nil { // the checkpoint anchor has no stored block
+		return !g.noEnvelope[root] && !g.IsEnvelopeRejected(root)
+	}
+	return g.headSnapshotForkGraph.HasEnvelope(root)
+}
+
+func (g *forkNodesTestGraph) MarkPayloadUnavailable(root common.Hash) {
+	if g.unavailable == nil {
+		g.unavailable = make(map[common.Hash]bool)
+	}
+	g.unavailable[root] = true
+}
+
+func (g *forkNodesTestGraph) MarkPayloadAvailable(root common.Hash) {
+	delete(g.unavailable, root)
+}
+
+func (g *forkNodesTestGraph) IsPayloadUnavailable(root common.Hash) bool {
+	return g.unavailable[root] || g.IsEnvelopeRejected(root)
 }
 
 func (g *forkNodesTestGraph) GetCurrentJustifiedCheckpoint(root common.Hash) (solid.Checkpoint, bool) {
@@ -40,6 +69,27 @@ func (g *forkNodesTestGraph) GetCurrentJustifiedCheckpoint(root common.Hash) (so
 		return solid.Checkpoint{}, false
 	}
 	return g.headSnapshotForkGraph.GetCurrentJustifiedCheckpoint(root)
+}
+
+func (g *forkNodesTestGraph) MarkPayloadAccepted(root common.Hash, verified bool) {
+	if g.accepted == nil {
+		g.accepted = make(map[common.Hash]bool)
+	}
+	g.accepted[root] = verified
+}
+
+func (g *forkNodesTestGraph) ClearPayloadAccepted(root common.Hash) {
+	delete(g.accepted, root)
+}
+
+func (g *forkNodesTestGraph) PayloadAccepted(root common.Hash) (bool, bool) {
+	if verified, accepted := g.accepted[root]; accepted {
+		return verified, true
+	}
+	if g.payloadsUndecided {
+		return false, false
+	}
+	return g.headSnapshotForkGraph.PayloadAccepted(root)
 }
 
 func (g *forkNodesTestGraph) GetFinalizedCheckpoint(root common.Hash) (solid.Checkpoint, bool) {
@@ -74,6 +124,11 @@ func addForkNodesTestBlock(f *ForkChoiceStore, graph *forkNodesTestGraph, root, 
 	graph.blocks[root] = block
 }
 
+func setForkNodesTestBid(graph *forkNodesTestGraph, root, parentHash, hash common.Hash) {
+	bid := graph.blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message
+	bid.ParentBlockHash, bid.BlockHash = parentHash, hash
+}
+
 func TestForkNodesSwitchesWeightsAtGloasBoundary(t *testing.T) {
 	f, _, root := newForkNodesTestStore(t)
 	f.beaconCfg.GloasForkEpoch = 1
@@ -96,6 +151,451 @@ func TestForkNodesSwitchesWeightsAtGloasBoundary(t *testing.T) {
 			require.Equal(t, []ForkNode{{
 				Slot: 11, BlockRoot: root, Weight: test.weight, Validity: "valid",
 			}}, f.ForkNodes())
+		})
+	}
+}
+
+func newPreGloasForkNodesTestStore(t *testing.T) (*ForkChoiceStore, *forkNodesTestGraph) {
+	t.Helper()
+	f, graph, _ := newForkNodesTestStore(t)
+	f.beaconCfg.GloasForkEpoch = f.beaconCfg.FarFutureEpoch
+	f.beaconCfg.InitializeForkSchedule()
+	f.optimisticStore = optimistic.NewOptimisticStore()
+	f.weights = make(map[common.Hash]uint64)
+	return f, graph
+}
+
+func addPreGloasForkNodesTestBlock(f *ForkChoiceStore, graph *forkNodesTestGraph, slot uint64, root, parent, hash common.Hash) {
+	block := cltypes.NewSignedBeaconBlock(f.beaconCfg, clparams.FuluVersion)
+	block.Block.Slot = slot
+	block.Block.ParentRoot = parent
+	block.Block.Body.ExecutionPayload.BlockHash = hash
+	graph.headers[root] = block.SignedBeaconBlockHeader().Header
+	graph.blocks[root] = block
+	f.eth2Roots.Add(root, hash)
+	if graph.noEnvelope == nil {
+		graph.noEnvelope = make(map[common.Hash]bool)
+	}
+	graph.noEnvelope[root] = true
+}
+
+func TestForkNodesPreGloasValidity(t *testing.T) {
+	f, graph := newPreGloasForkNodesTestStore(t)
+	validRoot, optimisticRoot, invalidRoot, childRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
+	addPreGloasForkNodesTestBlock(f, graph, 11, validRoot, common.Hash{}, common.Hash{0xe1})
+	addPreGloasForkNodesTestBlock(f, graph, 12, optimisticRoot, validRoot, common.Hash{0xe2})
+	addPreGloasForkNodesTestBlock(f, graph, 13, invalidRoot, validRoot, common.Hash{0xe3})
+	addPreGloasForkNodesTestBlock(f, graph, 14, childRoot, invalidRoot, common.Hash{0xe4})
+	for _, root := range []common.Hash{validRoot, optimisticRoot, invalidRoot, childRoot} {
+		f.weights[root] = 32
+	}
+	require.NoError(t, f.optimisticStore.AddOptimisticCandidate(optimisticRoot, graph.blocks[optimisticRoot].Block))
+	graph.MarkHeaderAsInvalid(invalidRoot)
+
+	require.Equal(t, []ForkNode{
+		{Slot: 11, BlockRoot: validRoot, Weight: 32, Validity: "valid", ExecutionBlock: common.Hash{0xe1}},
+		{Slot: 12, BlockRoot: optimisticRoot, ParentRoot: validRoot, Weight: 32, Validity: "optimistic", ExecutionBlock: common.Hash{0xe2}},
+		{Slot: 13, BlockRoot: invalidRoot, ParentRoot: validRoot, Weight: 32, Validity: "invalid", ExecutionBlock: common.Hash{0xe3}},
+		{Slot: 14, BlockRoot: childRoot, ParentRoot: invalidRoot, Weight: 32, Validity: "invalid", ExecutionBlock: common.Hash{0xe4}},
+	}, f.ForkNodes())
+}
+
+func TestForkNodesPreGloasOptimisticChildOfInvalidBlock(t *testing.T) {
+	for _, pruned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent pruned %t", pruned), func(t *testing.T) {
+			f, graph := newPreGloasForkNodesTestStore(t)
+			graph.payloadsUndecided = true
+			invalidRoot, childRoot := common.Hash{1}, common.Hash{2}
+			addPreGloasForkNodesTestBlock(f, graph, 11, invalidRoot, common.Hash{}, common.Hash{0xe1})
+			addPreGloasForkNodesTestBlock(f, graph, 12, childRoot, invalidRoot, common.Hash{0xe2})
+			graph.blocks[childRoot].Block.Body.ExecutionPayload.ParentHash = common.Hash{0xe1}
+			f.weights[childRoot] = 32
+			require.True(t, f.IsRootOptimistic(childRoot))
+			f.invalidatedExecutionPayloads.Store(common.Hash{0xe1}, &optimisticPayload{})
+			if pruned {
+				delete(graph.headers, invalidRoot)
+				delete(graph.blocks, invalidRoot)
+			}
+
+			require.Equal(t, []ForkNode{
+				{Slot: 12, BlockRoot: childRoot, ParentRoot: invalidRoot, Weight: 32, Validity: "invalid", ExecutionBlock: common.Hash{0xe2}},
+			}, f.ForkNodes())
+		})
+	}
+}
+
+// OnBlock publishes an INVALID verdict without f.mu, first for the root and then for the hash. This publishes each
+// of the two at every block read of ForkNodes.
+func TestForkNodesPreGloasInvalidVerdictDuringRead(t *testing.T) {
+	root, hash := common.Hash{1}, common.Hash{0xe1}
+	validity := func(rootRead, hashRead int) (string, int) {
+		f, graph := newPreGloasForkNodesTestStore(t)
+		graph.payloadsUndecided = true
+		addPreGloasForkNodesTestBlock(f, graph, 11, root, common.Hash{}, hash)
+		f.weights[root] = 32
+		var err error
+		f.payloadStatusByRoot, err = lru.New[common.Hash, execution_client.PayloadStatus](4)
+		require.NoError(t, err)
+		f.executionPayloadStatus, err = lru.New[common.Hash, execution_client.PayloadStatus](4)
+		require.NoError(t, err)
+		reads := 0
+		graph.onGetBlock = func() {
+			reads++
+			if reads == rootRead {
+				f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+			}
+			if reads == hashRead {
+				f.executionPayloadStatus.Add(hash, execution_client.PayloadStatusInvalidated)
+			}
+		}
+		nodes := f.ForkNodes()
+		require.Len(t, nodes, 1)
+		return nodes[0].Validity, reads
+	}
+
+	undecided, reads := validity(0, 0)
+	require.Equal(t, "optimistic", undecided)
+	for rootRead := 1; rootRead <= reads; rootRead++ {
+		for hashRead := rootRead; hashRead <= reads+1; hashRead++ {
+			got, _ := validity(rootRead, hashRead)
+			require.Contains(t, []string{"optimistic", "invalid"}, got, "root verdict at read %d, hash verdict at read %d", rootRead, hashRead)
+		}
+	}
+	decided, _ := validity(1, 1)
+	require.Equal(t, "invalid", decided)
+}
+
+func TestForkNodesPreGloasInvalidJustifiedChain(t *testing.T) {
+	ancestorRoot, justifiedRoot, childRoot, siblingRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
+	anchorNotExported := func(_ *ForkChoiceStore, graph *forkNodesTestGraph) {
+		graph.anchorRoot = ancestorRoot
+		delete(graph.blocks, ancestorRoot)
+		graph.missingJustified = map[common.Hash]bool{ancestorRoot: true}
+		graph.missingFinalized = map[common.Hash]bool{ancestorRoot: true}
+	}
+	for _, test := range []struct {
+		name        string
+		invalidHash common.Hash
+		justified   common.Hash // justifiedRoot if empty
+		setup       func(f *ForkChoiceStore, graph *forkNodesTestGraph)
+		want        map[common.Hash]string
+	}{
+		{name: "valid", want: map[common.Hash]string{ancestorRoot: "valid", childRoot: "valid", siblingRoot: "valid"}},
+		{name: "justified block", invalidHash: common.Hash{0xe2}, want: map[common.Hash]string{ancestorRoot: "valid", childRoot: "invalid", siblingRoot: "valid"}},
+		{name: "ancestor of the justified block", invalidHash: common.Hash{0xe1}, want: map[common.Hash]string{ancestorRoot: "invalid", childRoot: "invalid", siblingRoot: "invalid"}},
+		{
+			name: "justified block with an evicted hash", invalidHash: common.Hash{0xe2},
+			setup: func(f *ForkChoiceStore, _ *forkNodesTestGraph) { f.eth2Roots.Remove(justifiedRoot) },
+			want:  map[common.Hash]string{ancestorRoot: "valid", childRoot: "invalid", siblingRoot: "valid"},
+		},
+		{
+			name: "anchor that is not exported", invalidHash: common.Hash{0xe1},
+			setup: anchorNotExported,
+			want:  map[common.Hash]string{childRoot: "invalid", siblingRoot: "invalid"},
+		},
+		{
+			name: "anchor above the invalid parent of the justified block", invalidHash: common.Hash{0xe1},
+			justified: childRoot,
+			setup: func(f *ForkChoiceStore, graph *forkNodesTestGraph) {
+				anchorNotExported(f, graph)
+				f.invalidatedExecutionPayloads.Store(common.Hash{0xe2}, &optimisticPayload{})
+			},
+			want: map[common.Hash]string{siblingRoot: "invalid"},
+		},
+		{
+			name: "anchor above the pruned parent of the justified block", invalidHash: common.Hash{0xe1},
+			justified: childRoot,
+			setup: func(f *ForkChoiceStore, graph *forkNodesTestGraph) {
+				anchorNotExported(f, graph)
+				delete(graph.headers, justifiedRoot)
+				delete(graph.blocks, justifiedRoot)
+			},
+			want: map[common.Hash]string{siblingRoot: "invalid"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, graph := newPreGloasForkNodesTestStore(t)
+			addPreGloasForkNodesTestBlock(f, graph, 11, ancestorRoot, common.Hash{}, common.Hash{0xe1})
+			addPreGloasForkNodesTestBlock(f, graph, 12, justifiedRoot, ancestorRoot, common.Hash{0xe2})
+			addPreGloasForkNodesTestBlock(f, graph, 13, childRoot, justifiedRoot, common.Hash{0xe3})
+			addPreGloasForkNodesTestBlock(f, graph, 14, siblingRoot, ancestorRoot, common.Hash{0xe4})
+			justified := cmp.Or(test.justified, justifiedRoot)
+			f.justifiedCheckpoint.Store(solid.Checkpoint{Root: justified})
+			for _, leaf := range []common.Hash{childRoot, siblingRoot} {
+				if leaf != justified {
+					f.accountWeights(map[common.Hash]uint64{leaf: 32}, f.weights, nil, justified, leaf)
+				}
+			}
+			if test.setup != nil {
+				test.setup(f, graph)
+			}
+			if test.invalidHash != (common.Hash{}) {
+				f.invalidatedExecutionPayloads.Store(test.invalidHash, &optimisticPayload{})
+			}
+
+			validity := make(map[common.Hash]string)
+			for _, node := range f.ForkNodes() {
+				validity[node.BlockRoot] = node.Validity
+			}
+			require.Equal(t, test.want, validity)
+		})
+	}
+}
+
+func TestForkNodesGloasValidity(t *testing.T) {
+	const none, validated, notValidated, invalidated = execution_client.PayloadStatusNone, execution_client.PayloadStatusValidated, execution_client.PayloadStatusNotValidated, execution_client.PayloadStatusInvalidated
+	type statuses []execution_client.PayloadStatus
+	for _, test := range []struct {
+		name    string
+		stored  bool // whether the envelope is stored
+		answers statuses
+		err     error
+		want    string
+	}{
+		{name: "no envelope", want: "valid"},
+		{name: "validated", stored: true, answers: statuses{validated}, want: "valid"},
+		{name: "not validated", stored: true, answers: statuses{notValidated}, want: "optimistic"},
+		{name: "not validated, failed to store", answers: statuses{notValidated}, want: "optimistic"},
+		{name: "not validated, then invalidated", stored: true, answers: statuses{notValidated, invalidated}, want: "invalid"},
+		// Forward sync can store the envelope before the first answer.
+		{name: "invalidated after it was stored", stored: true, answers: statuses{invalidated}, want: "invalid"},
+		{name: "invalidated before it was stored", answers: statuses{invalidated}, want: "invalid"},
+		{name: "envelope rejected", answers: statuses{invalidated}, err: execution_client.ErrInvalidEnvelope, want: "invalid"},
+		{name: "no status for a stored envelope", stored: true, answers: statuses{none}, want: "valid"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, graph, root := newForkNodesTestStore(t)
+			graph.payloadsUndecided = true
+			var err error
+			f.verifiedExecutionPayload, err = lru.New[common.Hash, struct{}](1)
+			require.NoError(t, err)
+			f.verifiedExecutionPayloadHashes, err = f.newVerifiedExecutionPayloadHashes(1)
+			require.NoError(t, err)
+			childRoot, grandchildRoot, emptyChildRoot := common.Hash{0xbb}, common.Hash{0xcc}, common.Hash{0xdd}
+			addForkNodesTestBlock(f, graph, childRoot, root, 12)
+			addForkNodesTestBlock(f, graph, grandchildRoot, childRoot, 13)
+			addForkNodesTestBlock(f, graph, emptyChildRoot, root, 14)
+			f.updateChildren(11, root, childRoot)
+			f.updateChildren(11, root, emptyChildRoot)
+			f.updateChildren(12, childRoot, grandchildRoot)
+			anchorHash, rootHash := common.Hash{1}, common.Hash{2}
+			// OnBlock accepts a child on the FULL variant only after the envelope is stored.
+			childParentHash, wantChild := anchorHash, "valid"
+			if test.stored {
+				childParentHash, wantChild = rootHash, test.want
+			}
+			for blockRoot, hashes := range map[common.Hash][2]common.Hash{
+				root:           {anchorHash, rootHash},
+				childRoot:      {childParentHash, {3}},
+				grandchildRoot: {childParentHash, {4}}, // on the EMPTY variant of child
+				emptyChildRoot: {anchorHash, {5}},      // on the EMPTY variant of root
+			} {
+				setForkNodesTestBid(graph, blockRoot, hashes[0], hashes[1])
+			}
+			graph.noEnvelope = map[common.Hash]bool{root: !test.stored, childRoot: true, grandchildRoot: true, emptyChildRoot: true}
+			for _, blockRoot := range []common.Hash{childRoot, grandchildRoot, emptyChildRoot} {
+				require.NoError(t, f.validateParentPayloadPath(graph.blocks[blockRoot].Block, false))
+			}
+			for _, answer := range test.answers {
+				f.RecordGloasPayloadResult(root, &cltypes.Eth1Block{ParentHash: anchorHash, BlockHash: rootHash}, answer, test.err)
+			}
+
+			// The other blocks have no envelope, so they have the validity of the chain they build on.
+			want := []ForkNode{
+				{Slot: 11, BlockRoot: root, Weight: 32, Validity: test.want, ExecutionBlock: rootHash},
+				{Slot: 12, BlockRoot: childRoot, ParentRoot: root, Validity: wantChild, ExecutionBlock: common.Hash{3}},
+				{Slot: 13, BlockRoot: grandchildRoot, ParentRoot: childRoot, Validity: wantChild, ExecutionBlock: common.Hash{4}},
+				{Slot: 14, BlockRoot: emptyChildRoot, ParentRoot: root, Validity: "valid", ExecutionBlock: common.Hash{5}},
+			}
+			require.Equal(t, want, f.ForkNodes())
+
+			// The caches can evict the result of the payload.
+			f.verifiedExecutionPayload.Purge()
+			f.verifiedExecutionPayloadHashes.Purge()
+			require.Empty(t, f.executionPayloadRoots)
+			require.Equal(t, want, f.ForkNodes())
+		})
+	}
+}
+
+func TestForkNodesGloasInvalidJustifiedChain(t *testing.T) {
+	f, graph, justifiedRoot := newForkNodesTestStore(t)
+	grandparentRoot, parentRoot, childRoot := common.Hash{0x99}, common.Hash{0xbb}, common.Hash{0xcc}
+	addForkNodesTestBlock(f, graph, grandparentRoot, common.Hash{}, 9)
+	addForkNodesTestBlock(f, graph, parentRoot, grandparentRoot, 10)
+	addForkNodesTestBlock(f, graph, justifiedRoot, parentRoot, 11)
+	addForkNodesTestBlock(f, graph, childRoot, justifiedRoot, 12)
+	f.updateChildren(11, justifiedRoot, childRoot)
+	anchorHash, rejectedHash := common.Hash{1}, common.Hash{2}
+	for blockRoot, hashes := range map[common.Hash][2]common.Hash{
+		grandparentRoot: {anchorHash, rejectedHash},
+		parentRoot:      {rejectedHash, {3}}, // on the FULL variant of grandparent
+		justifiedRoot:   {rejectedHash, {4}}, // on the EMPTY variant of parent
+		childRoot:       {rejectedHash, {5}}, // on the EMPTY variant of justified
+	} {
+		setForkNodesTestBid(graph, blockRoot, hashes[0], hashes[1])
+	}
+	graph.noEnvelope = map[common.Hash]bool{parentRoot: true, justifiedRoot: true, childRoot: true}
+	f.RecordGloasPayloadResult(grandparentRoot, &cltypes.Eth1Block{ParentHash: anchorHash, BlockHash: rejectedHash}, execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
+
+	require.Equal(t, []ForkNode{
+		{Slot: 11, BlockRoot: justifiedRoot, ParentRoot: parentRoot, Weight: 32, Validity: "invalid", ExecutionBlock: common.Hash{4}},
+		{Slot: 12, BlockRoot: childRoot, ParentRoot: justifiedRoot, Validity: "invalid", ExecutionBlock: common.Hash{5}},
+	}, f.ForkNodes())
+}
+
+func TestForkNodesPreGloasAnswerWithoutStatus(t *testing.T) {
+	f, graph := newPreGloasForkNodesTestStore(t)
+	graph.payloadsUndecided = true
+	root, hash := common.Hash{1}, common.Hash{0xe1}
+	addPreGloasForkNodesTestBlock(f, graph, 11, root, common.Hash{}, hash)
+	f.weights[root] = 32
+	f.MarkPayloadStatus(root, hash, execution_client.PayloadStatusNone)
+	require.True(t, graph.IsPayloadUnavailable(root))
+
+	nodes := f.ForkNodes()
+	require.Len(t, nodes, 1)
+	require.Equal(t, "optimistic", nodes[0].Validity)
+}
+
+func TestForkNodesGloasSameBid(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		status     execution_client.PayloadStatus
+		err        error
+		bothStored bool // the second block has an envelope too, without an answer
+		want       string
+		wantSecond string
+	}{
+		{name: "validated", status: execution_client.PayloadStatusValidated, want: "valid", wantSecond: "valid"},
+		{name: "not validated", status: execution_client.PayloadStatusNotValidated, want: "optimistic", wantSecond: "valid"},
+		{name: "not validated, both stored", status: execution_client.PayloadStatusNotValidated, bothStored: true, want: "optimistic", wantSecond: "optimistic"},
+		{name: "invalidated", status: execution_client.PayloadStatusInvalidated, want: "invalid", wantSecond: "valid"},
+		{name: "envelope rejected", status: execution_client.PayloadStatusInvalidated, err: execution_client.ErrInvalidEnvelope, want: "invalid", wantSecond: "valid"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, graph, root := newForkNodesTestStore(t)
+			graph.payloadsUndecided = true
+			firstRoot, secondRoot := common.Hash{0xbb}, common.Hash{0xcc}
+			graph.noEnvelope = map[common.Hash]bool{root: true, firstRoot: test.status == execution_client.PayloadStatusInvalidated, secondRoot: !test.bothStored}
+			anchorHash, rootHash, sharedHash := common.Hash{1}, common.Hash{2}, common.Hash{3}
+			setForkNodesTestBid(graph, root, anchorHash, rootHash)
+			for _, blockRoot := range []common.Hash{firstRoot, secondRoot} {
+				addForkNodesTestBlock(f, graph, blockRoot, root, 12)
+				f.updateChildren(11, root, blockRoot)
+				setForkNodesTestBid(graph, blockRoot, anchorHash, sharedHash)
+			}
+			f.RecordGloasPayloadResult(firstRoot, &cltypes.Eth1Block{ParentHash: anchorHash, BlockHash: sharedHash}, test.status, test.err)
+
+			require.ElementsMatch(t, []ForkNode{
+				{Slot: 11, BlockRoot: root, Weight: 32, Validity: "valid", ExecutionBlock: rootHash},
+				{Slot: 12, BlockRoot: firstRoot, ParentRoot: root, Validity: test.want, ExecutionBlock: sharedHash},
+				{Slot: 12, BlockRoot: secondRoot, ParentRoot: root, Validity: test.wantSecond, ExecutionBlock: sharedHash},
+			}, f.ForkNodes())
+		})
+	}
+}
+
+// Prune runs without f.mu.
+func TestForkNodesPruneDuringRead(t *testing.T) {
+	root := common.Hash{1}
+	forkNodes := func(pruneRead int) ([]ForkNode, int) {
+		f, graph := newPreGloasForkNodesTestStore(t)
+		addPreGloasForkNodesTestBlock(f, graph, 11, root, common.Hash{}, common.Hash{0xe1})
+		f.weights[root] = 32
+		f.eth2Roots.Remove(root)
+		f.invalidatedExecutionPayloads.Store(common.Hash{0xe1}, &optimisticPayload{})
+		reads := 0
+		graph.onGetBlock = func() {
+			reads++
+			if reads == pruneRead {
+				delete(graph.headers, root)
+				delete(graph.blocks, root)
+			}
+		}
+		return f.ForkNodes(), reads
+	}
+
+	nodes, reads := forkNodes(0)
+	require.Len(t, nodes, 1)
+	require.Equal(t, "invalid", nodes[0].Validity)
+	for pruneRead := 1; pruneRead <= reads; pruneRead++ {
+		nodes, _ := forkNodes(pruneRead)
+		require.Empty(t, nodes, "prune at read %d", pruneRead)
+	}
+}
+
+func TestForkNodesGloasAncestorPruneDuringRead(t *testing.T) {
+	forkNodes := func(pruneRead int) ([]ForkNode, int) {
+		f, graph, justifiedRoot := newForkNodesTestStore(t)
+		ancestorRoot := common.Hash{0x99}
+		addForkNodesTestBlock(f, graph, ancestorRoot, common.Hash{}, 10)
+		addForkNodesTestBlock(f, graph, justifiedRoot, ancestorRoot, 11)
+		anchorHash, invalidHash := common.Hash{1}, common.Hash{2}
+		for blockRoot, hashes := range map[common.Hash][2]common.Hash{
+			ancestorRoot:  {anchorHash, invalidHash},
+			justifiedRoot: {anchorHash, {3}}, // on the EMPTY variant of ancestor
+		} {
+			setForkNodesTestBid(graph, blockRoot, hashes[0], hashes[1])
+		}
+		graph.noEnvelope = map[common.Hash]bool{ancestorRoot: true, justifiedRoot: true}
+		var err error
+		f.verifiedExecutionPayloadHashes, err = lru.New[common.Hash, common.Hash](4)
+		require.NoError(t, err)
+		payload := &cltypes.Eth1Block{ParentHash: anchorHash, BlockHash: invalidHash}
+		f.RecordGloasPayloadResult(ancestorRoot, payload, execution_client.PayloadStatusInvalidated, nil)
+		reads := 0
+		graph.onGetBlock = func() {
+			reads++
+			if reads == pruneRead {
+				delete(graph.headers, ancestorRoot)
+				delete(graph.blocks, ancestorRoot)
+			}
+		}
+		return f.ForkNodes(), reads
+	}
+
+	_, reads := forkNodes(0)
+	for pruneRead := 0; pruneRead <= reads; pruneRead++ {
+		nodes, _ := forkNodes(pruneRead)
+		require.Len(t, nodes, 1)
+		require.Equal(t, "valid", nodes[0].Validity, "prune at read %d", pruneRead)
+	}
+}
+
+func TestForkNodesGloasInvalidAnchor(t *testing.T) {
+	anchorParentHash, anchorHash := common.Hash{1}, common.Hash{2}
+	for _, test := range []struct {
+		name        string
+		invalidHash common.Hash
+		wantEmpty   string // for the child on the EMPTY variant of the anchor
+	}{
+		{name: "parent payload", invalidHash: anchorParentHash, wantEmpty: "invalid"},
+		{name: "own payload", invalidHash: anchorHash, wantEmpty: "valid"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, graph, anchorRoot := newForkNodesTestStore(t)
+			emptyChildRoot, fullChildRoot := common.Hash{0xbb}, common.Hash{0xcc}
+			for childRoot, hashes := range map[common.Hash][2]common.Hash{emptyChildRoot: {anchorParentHash, {3}}, fullChildRoot: {anchorHash, {4}}} {
+				addForkNodesTestBlock(f, graph, childRoot, anchorRoot, 12)
+				setForkNodesTestBid(graph, childRoot, hashes[0], hashes[1])
+				f.updateChildren(11, anchorRoot, childRoot)
+			}
+			graph.noEnvelope = map[common.Hash]bool{emptyChildRoot: true, fullChildRoot: true}
+			graph.anchorRoot = anchorRoot
+			delete(graph.blocks, anchorRoot)
+			f.anchorExecutionPayloadBid = &cltypes.ExecutionPayloadBid{Slot: 11, ParentBlockHash: anchorParentHash, BlockHash: anchorHash}
+			f.RecordGloasPayloadResult(anchorRoot, &cltypes.Eth1Block{ParentHash: anchorParentHash, BlockHash: anchorHash}, execution_client.PayloadStatusNotValidated, nil)
+			for _, childRoot := range []common.Hash{emptyChildRoot, fullChildRoot} {
+				require.NoError(t, f.validateParentPayloadPath(graph.blocks[childRoot].Block, true))
+			}
+			f.invalidatedExecutionPayloads.Store(test.invalidHash, &optimisticPayload{})
+
+			require.ElementsMatch(t, []ForkNode{
+				{Slot: 11, BlockRoot: anchorRoot, Validity: "invalid", ExecutionBlock: anchorHash},
+				{Slot: 12, BlockRoot: emptyChildRoot, ParentRoot: anchorRoot, Validity: test.wantEmpty, ExecutionBlock: common.Hash{3}},
+				{Slot: 12, BlockRoot: fullChildRoot, ParentRoot: anchorRoot, Validity: "invalid", ExecutionBlock: common.Hash{4}},
+			}, f.ForkNodes())
 		})
 	}
 }
@@ -163,7 +663,7 @@ func TestForkNodesDoesNotUseStoreCheckpointsForAncestorAnchor(t *testing.T) {
 }
 
 func TestForkNodesGloasExportsPreparedWeight(t *testing.T) {
-	f, _, root := newForkNodesTestStore(t)
+	f, graph, root := newForkNodesTestStore(t)
 	f.checkpointStates.Store(f.JustifiedCheckpoint(), &checkpointState{
 		beaconConfig: f.beaconCfg, validatorSetSize: 4,
 		balances: []uint64{32, 16, 8, 4}, actives: []byte{15}, slasheds: []byte{0},
@@ -171,7 +671,8 @@ func TestForkNodesGloasExportsPreparedWeight(t *testing.T) {
 	f.setLatestMessage(1, LatestMessage{Slot: 12, Root: root, PayloadPresent: true})
 	f.setLatestMessage(2, LatestMessage{Slot: 11, Root: root})
 	executionHash := common.Hash{0xee}
-	f.eth2Roots.Add(root, executionHash)
+	setForkNodesTestBid(graph, root, common.Hash{0xff}, executionHash)
+	f.eth2Roots.Add(root, common.Hash{0xff})
 	_, _, err := f.GetHeadNode()
 	require.NoError(t, err)
 
@@ -322,7 +823,7 @@ func TestForkNodesGloasIgnoresBoostOutsideSubtree(t *testing.T) {
 	graph.onGetBlock = func() { blockReads++ }
 
 	require.Equal(t, withoutBoost, f.ForkNodes())
-	require.LessOrEqual(t, blockReads, 3)
+	require.LessOrEqual(t, blockReads, 10)
 }
 
 func TestForkNodesGloasBoostRequiresBlockAncestry(t *testing.T) {
