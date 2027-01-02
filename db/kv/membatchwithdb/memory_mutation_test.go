@@ -600,6 +600,211 @@ func TestDeleteCurrentAfterClearTable(t *testing.T) {
 	}
 }
 
+func newCursorBatch(t *testing.T, kind string, tx kv.TemporalTx) *membatchwithdb.MemoryMutation {
+	t.Helper()
+	var batch *membatchwithdb.MemoryMutation
+	var err error
+	if kind == "mdbx" {
+		batch, err = membatchwithdb.NewMemoryBatchMDBX(tx, t.TempDir(), log.New())
+	} else {
+		batch, err = membatchwithdb.NewMemoryBatch(tx)
+	}
+	require.NoError(t, err)
+	t.Cleanup(batch.Close)
+	return batch
+}
+
+// requireNoPosition checks that c selects no row, so neither reads nor deletes touch the table.
+func requireNoPosition(t *testing.T, tx kv.Tx, c kv.RwCursorDupSort, table string, rows ...string) {
+	t.Helper()
+	for _, read := range []func() ([]byte, []byte, error){c.Current, c.Next, c.NextDup, c.NextNoDup} {
+		k, v, err := read()
+		require.NoError(t, err)
+		require.Nil(t, k)
+		require.Nil(t, v)
+	}
+	require.NoError(t, c.DeleteCurrent())
+	require.Equal(t, rows, tableRows(t, tx, table))
+	require.NoError(t, c.DeleteCurrentDuplicates())
+	require.Equal(t, rows, tableRows(t, tx, table))
+}
+
+func TestDeleteCurrentAfterFailedSeek(t *testing.T) {
+	type seek struct {
+		name, table string
+		run         func(kv.RwCursorDupSort) ([]byte, []byte, error)
+	}
+	var seeks []seek
+	for _, table := range []string{kv.HeaderNumber, kv.TblAccountHistoryVals} {
+		seeks = append(seeks,
+			seek{"exact", table, func(c kv.RwCursorDupSort) ([]byte, []byte, error) { return c.SeekExact([]byte("A")) }},
+			seek{"past end", table, func(c kv.RwCursorDupSort) ([]byte, []byte, error) { return c.Seek([]byte("Z")) }},
+		)
+	}
+	seeks = append(seeks,
+		seek{"both exact", kv.TblAccountHistoryVals, func(c kv.RwCursorDupSort) ([]byte, []byte, error) {
+			return c.SeekBothExact([]byte("B"), []byte("1"))
+		}},
+		seek{"both range", kv.TblAccountHistoryVals, func(c kv.RwCursorDupSort) ([]byte, []byte, error) {
+			v, err := c.SeekBothRange([]byte("A"), []byte("1"))
+			return nil, v, err
+		}},
+		seek{"both range past last duplicate", kv.TblAccountHistoryVals, func(c kv.RwCursorDupSort) ([]byte, []byte, error) {
+			v, err := c.SeekBothRange([]byte("B"), []byte("3"))
+			return nil, v, err
+		}},
+	)
+	for _, kind := range []string{"memory", "mdbx"} {
+		for _, origin := range []string{"database", "batch", "cleared"} {
+			for _, tc := range seeks {
+				t.Run(kind+"/"+origin+"/"+tc.table+"/"+tc.name, func(t *testing.T) {
+					_, tx := newTestTx(t)
+					batch := newCursorBatch(t, kind, tx)
+					var target kv.RwTx = batch
+					if origin == "database" {
+						target = tx
+					}
+					if origin == "cleared" {
+						require.NoError(t, batch.ClearTable(tc.table))
+					}
+					require.NoError(t, target.Put(tc.table, []byte("B"), []byte("2")))
+					c, err := batch.RwCursorDupSort(tc.table)
+					require.NoError(t, err)
+					defer c.Close()
+					checkCursorPair(t, c.First, "B", "2")
+
+					k, v, err := tc.run(c)
+					require.NoError(t, err)
+					require.Nil(t, k)
+					require.Nil(t, v)
+					requireNoPosition(t, batch, c, tc.table, "B=2")
+
+					checkCursorPair(t, func() ([]byte, []byte, error) { return c.SeekExact([]byte("B")) }, "B", "2")
+					require.NoError(t, c.DeleteCurrent())
+					require.Empty(t, tableRows(t, batch, tc.table))
+				})
+			}
+		}
+	}
+}
+
+func TestDeleteCurrentAfterEmptyFirstOrLast(t *testing.T) {
+	const table = kv.HeaderNumber
+	for _, kind := range []string{"memory", "mdbx"} {
+		for _, cleared := range []bool{false, true} {
+			for _, last := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/cleared=%t/last=%t", kind, cleared, last), func(t *testing.T) {
+					_, tx := newTestTx(t)
+					batch := newCursorBatch(t, kind, tx)
+					if cleared {
+						require.NoError(t, batch.ClearTable(table))
+					}
+					key := []byte("B")
+					require.NoError(t, batch.Put(table, key, []byte("2")))
+					c, err := batch.RwCursorDupSort(table)
+					require.NoError(t, err)
+					defer c.Close()
+					k, _, err := c.SeekExact([]byte("A"))
+					require.NoError(t, err)
+					require.Nil(t, k)
+
+					require.NoError(t, batch.Delete(table, key))
+					move := c.First
+					if last {
+						move = c.Last
+					}
+					k, _, err = move()
+					require.NoError(t, err)
+					require.Nil(t, k)
+					require.NoError(t, batch.Put(table, key, []byte("3")))
+					requireNoPosition(t, batch, c, table, "B=3")
+				})
+			}
+		}
+	}
+}
+
+func TestDeleteCurrentOnUnusedCursor(t *testing.T) {
+	const table = kv.HeaderNumber
+	for _, kind := range []string{"memory", "mdbx"} {
+		t.Run(kind, func(t *testing.T) {
+			_, tx := newTestTx(t)
+			require.NoError(t, tx.Put(table, []byte{}, []byte("1")))
+			batch := newCursorBatch(t, kind, tx)
+			c, err := batch.RwCursorDupSort(table)
+			require.NoError(t, err)
+			defer c.Close()
+			k, v, err := c.Current()
+			require.NoError(t, err)
+			require.Nil(t, k)
+			require.Nil(t, v)
+			require.NoError(t, c.DeleteCurrent())
+			require.NoError(t, c.DeleteCurrentDuplicates())
+			require.Equal(t, []string{"=1"}, tableRows(t, batch, table))
+		})
+	}
+}
+
+func TestClearTableDropsCursorPosition(t *testing.T) {
+	for _, kind := range []string{"memory", "mdbx"} {
+		for _, table := range []string{kv.HeaderNumber, kv.TblAccountHistoryVals} {
+			for _, origin := range []string{"database", "batch", "cleared"} {
+				for _, next := range []string{"A", "B"} {
+					t.Run(kind+"/"+table+"/"+origin+"/"+next, func(t *testing.T) {
+						_, tx := newTestTx(t)
+						batch := newCursorBatch(t, kind, tx)
+						var target kv.RwTx = batch
+						if origin == "database" {
+							target = tx
+						}
+						if origin == "cleared" {
+							require.NoError(t, batch.ClearTable(table))
+						}
+						require.NoError(t, target.Put(table, []byte("A"), []byte("1")))
+						c, err := batch.RwCursorDupSort(table)
+						require.NoError(t, err)
+						defer c.Close()
+						checkCursorPair(t, func() ([]byte, []byte, error) { return c.SeekExact([]byte("A")) }, "A", "1")
+
+						require.NoError(t, batch.ClearTable(table))
+						require.NoError(t, batch.Put(table, []byte(next), []byte("2")))
+						requireNoPosition(t, batch, c, table, next+"=2")
+
+						for _, move := range []func() ([]byte, []byte, error){c.First, c.Last} {
+							require.NoError(t, batch.ClearTable(table))
+							require.NoError(t, batch.Put(table, []byte(next), []byte("3")))
+							checkCursorPair(t, move, next, "3")
+							require.NoError(t, c.DeleteCurrent())
+							require.Empty(t, tableRows(t, batch, table))
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestDeleteCurrentAfterSeekBothRangeOnNilValue(t *testing.T) {
+	const table = kv.TblAccountHistoryVals
+	for _, kind := range []string{"memory", "mdbx"} {
+		t.Run(kind, func(t *testing.T) {
+			_, tx := newTestTx(t)
+			batch := newCursorBatch(t, kind, tx)
+			require.NoError(t, batch.ClearTable(table))
+			require.NoError(t, batch.Put(table, []byte("A"), nil))
+			require.NoError(t, batch.Put(table, []byte("B"), []byte("2")))
+			c, err := batch.RwCursorDupSort(table)
+			require.NoError(t, err)
+			defer c.Close()
+			v, err := c.SeekBothRange([]byte("A"), nil)
+			require.NoError(t, err)
+			require.Empty(t, v)
+			require.NoError(t, c.DeleteCurrent())
+			require.Equal(t, []string{"B=2"}, tableRows(t, batch, table))
+		})
+	}
+}
+
 func TestFirstAfterClearBucket(t *testing.T) {
 	_, rwTx := newTestTx(t)
 

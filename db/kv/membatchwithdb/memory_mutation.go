@@ -63,7 +63,7 @@ type MemoryMutation struct {
 }
 
 type tableDeletions struct {
-	cleared atomic.Bool
+	clears  atomic.Uint64
 	entries atomic.Pointer[sync.Map]
 	dups    atomic.Pointer[sync.Map]
 }
@@ -112,8 +112,15 @@ func (d *tableDeletions) deletedDups() []entry {
 	return pairs
 }
 
+func (d *tableDeletions) clearCount() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.clears.Load()
+}
+
 func (d *tableDeletions) isTableCleared() bool {
-	return d != nil && d.cleared.Load()
+	return d.clearCount() > 0
 }
 
 func (m *MemoryMutation) deletionTables() map[string]*tableDeletions {
@@ -654,6 +661,10 @@ func (s *rangeDupSortIter) Next() (k, v []byte, err error) {
 func (m *MemoryMutation) Delete(table string, k []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.deleteLocked(table, k)
+}
+
+func (m *MemoryMutation) deleteLocked(table string, k []byte) error {
 	d := m.tableDeletionsLocked(table)
 	entries := d.entries.Load()
 	if entries == nil {
@@ -671,6 +682,10 @@ func (m *MemoryMutation) DeleteRange(table string, from, to []byte, limit int) (
 func (m *MemoryMutation) deleteDup(table string, k, v []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.deleteDupLocked(table, k, v)
+}
+
+func (m *MemoryMutation) deleteDupLocked(table string, k, v []byte) error {
 	d := m.tableDeletionsLocked(table)
 	dups := d.dups.Load()
 	if dups == nil {
@@ -753,7 +768,10 @@ func (m *MemoryMutation) ListTables() ([]string, error) {
 func (m *MemoryMutation) ClearTable(bucket string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.tableDeletionsLocked(bucket).cleared.Store(true)
+	d := m.tableDeletionsLocked(bucket)
+	// Seeks do not take mu. The second count drops the position of a seek that runs during the clear.
+	d.clears.Add(1)
+	defer d.clears.Add(1)
 	return m.memTx.ClearTable(bucket)
 }
 
@@ -774,7 +792,7 @@ func (m *MemoryMutation) Flush(ctx context.Context, tx kv.RwTx) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if d.cleared.Load() {
+		if d.isTableCleared() {
 			if err := tx.ClearTable(bucket); err != nil {
 				return err
 			}
@@ -931,7 +949,7 @@ func (m *MemoryMutation) Diff() (*MemoryDiff, error) {
 		return nil, err
 	}
 	for bucket, d := range m.deletionTables() {
-		if d.cleared.Load() {
+		if d.isTableCleared() {
 			memDiff.clearedTableNames = append(memDiff.clearedTableNames, bucket)
 		}
 		if entries := d.entries.Load(); entries != nil {
