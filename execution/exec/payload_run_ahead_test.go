@@ -366,21 +366,35 @@ func TestRunAheadHintsAddressesInCalldata(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		data []byte
+		free int
 		want []common.Address
 	}{
-		{"nested calls", nested, []common.Address{first, second}},
-		{"more than the bound", repeated, many[:1024]},
+		{"nested calls", nested, 2048, []common.Address{first, second}},
+		{"more than the bound", repeated, 2048, many[:1024]},
+		{"full channel", nested, 1, []common.Address{first}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, bra, _ := newRunAheadDB(t, []runAheadContract{{addr: mempoolWarmupTo, code: []byte{byte(vm.STOP)}}})
 			header, body := runAheadPayload(t, 10_000_000, tc.data...)
-			queue, hints := make(chan runAheadKey, 2*runAheadHints), make(chan runAheadKey, runAheadHints)
-			require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-				rounds, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue, hints)
-				require.Equal(t, 1, rounds)
+			queue, hints := make(chan runAheadKey), make(chan runAheadKey, tc.free)
+			asks := make(chan int, 1)
+			go func() {
+				n := 0
+				for k := range queue {
+					n++
+					k.loads.Done()
+				}
+				asks <- n
+			}()
+			rounds := 0
+			err := db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) (err error) {
+				rounds, err = bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue, hints)
 				return err
-			}))
-			require.Empty(t, queue, "the run must not ask for a hinted address")
+			})
+			close(queue)
+			require.NoError(t, err)
+			require.Zero(t, <-asks, "the run must not ask for a hinted address")
+			require.Equal(t, 1, rounds)
 			close(hints)
 			var hinted []common.Address
 			for k := range hints {
