@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
@@ -106,6 +107,6 @@ func TestVotesForBlockWithMismatchedBlobHashesAreRejected(t *testing.T) {
 	for name, vote := range votes {
 		err := vote()
 		require.ErrorContains(t, err, "failed validation", name)
-		require.NotErrorIs(t, err, ErrIgnore, name)
+		require.False(t, serviceinterface.IsIgnore(err), name)
 	}
 }

@@ -352,6 +352,11 @@ func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {
 		require.True(t, disk.IsPayloadProcessed(root))
 		disk.badBlocks.Delete(root)
 
+		withVerdict(func() { disk.MarkBlobHashMismatch(root, 1) })
+		require.True(t, disk.FailedStateTransition(root))
+		require.True(t, disk.IsPayloadProcessed(root))
+		disk.badBlocks.Delete(root)
+
 		markFailed()
 		withVerdict(clearFailed)
 		require.False(t, disk.FailedStateTransition(root))
