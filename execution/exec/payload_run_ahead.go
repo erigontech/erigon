@@ -49,6 +49,7 @@ const (
 	runAheadRounds       = 4
 	runAheadAccountReads = 8
 	runAheadQueue        = 1024
+	runAheadHints        = 1024
 )
 
 type runAheadConfig struct {
@@ -304,3 +305,5 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 	}
 	return rounds, nil
 }
+
+func calldataAddresses(data []byte) [][]byte { return nil }

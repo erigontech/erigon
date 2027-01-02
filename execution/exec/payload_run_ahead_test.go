@@ -17,6 +17,7 @@
 package exec
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"errors"
@@ -153,11 +154,11 @@ func newRunAheadDB(t *testing.T, contracts []runAheadContract) (kv.TemporalRoDB,
 	return db, bra, stateCache
 }
 
-func runAheadPayload(t *testing.T, gas uint64) (*types.Header, *types.Body) {
+func runAheadPayload(t *testing.T, gas uint64, data ...byte) (*types.Header, *types.Body) {
 	t.Helper()
 	header := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000})
 	header.BaseFee, header.ExcessBlobGas = uint256.NewInt(1), new(uint64)
-	txn, err := types.SignTx(types.NewTransaction(0, mempoolWarmupTo, new(uint256.Int), gas, uint256.NewInt(1), nil), *types.LatestSignerForChainID(nil), runAheadKeyPair)
+	txn, err := types.SignTx(types.NewTransaction(0, mempoolWarmupTo, new(uint256.Int), gas, uint256.NewInt(1), data), *types.LatestSignerForChainID(nil), runAheadKeyPair)
 	require.NoError(t, err)
 	return header, &types.Body{Transactions: types.Transactions{txn}}
 }
@@ -289,6 +290,75 @@ func TestRunAheadReplacesGuessedCode(t *testing.T) {
 	warmPayload(t, db, bra, 10_000_000)
 	_, ok := stateCache.View(nil).Get(kv.StorageDomain, append(last.addr[:], last.slots[0]...))
 	require.True(t, ok, "only the real code reads slot 1")
+}
+
+func TestRunAheadGoesOnAfterAGuessReverts(t *testing.T) {
+	contracts := cloneLoopContracts()
+	for i := range runAheadItems {
+		clone := &contracts[i+1]
+		clone.code = program.New().Push(i + 1).Op(vm.SLOAD).AssertEq(uint64(i+2)<<8 | 1).Op(vm.STOP).Bytes()
+		clone.slots = [][]byte{mempoolWarmupSlot(byte(i + 1))}
+	}
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	warmPayload(t, db, bra, 10_000_000)
+	loaded, total := loadedRunAheadSlots(stateCache, contracts)
+	require.Equal(t, total, loaded, "a guess that reverts one call must not hide the slots of the calls after it")
+}
+
+func TestRunAheadKeepsARevertWithoutGuesses(t *testing.T) {
+	callee := runAheadClone(1)
+	code := program.New().Call(nil, callee, 0, 0, 0, 0, 0).Op(vm.SLOAD, vm.STOP).Bytes()
+	contracts := []runAheadContract{
+		{addr: mempoolWarmupTo, code: code, slots: [][]byte{mempoolWarmupSlot(0), mempoolWarmupSlot(1)}},
+		{addr: callee, code: program.New().Push0().Push0().Op(vm.REVERT).Bytes()},
+	}
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	warmPayload(t, db, bra, 10_000_000)
+	_, failed := stateCache.View(nil).Get(kv.StorageDomain, append(mempoolWarmupTo[:], mempoolWarmupSlot(0)...))
+	_, succeeded := stateCache.View(nil).Get(kv.StorageDomain, append(mempoolWarmupTo[:], mempoolWarmupSlot(1)...))
+	require.True(t, failed, "the slot read after a failed call")
+	require.False(t, succeeded, "the slot read after a successful call")
+}
+
+func TestRunAheadAsksForAddressesInCalldata(t *testing.T) {
+	first, second := common.Address{0: 0xaa, 19: 1}, common.Address{0: 0xbb, 19: 2}
+	word := func(tail ...byte) []byte { return common.LeftPadBytes(tail, 32) }
+	data := []byte{0x09, 0x5e, 0xa7, 0xb3}
+	data = append(data, word(first[:]...)...)
+	data = append(data, word(0x27, 0x10)...)
+	data = append(data, bytes.Repeat([]byte{0xff}, 32)...)
+	data = append(data, word(second[:]...)...)
+	data = append(data, second[:]...)
+	db, bra, _ := newRunAheadDB(t, slotLoopContracts())
+	header, body := runAheadPayload(t, 10_000_000, data...)
+	queue := make(chan runAheadKey, runAheadQueue)
+	var asked []common.Address
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for k := range queue {
+			if k.domain == kv.AccountsDomain {
+				asked = append(asked, common.Address(k.key))
+			}
+			k.loads.Done()
+		}
+	}()
+	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		_, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
+		return err
+	}))
+	close(queue)
+	<-done
+	require.Equal(t, []common.Address{first, second}, asked)
+}
+
+func TestRunAheadBoundsCalldataAddresses(t *testing.T) {
+	var data []byte
+	for i := range 2 * runAheadHints {
+		addr := common.Address{0: 0xaa, 18: byte(i >> 8), 19: byte(i)}
+		data = append(data, common.LeftPadBytes(addr[:], 32)...)
+	}
+	require.Len(t, calldataAddresses(data), runAheadHints)
 }
 
 func TestRunAheadStopsAfterFourRounds(t *testing.T) {
