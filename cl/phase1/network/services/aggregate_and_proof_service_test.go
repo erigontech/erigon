@@ -1773,7 +1773,7 @@ func TestGetSignaturesOnAggregatePassesDecodedAggregateKey(t *testing.T) {
 
 func TestGetSignaturesOnAggregateRejectsInvalidParticipantKey(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
-	validator := s.ValidatorSet().Get(1).Clone().(solid.Validator)
+	validator := slices.Clone(s.ValidatorSet().Get(1))
 	validator.SetPublicKey([48]byte(bytes.Repeat([]byte{0xff}, 48)))
 	s.SetValidatorAtIndex(1, validator)
 
@@ -1787,7 +1787,7 @@ func TestGetSignaturesOnAggregateRejectsCancellingKeys(t *testing.T) {
 	require.NoError(t, err)
 	affine := new(blst.P1Affine).Uncompress(pk[:])
 	require.NotNil(t, affine)
-	validator := s.ValidatorSet().Get(1).Clone().(solid.Validator)
+	validator := slices.Clone(s.ValidatorSet().Get(1))
 	validator.SetPublicKey([48]byte(new(blst.P1).Sub(affine).ToAffine().Compress()))
 	s.SetValidatorAtIndex(1, validator)
 
