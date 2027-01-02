@@ -205,6 +205,7 @@ func newUDPv5(ctx context.Context, conn UDPConn, ln *enode.LocalNode, cfg Config
 	t.talk = newTalkSystem(t)
 	tab, err := newTable(t, t.db, cfg)
 	if err != nil {
+		cancelCloseCtx()
 		return nil, err
 	}
 	t.tab = tab

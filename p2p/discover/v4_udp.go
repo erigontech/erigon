@@ -148,6 +148,7 @@ func ListenV4(c UDPConn, ln *enode.LocalNode, cfg Config) (*UDPv4, error) {
 
 	tab, err := newTable(t, ln.Database(), cfg)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	t.tab = tab

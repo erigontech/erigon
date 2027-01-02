@@ -103,7 +103,7 @@ func detectOutboundIP(unspecified net.IP) net.IP {
 	return conn.LocalAddr().(*net.UDPAddr).IP
 }
 
-func NewUDPv5Listener(ctx context.Context, cfg *P2PConfig, discCfg discover.Config, logger log.Logger) (*discover.UDPv5, error) {
+func NewUDPv5Listener(ctx context.Context, cfg *P2PConfig, discCfg discover.Config, logger log.Logger) (_ *discover.UDPv5, err error) {
 	var (
 		ipAddr = cfg.IpAddr
 		port   = cfg.Port
@@ -131,11 +131,15 @@ func NewUDPv5Listener(ctx context.Context, cfg *P2PConfig, discCfg discover.Conf
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			conn.Close()
+		}
+	}()
 	boundUDPPort := conn.LocalAddr().(*net.UDPAddr).Port
 
 	localNode, err := newLocalNode(ctx, discCfg.PrivateKey, ip, cfg.ExternalIP, boundUDPPort, int(cfg.TCPPort), cfg.TmpDir, logger)
 	if err != nil {
-		conn.Close()
 		return nil, err
 	}
 
@@ -143,7 +147,6 @@ func NewUDPv5Listener(ctx context.Context, cfg *P2PConfig, discCfg discover.Conf
 	net, err := discover.ListenV5(ctx, conn, localNode, discCfg)
 	if err != nil {
 		localNode.Database().Close()
-		conn.Close()
 		return nil, err
 	}
 	return net, nil
