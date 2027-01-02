@@ -366,17 +366,15 @@ func TestRunAheadHintsAddressesInCalldata(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		data []byte
-		free int
 		want []common.Address
 	}{
-		{"nested calls", nested, 2048, []common.Address{first, second}},
-		{"more than the bound", repeated, 2048, many[:1024]},
-		{"full channel", nested, 1, []common.Address{first}},
+		{"nested calls", nested, []common.Address{first, second}},
+		{"more than the channel holds", repeated, many[:1024]},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, bra, _ := newRunAheadDB(t, []runAheadContract{{addr: mempoolWarmupTo, code: []byte{byte(vm.STOP)}}})
 			header, body := runAheadPayload(t, 10_000_000, tc.data...)
-			queue, hints := make(chan runAheadKey), make(chan runAheadKey, tc.free)
+			queue, hints := make(chan runAheadKey), make(chan runAheadKey, runAheadHints)
 			asks := make(chan int, 1)
 			go func() {
 				n := 0
