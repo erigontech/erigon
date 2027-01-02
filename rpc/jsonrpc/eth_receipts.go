@@ -341,7 +341,11 @@ func (api *APIImpl) publishHeadLogs(head *headBlockLogs) {
 	}
 }
 
-func applyFiltersV3(txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, end uint64, crit filters.FilterCriteria, asc order.By) (out stream.U64, err error) {
+func applyFiltersV3(txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, end uint64, crit filters.FilterCriteria, asc order.By) (stream.U64, error) {
+	return applyIndexClausesV3(txNumsReader, tx, begin, end, logIndexClauses(crit), asc)
+}
+
+func applyIndexClausesV3(txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, end uint64, clauses [][]kv.IndexKey, asc order.By) (out stream.U64, err error) {
 	//[from,to)
 	var fromTxNum, toTxNum uint64
 	c, err := tx.Cursor(kv.MaxTxNum)
@@ -362,11 +366,10 @@ func applyFiltersV3(txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, 
 
 	if asc {
 		toTxNum++
-	} else {
+	} else if toTxNum > 0 {
 		toTxNum--
 	}
 
-	clauses := logIndexClauses(crit)
 	if len(clauses) == 0 {
 		if asc == order.Asc {
 			return stream.Range[uint64](fromTxNum, toTxNum), nil
@@ -410,6 +413,38 @@ func (api *BaseAPI) logTxn(ctx context.Context, tx kv.TemporalTx, number uint64,
 		return block.Transactions()[index], nil
 	}
 	return nil, fmt.Errorf("transaction not found at block %d, index %d", number, index)
+}
+
+// logReceipt returns one transaction's receipt without post-state: from the receipt cache,
+// persisted receipts, or by re-executing only that transaction. Callers that already hold txn pass
+// it; others pass nil along with any cached block or txnHashes to avoid re-reading the transaction.
+func (api *BaseAPI) logReceipt(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, block *types.Block, txn types.Transaction, txnHashes []common.Hash, cacheable bool, txIndex int, txNum uint64) (*types.Receipt, error) {
+	if r, ok := api.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, txIndex); ok {
+		return r, nil
+	}
+	var txnHash common.Hash
+	var err error
+	switch {
+	case txn != nil:
+		txnHash = txn.Hash()
+	case txIndex >= 0 && txIndex < len(txnHashes):
+		txnHash = txnHashes[txIndex]
+	case block != nil:
+		if txn, err = api.logTxn(ctx, tx, header.Number.Uint64(), txIndex, block); err != nil {
+			return nil, err
+		}
+		txnHash = txn.Hash()
+	}
+	r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txnHash, cacheable)
+	if err != nil || ok {
+		return r, err
+	}
+	if txn == nil {
+		if txn, err = api.logTxn(ctx, tx, header.Number.Uint64(), txIndex, block); err != nil {
+			return nil, err
+		}
+	}
+	return api.receiptsGenerator.GetReceipt(ctx, cfg, tx, header, txn, txIndex, txNum, nil)
 }
 
 func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end uint64, crit filters.FilterCriteria, rangeLimit int, maxResults int) (types.Logs, error) {
@@ -467,39 +502,9 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 			continue
 		}
 
-		if r, ok := api.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, txIndex); ok {
-			logs, err = appendRPCLogs(logs, r.Logs, filter, header.Time, maxResults)
-			if err != nil {
-				return nil, err
-			}
-			continue
-		}
-
-		var txn types.Transaction
-		var txnHash common.Hash
-		if txIndex >= 0 && txIndex < len(txnHashes) {
-			txnHash = txnHashes[txIndex]
-		} else if block != nil {
-			txn, err = api.logTxn(ctx, tx, blockNum, txIndex, block)
-			if err != nil {
-				return nil, err
-			}
-			txnHash = txn.Hash()
-		}
-		r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txnHash, cacheable)
+		r, err := api.logReceipt(ctx, tx, chainConfig, header, block, nil, txnHashes, cacheable, txIndex, txNum)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			if txn == nil {
-				txn, err = api.logTxn(ctx, tx, blockNum, txIndex, block)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if r, err = api.receiptsGenerator.GetReceipt(ctx, chainConfig, tx, header, txn, txIndex, txNum, nil); err != nil {
-				return nil, err
-			}
 		}
 
 		logs, err = appendRPCLogs(logs, r.Logs, filter, header.Time, maxResults)

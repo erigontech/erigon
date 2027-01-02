@@ -17,6 +17,8 @@
 package jsonrpc
 
 import (
+	"slices"
+
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -119,6 +121,8 @@ func APIList(db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPool txpoolproto.Tx
 		})
 	}
 
+	traceEnabled := slices.Contains(cfg.API, "trace")
+
 	for _, enabledAPI := range cfg.API {
 		switch enabledAPI {
 		case "eth":
@@ -131,6 +135,11 @@ func APIList(db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPool txpoolproto.Tx
 				Namespace: "eth",
 				Public:    true,
 				Service:   NewEthSyncingSubscriptionAPI(filters, logger),
+				Version:   "1.0",
+			}, rpc.API{
+				Namespace: "eth",
+				Public:    true,
+				Service:   NewQueryAPI(base, db, traceEnabled),
 				Version:   "1.0",
 			})
 		case "debug":
