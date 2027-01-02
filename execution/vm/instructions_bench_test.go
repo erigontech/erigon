@@ -266,8 +266,8 @@ func BenchmarkOpMstore(bench *testing.B) {
 	value := *uint256.NewInt(0x1337)
 
 	for bench.Loop() {
-		callContext.Stack.push(value)
-		callContext.Stack.push(memStart)
+		callContext.Stack.push(&value)
+		callContext.Stack.push(&memStart)
 		opMstore(pc, evm, callContext)
 	}
 }
@@ -284,8 +284,8 @@ func BenchmarkOpMstore8(bench *testing.B) {
 	value := *uint256.NewInt(0x1337)
 
 	for bench.Loop() {
-		callContext.Stack.push(value)
-		callContext.Stack.push(memStart)
+		callContext.Stack.push(&value)
+		callContext.Stack.push(&memStart)
 		opMstore8(pc, evm, callContext)
 	}
 }
@@ -302,8 +302,8 @@ func BenchmarkOpReturn(bench *testing.B) {
 	offset := uint256.Int{}
 
 	for bench.Loop() {
-		callContext.Stack.push(size)
-		callContext.Stack.push(offset)
+		callContext.Stack.push(&size)
+		callContext.Stack.push(&offset)
 		_, retSink, _ = opReturn(pc, evm, callContext)
 	}
 }
@@ -330,8 +330,8 @@ func BenchmarkOpKeccak256(bench *testing.B) {
 	start := uint256.Int{}
 
 	for bench.Loop() {
-		callContext.Stack.push(*uint256.NewInt(32))
-		callContext.Stack.push(start)
+		callContext.Stack.push(uint256.NewInt(32))
+		callContext.Stack.push(&start)
 		opKeccak256(pc, evm, callContext)
 		callContext.Stack.pop()
 	}
@@ -352,7 +352,7 @@ func opBenchmark(b *testing.B, op executionFunc, args ...string) {
 	for b.Loop() {
 		for _, arg := range byteArgs {
 			a := *new(uint256.Int).SetBytes(arg)
-			callContext.Stack.push(a)
+			callContext.Stack.push(&a)
 		}
 		op(pc, evm, callContext)
 		callContext.Stack.popCopy()
@@ -389,10 +389,10 @@ func BenchmarkLog3(b *testing.B) {
 			for b.Loop() {
 				ts.WithTxContext(1, 0)
 				for range 3 {
-					scope.Stack.push(uint256.Int{})
+					scope.Stack.push(new(uint256.Int))
 				}
-				scope.Stack.push(*uint256.NewInt(uint64(size)))
-				scope.Stack.push(*uint256.NewInt(offset))
+				scope.Stack.push(uint256.NewInt(uint64(size)))
+				scope.Stack.push(uint256.NewInt(offset))
 				if _, _, err := op(0, evm, scope); err != nil {
 					b.Fatal(err)
 				}
@@ -504,8 +504,8 @@ func BenchmarkExpNegativeOne(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				scope.Stack.Reset()
-				scope.Stack.push(tc.exponent)
-				scope.Stack.push(tc.base)
+				scope.Stack.push(&tc.exponent)
+				scope.Stack.push(&tc.base)
 				if _, _, err := opExp(0, nil, scope); err != nil {
 					b.Fatal(err)
 				}
@@ -538,8 +538,8 @@ func BenchmarkOpTransientStorage(b *testing.B) {
 			addr := accounts.InternAddress(common.Address{1})
 			scope := withTestStack(&CallContext{Contract: *NewContract(addr, addr, uint256.Int{})})
 			tstore := func(key, val uint256.Int) {
-				scope.Stack.push(val)
-				scope.Stack.push(key)
+				scope.Stack.push(&val)
+				scope.Stack.push(&key)
 				opTstore(0, evm, scope)
 			}
 			one := *uint256.NewInt(1)
@@ -559,7 +559,7 @@ func BenchmarkOpTransientStorage(b *testing.B) {
 				}
 				switch {
 				case !c.tstore:
-					scope.Stack.push(key)
+					scope.Stack.push(&key)
 					opTload(0, evm, scope)
 					scope.Stack.drop()
 				case c.fixedValue:
