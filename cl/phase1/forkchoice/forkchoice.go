@@ -1198,15 +1198,20 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 	// A block that builds on an invalid block is invalid too. Not every ancestor is exported, so this walks
 	// the whole chain of each node and checks each block once.
 	invalid := make(map[common.Hash]bool)
-	var unchecked []common.Hash
+	type chainBlock struct {
+		root common.Hash
+		slot uint64
+	}
+	var unchecked []chainBlock
 	for i := range forkNodes {
 		node := &forkNodes[i]
 		full := ForkChoiceNode{Root: node.BlockRoot, PayloadStatus: cltypes.PayloadStatusFull}
-		hash, _ := f.executionHead(full)
-		// Another block of the slot can have the same bid, so look for this block's own envelope. One that the
-		// execution client rejects is not stored, and the result of a stored one can be evicted.
-		_, hasResult := f.executionPayloadRoots[hash][node.BlockRoot]
-		hasEnvelope := hasResult || f.HasEnvelope(node.BlockRoot) || f.IsEnvelopeRejected(node.BlockRoot)
+		_, isGloas := f.executionHead(full)
+		// Another block of the slot can have the same bid, so look for this block's own envelope.
+		hasEnvelope := f.HasEnvelope(node.BlockRoot)
+		// An envelope that gets INVALID before it is stored is never stored, but its payload is marked unavailable. An
+		// answer without a status sets the same mark, in Gloas only for a stored envelope.
+		rejected := isGloas && !hasEnvelope && f.forkGraph.IsPayloadUnavailable(node.BlockRoot)
 		// OnBlock can publish an INVALID verdict without f.mu, and the block is not optimistic from then on.
 		// Read this before the walk, so that a node is not valid between its optimistic and its invalid state.
 		optimistic := f.IsRootOptimistic(node.BlockRoot) || (hasEnvelope && f.IsNodeOptimistic(full))
@@ -1219,18 +1224,18 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 			if !has {
 				break
 			}
-			unchecked = append(unchecked, root)
+			unchecked = append(unchecked, chainBlock{root, header.Slot})
 			root = header.ParentRoot
 		}
 		chainInvalid := invalid[root]
-		for _, root := range slices.Backward(unchecked) {
-			chainInvalid = chainInvalid || f.nodeInvalid(root)
-			invalid[root] = chainInvalid
+		for _, block := range slices.Backward(unchecked) {
+			chainInvalid = chainInvalid || f.nodeInvalid(block.root, block.slot)
+			invalid[block.root] = chainInvalid
 		}
 		unchecked = unchecked[:0]
 
 		switch {
-		case chainInvalid, hasEnvelope && f.fullPayloadInvalid(node.BlockRoot):
+		case chainInvalid, rejected, hasEnvelope && f.fullPayloadInvalid(node.BlockRoot):
 			// The block's own rejected payload is not recorded for its children: they can build on EMPTY.
 			node.Validity = "invalid"
 		case optimistic:
@@ -1243,12 +1248,16 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 
 // nodeInvalid reports whether a block and all its children are invalid. It does not look at the older ancestors,
 // or at the block's own payload in Gloas.
-func (f *ForkChoiceStore) nodeInvalid(root common.Hash) bool {
+func (f *ForkChoiceStore) nodeInvalid(root common.Hash, slot uint64) bool {
 	if f.cutOffByInvalidation(root) {
 		return true
 	}
 	if bid := f.executionPayloadBid(root); bid != nil {
 		return f.executionHashMarkedInvalid(bid.ParentBlockHash)
+	}
+	// A prune can remove a Gloas block and its bid during the walk. The checks below would find its own payload.
+	if f.computeEpochAtSlot(slot) >= f.beaconCfg.GloasForkEpoch {
+		return false
 	}
 	if f.payloadExecutionHashInvalidated(root) {
 		return true
