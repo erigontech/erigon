@@ -162,6 +162,10 @@ func TestAddAfterUnsubscribeDoesNotOrphanStore(t *testing.T) {
 }
 
 func TestLogsEvictionBatchesRemoteFilterUpdate(t *testing.T) {
+	synctest.Test(t, testLogsEvictionBatchesRemoteFilterUpdate)
+}
+
+func testLogsEvictionBatchesRemoteFilterUpdate(t *testing.T) {
 	f := newTestFilters(t)
 
 	var updates atomic.Int32
@@ -187,6 +191,7 @@ func TestLogsEvictionBatchesRemoteFilterUpdate(t *testing.T) {
 		_, ok := f.logsSubs.logsFilters.Get(id)
 		require.False(t, ok)
 	}
+	synctest.Wait()
 	require.EqualValues(t, 1, updates.Load())
 }
 

@@ -37,12 +37,16 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/notifications"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/node/privateapi"
+	"github.com/erigontech/erigon/node/shards"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -350,6 +354,86 @@ func TestSubscribeWhileTheStreamEnds(t *testing.T) {
 		case <-timeout:
 			t.Fatal("the next receipts stream did not get the filter")
 		}
+	})
+}
+
+// slowLogsStream is a server logs stream that waits for resume before it hands over a request, once paused.
+type slowLogsStream struct {
+	grpc.ServerStream
+	paused             *atomic.Bool
+	resume             chan struct{}
+	requests, sentLogs *atomic.Int32
+}
+
+func (s slowLogsStream) RecvMsg(m any) error {
+	err := s.ServerStream.RecvMsg(m)
+	if err == nil && s.paused.Load() {
+		s.requests.Add(1)
+		<-s.resume
+	}
+	return err
+}
+
+func (s slowLogsStream) SendMsg(m any) error {
+	if !m.(*remoteproto.SubscribeLogsReply).FilterApplied {
+		s.sentLogs.Add(1)
+	}
+	return s.ServerStream.SendMsg(m)
+}
+
+// TestRemovalsShareUpdatesOverGRPC removes many filters while erigon is slow to apply updates, and checks that erigon
+// gets few updates and then sends only the logs of the filter that is left.
+func TestRemovalsShareUpdatesOverGRPC(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := slowLogsStream{paused: &atomic.Bool{}, resume: make(chan struct{}), requests: &atomic.Int32{}, sentLogs: &atomic.Int32{}}
+		listener := bufconn.Listen(1024 * 1024)
+		server := grpc.NewServer(grpc.StreamInterceptor(func(srv any, st grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			if info.FullMethod != remoteproto.ETHBACKEND_SubscribeLogs_FullMethodName {
+				<-st.Context().Done()
+				return nil
+			}
+			slow := stream
+			slow.ServerStream = st
+			return handler(srv, slow)
+		}))
+		events := shards.NewNotifications(nil)
+		remoteproto.RegisterETHBACKENDServer(server, privateapi.NewEthBackendServer(t.Context(), nil, nil, events, nil, log.New(), nil, chain.AllProtocolChanges))
+		t.Cleanup(server.Stop)
+		go func() { _ = server.Serve(listener) }()
+		conn, err := grpc.NewClient("passthrough:///erigon", grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close()) })
+		f := rpchelper.New(t.Context(), rpchelper.DefaultFiltersConfig, NewRemoteBackend(remoteproto.NewETHBACKENDClient(conn), nil, nil), nil, nil, func() {}, log.New(), nil)
+		synctest.Wait()
+
+		subscribe := func(address common.Address) (<-chan *types.Log, rpchelper.LogsSubID) {
+			logs, id, err := f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{address}}, rpchelper.ProtocolWS)
+			require.NoError(t, err)
+			return logs, id
+		}
+		removed, kept := common.Address{1}, common.Address{0xff}
+		var ids []rpchelper.LogsSubID
+		for i := range 100 {
+			_, id := subscribe(common.Address{byte(i + 1)})
+			ids = append(ids, id)
+		}
+		logs, _ := subscribe(kept)
+
+		stream.paused.Store(true)
+		require.True(t, f.UnsubscribeLogs(ids[0]))
+		synctest.Wait()
+		for _, id := range ids[1:] {
+			require.True(t, f.UnsubscribeLogs(id))
+		}
+		close(stream.resume)
+		synctest.Wait()
+		require.EqualValues(t, 2, stream.requests.Load())
+
+		events.Events.OnLogs([]*notifications.LogNotification{{Log: &types.Log{Address: removed}}, {Log: &types.Log{Address: kept}}})
+		synctest.Wait()
+		require.EqualValues(t, 1, stream.sentLogs.Load())
+		require.Equal(t, kept, (<-logs).Address)
 	})
 }
 

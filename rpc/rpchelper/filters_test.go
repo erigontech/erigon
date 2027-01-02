@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"regexp"
 	"testing"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -416,6 +417,10 @@ func TestFilters_ThreeSubscriptionsWithDifferentCriteria(t *testing.T) {
 
 func TestFilters_SubscribeLogsGeneratesCorrectLogFilterRequest(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testSubscribeLogsGeneratesCorrectLogFilterRequest)
+}
+
+func testSubscribeLogsGeneratesCorrectLogFilterRequest(t *testing.T) {
 	var lastFilterRequest *remoteproto.LogsFilterRequest
 	loadRequester := func(r *remoteproto.LogsFilterRequest) error {
 		lastFilterRequest = r
@@ -486,6 +491,7 @@ func TestFilters_SubscribeLogsGeneratesCorrectLogFilterRequest(t *testing.T) {
 	// have empty addresses and topics between the two of them.  Effectively the state should be the same as the
 	// subscription in step 3
 	f.UnsubscribeLogs(id1)
+	synctest.Wait()
 	if lastFilterRequest.AllAddresses == false {
 		t.Error("4: expected all addresses to be true")
 	}
@@ -503,6 +509,7 @@ func TestFilters_SubscribeLogsGeneratesCorrectLogFilterRequest(t *testing.T) {
 	// specifies a topic.  All addresses should be present still.  The state should represent the single
 	// subscription in step 3
 	f.UnsubscribeLogs(id2)
+	synctest.Wait()
 	if !lastFilterRequest.AllAddresses {
 		t.Error("5: expected all addresses to be true")
 	}
@@ -519,6 +526,7 @@ func TestFilters_SubscribeLogsGeneratesCorrectLogFilterRequest(t *testing.T) {
 	// unsubscribing the last filter should leave us with false for the all addresses and all topics
 	// and nothing in the address or topics lists
 	f.UnsubscribeLogs(id3)
+	synctest.Wait()
 	if lastFilterRequest.AllAddresses {
 		t.Error("6: expected all addresses to be false")
 	}
@@ -860,6 +868,10 @@ func TestFilters_ThreeReceiptsSubscriptionsWithDifferentCriteria(t *testing.T) {
 
 func TestFilters_SubscribeReceiptsGeneratesCorrectReceiptsFilterRequest(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testSubscribeReceiptsGeneratesCorrectReceiptsFilterRequest)
+}
+
+func testSubscribeReceiptsGeneratesCorrectReceiptsFilterRequest(t *testing.T) {
 	var lastFilterRequest *remoteproto.ReceiptsFilterRequest
 	loadRequester := func(r *remoteproto.ReceiptsFilterRequest) error {
 		lastFilterRequest = r
@@ -904,6 +916,7 @@ func TestFilters_SubscribeReceiptsGeneratesCorrectReceiptsFilterRequest(t *testi
 
 	// Unsubscribe the first filter (subscribe-all)
 	f.UnsubscribeReceipts(id1)
+	synctest.Wait()
 
 	// Now request should only have txHash1
 	if len(lastFilterRequest.TransactionHashes) != 1 {
@@ -926,6 +939,7 @@ func TestFilters_SubscribeReceiptsGeneratesCorrectReceiptsFilterRequest(t *testi
 
 	// Unsubscribe the second filter
 	f.UnsubscribeReceipts(id2)
+	synctest.Wait()
 
 	// Request should have only txHash2 and txHash3
 	if len(lastFilterRequest.TransactionHashes) != 2 {
@@ -934,6 +948,7 @@ func TestFilters_SubscribeReceiptsGeneratesCorrectReceiptsFilterRequest(t *testi
 
 	// Unsubscribe the last filter
 	f.UnsubscribeReceipts(id3)
+	synctest.Wait()
 
 	// Request should be nil (no active subscriptions)
 	if lastFilterRequest.TransactionHashes != nil {

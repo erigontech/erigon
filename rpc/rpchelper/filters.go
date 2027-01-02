@@ -100,11 +100,14 @@ type Filters struct {
 	// replaces its filter with each request it receives, so a stale snapshot
 	// delivered after a newer one would silently stop delivery of the newer
 	// subscription's events.
-	logsRequestMu     sync.Mutex
-	receiptsSubs      *ReceiptsFilterAggregator
-	receiptsRequestor atomic.Value
-	receiptsRequestMu sync.Mutex // see logsRequestMu
-	onNewSnapshot     func()
+	logsRequestMu sync.Mutex
+	// logsUpdateQueued is true while a removal's update waits for logsRequestMu: later removals share that update.
+	logsUpdateQueued     atomic.Bool
+	receiptsSubs         *ReceiptsFilterAggregator
+	receiptsRequestor    atomic.Value
+	receiptsRequestMu    sync.Mutex  // see logsRequestMu
+	receiptsUpdateQueued atomic.Bool // see logsUpdateQueued
+	onNewSnapshot        func()
 
 	logsStores         *concurrent.SyncMap[LogsSubID, types.Logs]
 	pendingHeadsStores *concurrent.SyncMap[HeadsSubID, []*types.Header]
@@ -790,9 +793,7 @@ func (ff *Filters) UnsubscribeReceipts(id ReceiptsSubID) bool {
 		return false
 	}
 	ff.releaseSubscription()
-	if err := ff.sendReceiptsFilterUpdate(false); err != nil {
-		ff.logger.Warn("Could not update remote receipts filter after unsubscribe", "err", err)
-	}
+	ff.queueRemoteUpdate("receipts", &ff.receiptsRequestMu, &ff.receiptsUpdateQueued, ff.sendReceiptsFilterUpdateLocked)
 	return true
 }
 
@@ -802,6 +803,10 @@ func (ff *Filters) UnsubscribeReceipts(id ReceiptsSubID) bool {
 func (ff *Filters) sendReceiptsFilterUpdate(ack bool) error {
 	ff.receiptsRequestMu.Lock()
 	defer ff.receiptsRequestMu.Unlock()
+	return ff.sendReceiptsFilterUpdateLocked(ack)
+}
+
+func (ff *Filters) sendReceiptsFilterUpdateLocked(ack bool) error {
 	rfr := ff.receiptsSubs.createFilterRequest()
 	rfr.Ack = ack
 	send, _ := ff.receiptsRequestor.Load().(func(*remoteproto.ReceiptsFilterRequest) error)
@@ -892,11 +897,26 @@ func (ff *Filters) removeLogsSubscription(id LogsSubID, pushRemote bool) bool {
 	return true
 }
 
-// updateRemoteLogsFilter pushes the aggregated filter state to the remote log source.
+// updateRemoteLogsFilter pushes the aggregated filter state to the remote log source after a removal.
 func (ff *Filters) updateRemoteLogsFilter() {
-	if err := ff.pushRemoteLogsFilter(false); err != nil {
-		ff.logger.Warn("Could not update remote logs filter", "err", err)
+	ff.queueRemoteUpdate("logs", &ff.logsRequestMu, &ff.logsUpdateQueued, ff.pushRemoteLogsFilterLocked)
+}
+
+// queueRemoteUpdate pushes a filter state after a removal, without making the caller wait. The
+// update asks for an ack, so the next one is built only after the server applied it: a slow
+// server does not get a queue of full filter states.
+func (ff *Filters) queueRemoteUpdate(kind string, requestMu *sync.Mutex, queued *atomic.Bool, pushLocked func(ack bool) error) {
+	if queued.Swap(true) {
+		return
 	}
+	go func() {
+		requestMu.Lock()
+		defer requestMu.Unlock()
+		queued.Store(false)
+		if err := pushLocked(true); err != nil {
+			ff.logger.Warn("Could not update remote filter after unsubscribe", "kind", kind, "err", err)
+		}
+	}()
 }
 
 // pushRemoteLogsFilter sends the aggregated filter state to the remote log source.
@@ -905,6 +925,10 @@ func (ff *Filters) updateRemoteLogsFilter() {
 func (ff *Filters) pushRemoteLogsFilter(ack bool) error {
 	ff.logsRequestMu.Lock()
 	defer ff.logsRequestMu.Unlock()
+	return ff.pushRemoteLogsFilterLocked(ack)
+}
+
+func (ff *Filters) pushRemoteLogsFilterLocked(ack bool) error {
 	lfr := ff.logsSubs.createFilterRequest()
 	lfr.Ack = ack
 	addresses, topics := ff.logsSubs.getAggMaps()
