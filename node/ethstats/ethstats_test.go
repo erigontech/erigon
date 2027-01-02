@@ -17,9 +17,13 @@
 package ethstats
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func TestStatsURLUsesPlaintextOnlyWhenAskedTo(t *testing.T) {
@@ -34,4 +38,15 @@ func TestStatsURLUsesPlaintextOnlyWhenAskedTo(t *testing.T) {
 	} {
 		require.Equal(t, tc.want, statsURL(tc.host), tc.host)
 	}
+}
+
+func TestBlockStatsNumberIsJSONNumber(t *testing.T) {
+	t.Parallel()
+	block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(21_000_000)}, nil)
+	enc, err := json.Marshal((&Service{}).assembleBlockStats(block, nil))
+	require.NoError(t, err)
+
+	var got map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(enc, &got))
+	require.Equal(t, "21000000", string(got["number"]))
 }
