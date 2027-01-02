@@ -69,12 +69,6 @@ type runAheadKey struct {
 	loads  *sync.WaitGroup
 }
 
-func (k runAheadKey) done() {
-	if k.loads != nil {
-		k.loads.Done()
-	}
-}
-
 func nextRunAheadKey(queue, hints <-chan runAheadKey) (k runAheadKey, ok bool) {
 	select {
 	case k, ok = <-queue:
@@ -251,7 +245,7 @@ func (bra *BlockReadAheader) runHeavyTxns(ctx context.Context, db kv.TemporalRoD
 			errs[i] = bra.loadRunAheadKeys(ctx, db, queue, hints, &loaded)
 			if alive.Add(-1) == 0 {
 				for k := range queue {
-					k.done()
+					k.loads.Done()
 				}
 			}
 		})
@@ -271,10 +265,12 @@ func (bra *BlockReadAheader) loadRunAheadKeys(ctx context.Context, db kv.Tempora
 	}
 	tx, err := db.BeginTemporalRo(ctx)
 	if err != nil {
-		select {
-		case queue <- k:
-		default:
-			k.done()
+		if k.loads != nil {
+			select {
+			case queue <- k:
+			default:
+				k.loads.Done()
+			}
 		}
 		return err
 	}
@@ -282,7 +278,9 @@ func (bra *BlockReadAheader) loadRunAheadKeys(ctx context.Context, db kv.Tempora
 	getter := readAheadGetter(tx, bra.stateCache, true)
 	for ; ok; k, ok = nextRunAheadKey(queue, hints) {
 		err := loadRunAheadKey(ctx, getter, k)
-		k.done()
+		if k.loads != nil {
+			k.loads.Done()
+		}
 		if err != nil {
 			return err
 		}
