@@ -69,7 +69,7 @@ func TestTemporalMemBatchConcurrentDomainAccess(t *testing.T) {
 		wg.Go(func() {
 			for i := range keysPerDomain {
 				key := fmt.Sprintf("%s-%03d", domain, i)
-				sd.putLatest(domain, key, []byte(key), uint64(i))
+				sd.putLatest(domain, key, []byte(key), uint64(i), nil)
 			}
 		})
 		wg.Go(func() {
@@ -109,7 +109,7 @@ func TestFlushDoesNotBlockReaders(t *testing.T) {
 		stepSize: 16,
 		metrics:  &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
 	}
-	sd.putLatest(kv.AccountsDomain, "acc", []byte("v"), 1)
+	sd.putLatest(kv.AccountsDomain, "acc", []byte("v"), 1, nil)
 
 	flushing := make(chan struct{})
 	readerDone := make(chan struct{})
@@ -166,7 +166,7 @@ func TestStorageWriteDoesNotWaitForOtherAccountReader(t *testing.T) {
 
 	written := make(chan struct{})
 	go func() {
-		sd.putLatest(kv.StorageDomain, writing, []byte{1}, 1)
+		sd.putLatest(kv.StorageDomain, writing, []byte{1}, 1, nil)
 		close(written)
 	}()
 	select {
@@ -204,12 +204,12 @@ func TestStoragePrefixScanDoesNotBlockOtherAccountWrite(t *testing.T) {
 	for b := byte(3); latestShardIndex(writing[:length.Addr]) == latestShardIndex(scanned[:length.Addr]); b++ {
 		writing = key(b)
 	}
-	sd.putLatest(kv.StorageDomain, scanned, []byte{1}, 1)
+	sd.putLatest(kv.StorageDomain, scanned, []byte{1}, 1, nil)
 
 	written := make(chan struct{})
 	err = sd.IteratePrefix(kv.StorageDomain, []byte(scanned[:length.Addr]), txWithAggTx{roTx, aggTx}, func(k, v []byte) (bool, error) {
 		go func() {
-			sd.putLatest(kv.StorageDomain, writing, []byte{1}, 1)
+			sd.putLatest(kv.StorageDomain, writing, []byte{1}, 1, nil)
 			close(written)
 		}()
 		select {
@@ -228,42 +228,82 @@ func TestStoragePrefixScanDoesNotBlockOtherAccountWrite(t *testing.T) {
 func TestPutLatest_NeverRewritesValuesInPlace(t *testing.T) {
 	t.Parallel()
 
-	// inMemHistoryReads picks which arm a later txNum takes: append, or overwrite
-	// the slot in place. Both must leave the earlier bytes alone.
-	for _, inMemHistoryReads := range []bool{true, false} {
-		t.Run(fmt.Sprintf("inMemHistoryReads=%v", inMemHistoryReads), func(t *testing.T) {
-			t.Parallel()
+	sd := &TemporalMemBatch{
+		stepSize: 16,
+		metrics:  &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
+	}
 
+	for _, next := range []struct {
+		name  string
+		val   string
+		txNum uint64
+	}{
+		{"same txNum", "second", 1},
+		{"later txNum", "third", 2},
+	} {
+		for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
+			key := "k-" + domain.String() + "-" + next.name
+			const want = "first-and-long-enough-to-be-reused"
+			sd.putLatest(domain, key, []byte(want), 1, nil)
+			borrowed, _, ok := sd.GetLatest(domain, []byte(key))
+			require.True(t, ok)
+			require.Equal(t, want, string(borrowed))
+
+			sd.putLatest(domain, key, []byte(next.val), next.txNum, nil)
+
+			require.Equal(t, want, string(borrowed),
+				"%s/%s: a borrowed value must survive a later write to its key", domain, next.name)
+		}
+	}
+}
+
+func TestSizeEstimateCountsClonedPrev(t *testing.T) {
+	t.Parallel()
+	prev := bytes.Repeat([]byte{0xab}, 24<<10)
+	for _, domain := range []kv.Domain{kv.StorageDomain, kv.AccountsDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
 			sd := &TemporalMemBatch{
-				stepSize:          16,
-				metrics:           &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
-				inMemHistoryReads: inMemHistoryReads,
+				stepSize: 16,
+				metrics:  &kvmetrics.DomainMetrics{Domains: map[kv.Domain]*kvmetrics.DomainIOMetrics{}},
 			}
 
-			// Each case is the FIRST write after the borrow, so the slot still holds
-			// the borrowed buffer when the arm runs. A shorter value fits that buffer,
-			// which is what an arm recycling it would overwrite.
-			for _, next := range []struct {
-				name  string
-				val   string
-				txNum uint64
-			}{
-				{"same txNum", "second", 1},
-				{"later txNum", "third", 2},
-			} {
-				for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
-					key := "k-" + domain.String() + "-" + next.name
-					const want = "first-and-long-enough-to-be-reused"
-					sd.putLatest(domain, key, []byte(want), 1)
-					borrowed, _, ok := sd.GetLatest(domain, []byte(key))
-					require.True(t, ok)
-					require.Equal(t, want, string(borrowed))
+			sd.putLatest(domain, "k", nil, 1, prev)
+			firstTouch := sd.SizeEstimate()
+			require.Equal(t, uint64(len("k")+len(prev)), firstTouch, "first-touch delete")
 
-					sd.putLatest(domain, key, []byte(next.val), next.txNum)
+			sd.putLatest(domain, "k", []byte("v"), 2, prev)
+			differingPrev := sd.SizeEstimate()
+			require.Equal(t, uint64(len("v")+len(prev)), differingPrev-firstTouch, "prev differs from chain head")
 
-					require.Equal(t, want, string(borrowed),
-						"%s/%s: a borrowed value must survive a later write to its key", domain, next.name)
-				}
+			sd.putLatest(domain, "k", []byte("w"), 3, []byte("v"))
+			require.Equal(t, uint64(len("w")), sd.SizeEstimate()-differingPrev, "prev reuses chain head")
+		})
+	}
+}
+
+func TestMergeUnwindsAroundHistoryWrites(t *testing.T) {
+	db, d := testDbAndDomain(t)
+	dt := d.beginForTests()
+	defer dt.Close()
+	for _, discard := range []bool{false, true} {
+		t.Run(fmt.Sprintf("discard=%t", discard), func(t *testing.T) {
+			parent, child := &TemporalMemBatch{stepSize: 16}, &TemporalMemBatch{stepSize: 16}
+			defer parent.Close()
+			defer child.Close()
+			parent.domainWriters[kv.AccountsDomain] = dt.NewWriter(db)
+			child.domainWriters[kv.AccountsDomain] = dt.NewWriter(db)
+			parent.Unwind(2, &[kv.DomainLen][]kv.DomainEntryDiff{})
+			require.NoError(t, parent.domainWriters[kv.AccountsDomain].h.AddPrevValue([]byte("key"), 3, []byte("old")))
+			child.Unwind(5, &[kv.DomainLen][]kv.DomainEntryDiff{})
+			if discard {
+				parent.DiscardWrites(kv.AccountsDomain)
+				child.DiscardWrites(kv.AccountsDomain)
+			}
+			require.NoError(t, parent.Merge(child))
+			if discard {
+				require.Len(t, parent.unwinds, 1)
+			} else {
+				require.Len(t, parent.unwinds, 2)
 			}
 		})
 	}
@@ -279,7 +319,7 @@ func TestMergeRejectedBatchKeepsReceiverUnchanged(t *testing.T) {
 	}
 	for _, receiverHasAccumulator := range []bool{false, true} {
 		sd, other := newBatch(), newBatch()
-		other.putLatest(kv.AccountsDomain, "k", []byte("v"), 1)
+		other.putLatest(kv.AccountsDomain, "k", []byte("v"), 1, nil)
 		if receiverHasAccumulator {
 			sd.currentChangesAccumulator = &changeset.StateChangeSet{}
 		} else {

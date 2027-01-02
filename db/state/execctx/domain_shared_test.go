@@ -23,11 +23,13 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -36,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -1250,6 +1253,11 @@ func TestSharedDomain_MergeUnwindAcrossStepBoundary(t *testing.T) {
 	// Merge sd2 into sd1. Both sides carry a non-nil unwindChangeset, so
 	// TemporalMemBatch.Merge takes the raw-merge branch.
 	require.NoError(sd1.Merge(ctx, unwindTarget, sd2, unwindTarget))
+	pending, _, err := sd1.GetLatest(kv.CommitmentDomain, rwTx, commitmenttest.StateKey())
+	require.NoError(err)
+	_, pendingBlock, _, err := commitmenttest.DecodeState(pending)
+	require.NoError(err)
+	require.Equal(unwindTarget, pendingBlock)
 
 	// Flush replays the combined raw changeset against MDBX.
 	require.NoError(sd1.Flush(ctx, rwTx))
@@ -2883,6 +2891,221 @@ func TestSharedDomain_MergeUnwindKeepsDeeperTarget(t *testing.T) {
 	mergeAndCheck(shallowTarget, deepTarget)
 }
 
+func newSharedDomainsBatch(t *testing.T) (kv.TemporalRwTx, *execctx.SharedDomains) {
+	t.Helper()
+	db := newTestDb(t, 4)
+	tx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(tx.Rollback)
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(sd.Close)
+	return tx, sd
+}
+
+func TestSharedDomain_HistoryOwnsEqualPrev(t *testing.T) {
+	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain} {
+		for _, source := range []string{"caller", "transaction"} {
+			t.Run(domain.String()+"/"+source, func(t *testing.T) {
+				tx, sd := newSharedDomainsBatch(t)
+				key := flushGoldenAddress(0x91)
+				if domain == kv.StorageDomain {
+					key = flushGoldenStorageKey(key, 1)
+				}
+				mem := sd.GetMemBatch()
+				require.NoError(t, mem.DomainPut(domain, string(key), []byte("first"), 1, nil))
+				prev := []byte("first")
+				if source == "transaction" {
+					require.NoError(t, mem.Flush(t.Context(), tx))
+					var err error
+					prev, _, err = tx.GetLatest(domain, key, kv.GetLatestOptions{})
+					require.NoError(t, err)
+				}
+				owned, _, ok := mem.GetLatest(domain, key)
+				require.True(t, ok)
+				require.Equal(t, owned, prev)
+				require.NotSame(t, &owned[0], &prev[0])
+				require.NoError(t, mem.DomainPut(domain, string(key), []byte("second"), 2, prev))
+				copy(prev, "xxxxx")
+				require.Equal(t, "first", string(owned))
+				require.NoError(t, mem.Flush(t.Context(), tx))
+				got, ok, err := tx.HistorySeek(domain, key, 2)
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, []byte("first"), got)
+
+				cursor, err := tx.CursorDupSort(statecfg.Schema.GetDomainCfg(domain).Hist.ValuesTable)
+				require.NoError(t, err)
+				defer cursor.Close()
+				txNum := binary.BigEndian.AppendUint64(nil, 2)
+				row, err := cursor.SeekBothRange(key, txNum)
+				require.NoError(t, err)
+				require.Equal(t, append(txNum, "first"...), row)
+			})
+		}
+	}
+}
+
+func TestSharedDomain_MergePreservesParentHistory(t *testing.T) {
+	for _, last := range []uint64{2, 3} {
+		t.Run(fmt.Sprintf("receiverThrough%d", last), func(t *testing.T) {
+			tx, sd := newSharedDomainsBatch(t)
+			key := flushGoldenAddress(0x91)
+			mem := sd.GetMemBatch()
+			for i := uint64(1); i <= last; i++ {
+				require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(key), []byte{byte(i)}, i, []byte{byte(i - 1)}))
+			}
+			child := newChildDomains(t, tx, sd)
+			flushGoldenPut(t, child, tx, kv.AccountsDomain, key, flushGoldenAccount(9), 2)
+			require.NoError(t, mem.Merge(child.GetMemBatch()))
+			require.NoError(t, mem.Flush(t.Context(), tx))
+			var got []string
+			cursor, err := tx.Cursor(kv.TblAccountHistoryVals)
+			require.NoError(t, err)
+			defer cursor.Close()
+			for k, v, err := cursor.First(); k != nil; k, v, err = cursor.Next() {
+				require.NoError(t, err)
+				got = append(got, fmt.Sprintf("%x", v))
+			}
+			want := []string{"000000000000000100", "000000000000000201", fmt.Sprintf("0000000000000002%02x", last)}
+			if last == 3 {
+				want = append(want, "000000000000000302")
+			}
+			if fmt.Sprint(want) != fmt.Sprint(got) {
+				t.Errorf("parent history rows: want %v, got %v", want, got)
+			}
+			n, err := tx.Count(kv.TblAccountHistoryKeys)
+			require.NoError(t, err)
+			if n != last {
+				t.Errorf("parent history-key rows: want %d, got %d", last, n)
+			}
+			valueCursor, err := tx.Cursor(kv.TblAccountVals)
+			require.NoError(t, err)
+			defer valueCursor.Close()
+			valueKey, value, err := valueCursor.First()
+			require.NoError(t, err)
+			require.Equal(t, append(bytes.Repeat([]byte{0xff}, 8), key...), valueKey)
+			wantValue := flushGoldenAccount(9)
+			if !bytes.Equal(wantValue, value) {
+				t.Errorf("parent value row: want %x, got %x", wantValue, value)
+			}
+			valueKey, value, err = valueCursor.Next()
+			require.NoError(t, err)
+			require.Nil(t, valueKey)
+			require.Nil(t, value)
+			if last == 3 {
+				value, ok, err := tx.GetAsOf(kv.AccountsDomain, key, 3)
+				require.NoError(t, err)
+				require.True(t, ok)
+				if !bytes.Equal(value, []byte{2}) {
+					t.Errorf("GetAsOf at txNum 3: want 02, got %x", value)
+				}
+			}
+		})
+	}
+}
+
+func TestMergeOverlapAdoptsChildValues(t *testing.T) {
+	tx, receiver := newSharedDomainsBatch(t)
+	keyA := flushGoldenAddress(0x91)
+	keyB := flushGoldenAddress(0x92)
+	mem := receiver.GetMemBatch()
+	require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(keyA), []byte{0x11}, 1, nil))
+	require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(keyA), []byte{0x14}, 5, []byte{0x11}))
+	require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(keyB), []byte{0x21}, 1, nil))
+	require.NoError(t, mem.DomainDel(kv.AccountsDomain, string(keyB), 5, []byte{0x21}))
+	child := newChildDomains(t, tx, receiver)
+	flushGoldenPut(t, child, tx, kv.AccountsDomain, keyA, flushGoldenAccount(0x15), 5)
+	flushGoldenPut(t, child, tx, kv.AccountsDomain, keyB, flushGoldenAccount(0x25), 5)
+	require.NoError(t, mem.Merge(child.GetMemBatch()))
+	require.NoError(t, mem.Flush(t.Context(), tx))
+
+	rows := func(table string) []string {
+		cursor, err := tx.Cursor(table)
+		require.NoError(t, err)
+		defer cursor.Close()
+		var rows []string
+		for key, value, err := cursor.First(); key != nil; key, value, err = cursor.Next() {
+			require.NoError(t, err)
+			rows = append(rows, fmt.Sprintf("%x:%x", key, value))
+		}
+		return rows
+	}
+	stepKey := func(step uint64, key []byte) []byte {
+		return append(binary.BigEndian.AppendUint64(nil, ^step), key...)
+	}
+	historyValue := func(txNum uint64, value []byte) []byte {
+		return append(binary.BigEndian.AppendUint64(nil, txNum), value...)
+	}
+	row := func(key, value []byte) string { return fmt.Sprintf("%x:%x", key, value) }
+	require.Equal(t, []string{
+		row(stepKey(1, keyA), flushGoldenAccount(0x15)),
+		row(stepKey(1, keyB), flushGoldenAccount(0x25)),
+		row(stepKey(0, keyA), []byte{0x11}),
+		row(stepKey(0, keyB), []byte{0x21}),
+	}, rows(kv.TblAccountVals))
+	require.Equal(t, []string{
+		row(keyA, historyValue(1, nil)),
+		row(keyA, historyValue(5, []byte{0x11})),
+		row(keyA, historyValue(5, []byte{0x14})),
+		row(keyB, historyValue(1, nil)),
+		row(keyB, historyValue(5, nil)),
+		row(keyB, historyValue(5, []byte{0x21})),
+	}, rows(kv.TblAccountHistoryVals))
+}
+
+func TestSharedDomain_UnwindEarlierCommittedBatch(t *testing.T) {
+	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			db := newTestDb(t, 4)
+			tx, err := db.BeginTemporalRw(t.Context())
+			require.NoError(t, err)
+			defer func() { tx.Rollback() }()
+			domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+			require.NoError(t, err)
+			key := flushGoldenAddress(0x91)
+			if domain == kv.StorageDomain {
+				key = flushGoldenStorageKey(key, 1)
+			} else if domain == kv.CommitmentDomain {
+				key = []byte{0xa0, 0x01}
+			}
+			want := flushGoldenAccount(0x10)
+			flushGoldenPut(t, domains, tx, domain, key, want, 1)
+			older := executeGoldenBlock(t, domains, tx, "unwind-committed", 2, func() {
+				flushGoldenPut(t, domains, tx, domain, key, flushGoldenAccount(0x20), 2)
+			})
+			require.NoError(t, domains.Flush(t.Context(), tx))
+			require.NoError(t, tx.Commit())
+			domains.Close()
+
+			tx, err = db.BeginTemporalRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			domains, err = execctx.NewSharedDomains(t.Context(), tx, log.New())
+			require.NoError(t, err)
+			defer domains.Close()
+			newer := executeGoldenBlock(t, domains, tx, "unwind-committed", 3, func() {
+				flushGoldenPut(t, domains, tx, domain, key, flushGoldenAccount(0x30), 3)
+			})
+			var diffs [kv.DomainLen][]kv.DomainEntryDiff
+			for d := range diffs {
+				diffs[d] = changeset.MergeDiffSets(newer.Diffs[d].GetDiffSet(), older.Diffs[d].GetDiffSet())
+			}
+			domains.Unwind(2, &diffs)
+			require.NoError(t, domains.Flush(t.Context(), tx))
+			require.NoError(t, tx.Commit())
+			roTx, err := db.BeginTemporalRo(t.Context())
+			require.NoError(t, err)
+			defer roTx.Rollback()
+			got, _, err := roTx.GetLatest(domain, key, kv.GetLatestOptions{})
+			require.NoError(t, err)
+			if !bytes.Equal(want, got) {
+				t.Fatalf("committed GetLatest after unwind: want %x, got %x", want, got)
+			}
+		})
+	}
+}
+
 func TestSharedDomain_DomainPutOwnedKeepsTheValue(t *testing.T) {
 	t.Parallel()
 
@@ -2952,6 +3175,484 @@ func TestSharedDomain_DeleteAccountNoCascadeKeepsStorageAndCode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSharedDomain_UnwindSameTxAfterFlush(t *testing.T) {
+	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			db := newTestDb(t, 1)
+			tx, err := db.BeginTemporalRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+			require.NoError(t, err)
+			defer domains.Close()
+			key := flushGoldenAddress(0x91)
+			if domain == kv.StorageDomain {
+				key = flushGoldenStorageKey(key, 1)
+			} else if domain == kv.CommitmentDomain {
+				key = []byte{0xa0, 0x01}
+			}
+			want := flushGoldenAccount(0x10)
+			flushGoldenPut(t, domains, tx, domain, key, want, 1)
+			change := executeGoldenBlock(t, domains, tx, "unwind-same-tx", 2, func() {
+				flushGoldenPut(t, domains, tx, domain, key, flushGoldenAccount(0x20), 2)
+			})
+			require.NoError(t, domains.Flush(t.Context(), tx))
+			flushGoldenPut(t, domains, tx, domain, key, flushGoldenAccount(0x30), 2)
+			var diffs [kv.DomainLen][]kv.DomainEntryDiff
+			diffs[domain] = change.Diffs[domain].GetDiffSet()
+			domains.Unwind(2, &diffs)
+			require.NoError(t, domains.Flush(t.Context(), tx))
+			require.NoError(t, tx.Commit())
+			roTx, err := db.BeginTemporalRo(t.Context())
+			require.NoError(t, err)
+			defer roTx.Rollback()
+			got, _, err := roTx.GetLatest(domain, key, kv.GetLatestOptions{})
+			require.NoError(t, err)
+			if !bytes.Equal(want, got) {
+				t.Fatalf("committed GetLatest after same-tx unwind: want %x, got %x", want, got)
+			}
+		})
+	}
+}
+
+func newChildDomains(t *testing.T, tx kv.TemporalRwTx, parent *execctx.SharedDomains) *execctx.SharedDomains {
+	t.Helper()
+	child, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(child.Close)
+	child.SetParent(parent)
+	return child
+}
+
+func TestMergeUnwoundChild(t *testing.T) {
+	address := flushGoldenAddress(0x91)
+	before, dropped, replacement := flushGoldenAccount(1), flushGoldenAccount(2), flushGoldenAccount(3)
+	for domain, key := range map[kv.Domain][]byte{
+		kv.AccountsDomain:   address,
+		kv.StorageDomain:    flushGoldenStorageKey(address, 1),
+		kv.CodeDomain:       address,
+		kv.CommitmentDomain: {0xa0, 0x01},
+	} {
+		for _, mode := range []string{"buffered", "flushed", "handed off", "unwound", "flushed child", "both flushed"} {
+			t.Run(domain.String()+"/"+mode, func(t *testing.T) {
+				tx, parent := newSharedDomainsBatch(t)
+				if mode == "unwound" {
+					parent.Unwind(1, &[kv.DomainLen][]kv.DomainEntryDiff{})
+				}
+				untouched := bytes.Clone(key)
+				untouched[len(key)-1]++
+				created := bytes.Clone(untouched)
+				created[len(key)-1]++
+				for _, k := range [][]byte{key, untouched} {
+					flushGoldenPut(t, parent, tx, domain, k, before, 1)
+				}
+				change := executeGoldenBlock(t, parent, tx, "old fork", 2, func() {
+					for _, k := range [][]byte{key, untouched, created} {
+						flushGoldenPut(t, parent, tx, domain, k, dropped, 2)
+					}
+				})
+				switch mode {
+				case "flushed", "both flushed":
+					require.NoError(t, parent.Flush(t.Context(), tx))
+				case "handed off":
+					out := make(chan kv.BufferedWrites, 2)
+					parent.SetBufferedOut(out, out, 0)
+					parent.HandOffBuffered()
+					parent.HandOffCommitment()
+					require.Len(t, out, 2)
+					for range 2 {
+						require.NoError(t, (<-out).Flush(t.Context(), tx))
+					}
+				}
+				child := newChildDomains(t, tx, parent)
+				var diffs [kv.DomainLen][]kv.DomainEntryDiff
+				diffs[domain] = change.Diffs[domain].GetDiffSet()
+				child.Unwind(2, &diffs)
+				flushGoldenPut(t, child, tx, domain, key, replacement, 3)
+				if mode == "flushed child" || mode == "both flushed" {
+					require.NoError(t, child.Flush(t.Context(), tx))
+				}
+				if mode == "flushed child" {
+					require.ErrorContains(t, parent.Merge(t.Context(), 2, child, 3), "flushed unwind")
+					got, _, err := parent.GetLatest(domain, tx, key)
+					require.NoError(t, err)
+					require.Equal(t, dropped, got)
+					got, _, err = child.GetLatest(domain, tx, key)
+					require.NoError(t, err)
+					require.Equal(t, replacement, got)
+					got, _, err = tx.GetLatest(domain, key, kv.GetLatestOptions{})
+					require.NoError(t, err)
+					require.Equal(t, replacement, got)
+					return
+				}
+				require.NoError(t, parent.Merge(t.Context(), 2, child, 3))
+				for _, k := range [][]byte{key, untouched} {
+					got, ok, err := parent.GetAsOf(domain, k, 3)
+					require.NoError(t, err)
+					require.True(t, ok)
+					if !bytes.Equal(got, before) {
+						t.Errorf("GetAsOf(%x, 3) = %x, want %x", k, got, before)
+					}
+				}
+				got, _, err := parent.GetLatest(domain, tx, created)
+				require.NoError(t, err)
+				require.Empty(t, got)
+				got, _, err = parent.GetLatest(domain, tx, untouched)
+				require.NoError(t, err)
+				require.Equal(t, before, got)
+				require.NoError(t, parent.Flush(t.Context(), tx))
+				got, _, err = tx.GetLatest(domain, created, kv.GetLatestOptions{})
+				require.NoError(t, err)
+				require.Empty(t, got)
+				for k, want := range map[string][]byte{string(key): replacement, string(untouched): before} {
+					got, _, err := tx.GetLatest(domain, []byte(k), kv.GetLatestOptions{})
+					require.NoError(t, err)
+					require.Equal(t, want, got)
+				}
+				require.NoError(t, parent.Flush(t.Context(), tx))
+				got, _, err = tx.GetLatest(domain, key, kv.GetLatestOptions{})
+				require.NoError(t, err)
+				require.Equal(t, replacement, got)
+			})
+		}
+	}
+}
+
+func TestSharedDomain_ConsecutiveUnwinds(t *testing.T) {
+	tx, seed := newSharedDomainsBatch(t)
+	k, j := flushGoldenAddress(1), flushGoldenAddress(2)
+	before, after := flushGoldenAccount(1), flushGoldenAccount(2)
+	for _, key := range [][]byte{k, j} {
+		flushGoldenPut(t, seed, tx, kv.AccountsDomain, key, before, 70)
+	}
+	write := func(sd *execctx.SharedDomains, key []byte, n uint64) *[kv.DomainLen][]kv.DomainEntryDiff {
+		cs := executeGoldenBlock(t, sd, tx, "old", n, func() {
+			flushGoldenPut(t, sd, tx, kv.AccountsDomain, key, after, n)
+		})
+		return &[kv.DomainLen][]kv.DomainEntryDiff{kv.AccountsDomain: cs.Diffs[kv.AccountsDomain].GetDiffSet()}
+	}
+	oldJ, oldK := write(seed, j, 90), write(seed, k, 120)
+	require.NoError(t, seed.Flush(t.Context(), tx))
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	sd.Unwind(100, oldK)
+	sd.Unwind(80, oldJ)
+	for _, key := range [][]byte{k, j} {
+		got, _, err := sd.GetLatest(kv.AccountsDomain, tx, key)
+		require.NoError(t, err)
+		assert.Equal(t, before, got)
+	}
+	require.NoError(t, sd.IndexAdd(kv.TracesToIdx, k, 110))
+	for range 2 {
+		require.NoError(t, sd.Flush(t.Context(), tx))
+		it, err := tx.IndexRange(kv.TracesToIdx, k, 0, -1, order.Asc, -1)
+		require.NoError(t, err)
+		got, err := stream.ToArrayU64(it)
+		require.NoError(t, err)
+		assert.Equal(t, []uint64{110}, got)
+	}
+}
+
+func TestMergeChildWithConsecutiveUnwinds(t *testing.T) {
+	tx, parent := newSharedDomainsBatch(t)
+	k, j := flushGoldenAddress(1), flushGoldenAddress(2)
+	change := executeGoldenBlock(t, parent, tx, "old", 120, func() {
+		flushGoldenPut(t, parent, tx, kv.AccountsDomain, k, flushGoldenAccount(1), 120)
+	})
+	child := newChildDomains(t, tx, parent)
+	child.Unwind(100, &[kv.DomainLen][]kv.DomainEntryDiff{kv.AccountsDomain: change.Diffs[kv.AccountsDomain].GetDiffSet()})
+	change = executeGoldenBlock(t, child, tx, "new", 150, func() {
+		flushGoldenPut(t, child, tx, kv.AccountsDomain, j, flushGoldenAccount(2), 150)
+	})
+	child.Unwind(140, &[kv.DomainLen][]kv.DomainEntryDiff{kv.AccountsDomain: change.Diffs[kv.AccountsDomain].GetDiffSet()})
+	require.NoError(t, parent.Merge(t.Context(), 120, child, 140))
+	for _, key := range [][]byte{k, j} {
+		got, _, err := parent.GetLatest(kv.AccountsDomain, tx, key)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	}
+	require.NoError(t, parent.Flush(t.Context(), tx))
+	for _, key := range [][]byte{k, j} {
+		got, _, err := tx.GetLatest(kv.AccountsDomain, key, kv.GetLatestOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	}
+}
+
+func TestMergeUnwindsAroundIndexWrites(t *testing.T) {
+	tx, parent := newSharedDomainsBatch(t)
+	key := flushGoldenAddress(1)
+	parent.Unwind(2, &[kv.DomainLen][]kv.DomainEntryDiff{})
+	require.NoError(t, parent.IndexAdd(kv.TracesToIdx, key, 3))
+	require.NoError(t, parent.IndexAdd(kv.TracesToIdx, key, 5))
+	child := newChildDomains(t, tx, parent)
+	child.Unwind(5, &[kv.DomainLen][]kv.DomainEntryDiff{})
+	require.NoError(t, parent.Merge(t.Context(), 4, child, 5))
+	require.NoError(t, parent.Flush(t.Context(), tx))
+	it, err := tx.IndexRange(kv.TracesToIdx, key, 0, -1, order.Asc, -1)
+	require.NoError(t, err)
+	got, err := stream.ToArrayU64(it)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{3}, got)
+}
+
+func TestBatchProjectsOnlyNewRows(t *testing.T) {
+	for _, mode := range []string{"flush", "hand off"} {
+		t.Run(mode, func(t *testing.T) {
+			tx, sd := newSharedDomainsBatch(t)
+			first, second := flushGoldenAddress(1), flushGoldenAddress(2)
+			flushGoldenPut(t, sd, tx, kv.AccountsDomain, first, flushGoldenAccount(1), 1)
+			if mode == "flush" {
+				require.NoError(t, sd.Flush(t.Context(), tx))
+			} else {
+				out := make(chan kv.BufferedWrites, 1)
+				sd.SetBufferedOut(out, nil, 0)
+				sd.HandOffBuffered()
+				require.Len(t, out, 1)
+				require.NoError(t, (<-out).Flush(t.Context(), tx))
+			}
+			putAndUnwind(t, sd, tx, kv.AccountsDomain, second, flushGoldenAccount(2), nil, 2)
+			flushGoldenPut(t, sd, tx, kv.AccountsDomain, second, flushGoldenAccount(3), 3)
+
+			delta, _ := newSharedDomainsBatch(t)
+			require.NoError(t, sd.Flush(t.Context(), delta))
+			for _, table := range []string{kv.TblAccountVals, kv.TblAccountHistoryVals, kv.TblAccountHistoryKeys} {
+				n, err := delta.Count(table)
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), n, table)
+			}
+			got, _, err := delta.GetLatest(kv.AccountsDomain, second, kv.GetLatestOptions{})
+			require.NoError(t, err)
+			require.Equal(t, flushGoldenAccount(3), got)
+		})
+	}
+}
+
+func TestBatchProjectionErrors(t *testing.T) {
+	for _, mode := range []string{"unwind", "hand off", "hand off commitment"} {
+		t.Run(mode, func(t *testing.T) {
+			tx, sd := newSharedDomainsBatch(t)
+			domain := kv.AccountsDomain
+			if mode == "hand off commitment" {
+				domain = kv.CommitmentDomain
+			}
+			key := string(make([]byte, etl.MaxKeyLen+1))
+			require.NoError(t, sd.GetMemBatch().DomainPut(domain, key, []byte{1}, 1, nil))
+			if mode == "unwind" {
+				sd.Unwind(1, nil)
+				require.ErrorContains(t, sd.Flush(t.Context(), tx), "bytes exceeds")
+				return
+			}
+			out := make(chan kv.BufferedWrites, 1)
+			sd.SetBufferedOut(out, out, 0)
+			if domain == kv.CommitmentDomain {
+				sd.HandOffCommitment()
+			} else {
+				sd.HandOffBuffered()
+			}
+			require.Len(t, out, 1)
+			require.ErrorContains(t, (<-out).Flush(t.Context(), tx), "bytes exceeds")
+		})
+	}
+}
+
+func TestSharedDomain_MergeFlushedChild(t *testing.T) {
+	tx, sd := newSharedDomainsBatch(t)
+	child := newChildDomains(t, tx, sd)
+	key := flushGoldenAddress(0x91)
+	require.NoError(t, child.GetMemBatch().DomainPut(kv.AccountsDomain, string(key), []byte{2}, 2, nil))
+	require.NoError(t, child.GetMemBatch().Flush(t.Context(), tx))
+	if err := sd.GetMemBatch().Merge(child.GetMemBatch()); err != nil {
+		t.Fatalf("merge of flushed child: want nil, got %v", err)
+	}
+	require.NoError(t, sd.GetMemBatch().Flush(t.Context(), tx))
+}
+
+func TestSharedDomain_MergeRejectsDiscardedWrites(t *testing.T) {
+	address := flushGoldenAddress(0x91)
+	storageKey := flushGoldenStorageKey(address, 1)
+	for _, tc := range []struct {
+		name     string
+		domain   kv.Domain
+		receiver bool
+	}{
+		{"child/accounts", kv.AccountsDomain, false},
+		{"child/storage", kv.StorageDomain, false},
+		{"child/code", kv.CodeDomain, false},
+		{"child/commitment", kv.CommitmentDomain, false},
+		{"child/rcache", kv.RCacheDomain, false},
+		{"receiver/accounts", kv.AccountsDomain, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.domain == kv.RCacheDomain {
+				saved := statecfg.Schema.RCacheDomain
+				statecfg.EnableHistoricalRCache()
+				t.Cleanup(func() { statecfg.Schema.RCacheDomain = saved })
+			}
+			tx, sd := newSharedDomainsBatch(t)
+			child := newChildDomains(t, tx, sd)
+			mem := sd.GetMemBatch()
+			key := address
+			if tc.domain == kv.StorageDomain {
+				key = storageKey
+			}
+			switch {
+			case tc.receiver:
+				require.NoError(t, child.GetMemBatch().DomainPut(tc.domain, string(key), []byte{2}, 2, nil))
+				sd.DiscardWrites(tc.domain)
+			case tc.domain == kv.RCacheDomain:
+				child.DiscardWrites(tc.domain)
+			default:
+				require.NoError(t, mem.DomainPut(tc.domain, string(key), []byte{1}, 1, nil))
+				require.NoError(t, child.GetMemBatch().DomainPut(tc.domain, string(key), []byte{2}, 2, []byte{1}))
+				child.DiscardWrites(tc.domain)
+			}
+			err := mem.Merge(child.GetMemBatch())
+			require.EqualError(t, err, fmt.Sprintf("can't merge batches with discarded writes in %s", tc.domain))
+			if tc.receiver || tc.domain == kv.RCacheDomain {
+				return
+			}
+			value, _, ok := mem.GetLatest(tc.domain, key)
+			require.True(t, ok)
+			require.Equal(t, []byte{1}, value)
+			require.NoError(t, mem.Flush(t.Context(), tx))
+			n, err := tx.Count(statecfg.Schema.GetDomainCfg(tc.domain).ValuesTable)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), n)
+			value, _, err = tx.GetLatest(tc.domain, key, kv.GetLatestOptions{})
+			require.NoError(t, err)
+			require.Equal(t, []byte{1}, value)
+		})
+	}
+
+	t.Run("child/accounts_and_storage", func(t *testing.T) {
+		tx, sd := newSharedDomainsBatch(t)
+		mem := sd.GetMemBatch()
+		require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(address), []byte{1}, 1, nil))
+		require.NoError(t, mem.DomainPut(kv.StorageDomain, string(storageKey), []byte{1}, 1, nil))
+		child := newChildDomains(t, tx, sd)
+		flushGoldenPut(t, child, tx, kv.AccountsDomain, address, flushGoldenAccount(2), 2)
+		flushGoldenPut(t, child, tx, kv.StorageDomain, storageKey, []byte{2}, 2)
+		child.DiscardWrites(kv.AccountsDomain)
+		child.DiscardWrites(kv.StorageDomain)
+		require.EqualError(t, mem.Merge(child.GetMemBatch()), "can't merge batches with discarded writes in accounts")
+		value, _, ok := mem.GetLatest(kv.AccountsDomain, address)
+		require.True(t, ok)
+		require.Equal(t, []byte{1}, value)
+		value, _, ok = mem.GetLatest(kv.StorageDomain, storageKey)
+		require.True(t, ok)
+		require.Equal(t, []byte{1}, value)
+		require.NoError(t, mem.Flush(t.Context(), tx))
+		for _, table := range []string{kv.TblAccountHistoryVals, kv.TblAccountHistoryKeys, kv.TblStorageHistoryVals, kv.TblStorageVals} {
+			n, err := tx.Count(table)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), n, table)
+		}
+	})
+}
+
+func TestSharedDomain_MergeNestedChild(t *testing.T) {
+	tx, sd := newSharedDomainsBatch(t)
+	child := newChildDomains(t, tx, sd)
+	grandchild := newChildDomains(t, tx, child)
+	greatgrandchild := newChildDomains(t, tx, grandchild)
+	key := flushGoldenAddress(0x91)
+	require.NoError(t, child.GetMemBatch().DomainPut(kv.AccountsDomain, string(key), []byte{1}, 1, nil))
+	require.NoError(t, grandchild.GetMemBatch().DomainPut(kv.AccountsDomain, string(key), []byte{2}, 2, []byte{1}))
+	require.NoError(t, greatgrandchild.GetMemBatch().DomainPut(kv.AccountsDomain, string(key), []byte{3}, 2, []byte{2}))
+	require.NoError(t, grandchild.GetMemBatch().Merge(greatgrandchild.GetMemBatch()))
+	require.NoError(t, child.GetMemBatch().Merge(grandchild.GetMemBatch()))
+	if err := sd.GetMemBatch().Merge(child.GetMemBatch()); err != nil {
+		t.Fatalf("merge of previously merged child: want nil, got %v", err)
+	}
+	require.NoError(t, sd.GetMemBatch().Flush(t.Context(), tx))
+
+	var historyRows []string
+	cursor, err := tx.Cursor(kv.TblAccountHistoryVals)
+	require.NoError(t, err)
+	defer cursor.Close()
+	for keyRow, value, err := cursor.First(); keyRow != nil; keyRow, value, err = cursor.Next() {
+		require.NoError(t, err)
+		historyRows = append(historyRows, fmt.Sprintf("%x:%x", keyRow, value))
+	}
+	require.Equal(t, []string{
+		fmt.Sprintf("%x:%x", key, binary.BigEndian.AppendUint64(nil, 1)),
+		fmt.Sprintf("%x:%x", key, append(binary.BigEndian.AppendUint64(nil, 2), 1)),
+		fmt.Sprintf("%x:%x", key, append(binary.BigEndian.AppendUint64(nil, 2), 2)),
+	}, historyRows)
+	value, _, err := tx.GetLatest(kv.AccountsDomain, key, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.Equal(t, []byte{3}, value)
+}
+
+func TestMergeLargeValueOverlapKeepsReceiverPrev(t *testing.T) {
+	tx, sd := newSharedDomainsBatch(t)
+	key := flushGoldenAddress(0x92)
+	mem := sd.GetMemBatch()
+	require.NoError(t, mem.DomainPut(kv.CodeDomain, string(key), []byte{'A'}, 1, nil))
+	require.NoError(t, mem.DomainPut(kv.CodeDomain, string(key), []byte{'B'}, 2, []byte{'A'}))
+	child := newChildDomains(t, tx, sd)
+	require.NoError(t, child.GetMemBatch().DomainPut(kv.CodeDomain, string(key), []byte{'C'}, 2, []byte{'B'}))
+	require.NoError(t, mem.Merge(child.GetMemBatch()))
+	require.NoError(t, mem.Flush(t.Context(), tx))
+
+	var historyRows []string
+	cursor, err := tx.Cursor(kv.TblCodeHistoryVals)
+	require.NoError(t, err)
+	defer cursor.Close()
+	for historyKey, historyValue, err := cursor.First(); historyKey != nil; historyKey, historyValue, err = cursor.Next() {
+		require.NoError(t, err)
+		historyRows = append(historyRows, fmt.Sprintf("%x:%x", historyKey, historyValue))
+	}
+	require.Equal(t, []string{
+		fmt.Sprintf("%x:%x", append(bytes.Clone(key), binary.BigEndian.AppendUint64(nil, 1)...), []byte(nil)),
+		fmt.Sprintf("%x:%x", append(bytes.Clone(key), binary.BigEndian.AppendUint64(nil, 2)...), []byte{'A'}),
+	}, historyRows)
+	value, ok, err := tx.GetAsOf(kv.CodeDomain, key, 2)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []byte{'A'}, value)
+}
+
+func TestFlushReadersRaceWithMarkFlushed(t *testing.T) {
+	tx, domains := newSharedDomainsBatch(t)
+	mem := domains.GetMemBatch()
+	accounts := make([][]byte, 400)
+	storage := make([][]byte, 400)
+	for i := range accounts {
+		accounts[i] = flushGoldenAddress(byte(i))
+		storage[i] = flushGoldenStorageKey(accounts[i], 1)
+		require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(accounts[i]), []byte{1}, 1, nil))
+		require.NoError(t, mem.DomainPut(kv.StorageDomain, string(storage[i]), []byte{1}, 1, nil))
+	}
+
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	read := func(domain kv.Domain, keys [][]byte) {
+		defer readers.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			for _, key := range keys {
+				mem.GetLatest(domain, key)
+				if _, _, err := mem.GetAsOf(domain, key, 2); err != nil {
+					panic(err)
+				}
+			}
+		}
+	}
+	readers.Add(2)
+	go read(kv.AccountsDomain, accounts)
+	go read(kv.StorageDomain, storage)
+	require.NoError(t, mem.Flush(t.Context(), tx))
+	close(done)
+	readers.Wait()
 }
 
 // With storage wiped in memory, DomainDelPrefix hides the account's stored slots without deleting each one.

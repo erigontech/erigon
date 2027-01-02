@@ -57,7 +57,7 @@ type headerNumberErrorReader struct {
 	err error
 }
 
-func TestBlockEndStateWithoutHistory(t *testing.T) {
+func TestBlockEndState(t *testing.T) {
 	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
 		t.Run(domain.String(), func(t *testing.T) {
 			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -67,7 +67,6 @@ func TestBlockEndStateWithoutHistory(t *testing.T) {
 			sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
 			require.NoError(t, err)
 			defer sd.Close()
-			sd.SetInMemHistoryReads(false)
 			changes := &changeset.StateChangeSet{}
 			sd.SetChangesetAccumulator(changes)
 			key := make([]byte, 20)

@@ -59,7 +59,6 @@ func BenchmarkApplyWritesAccounts(b *testing.B) {
 			_, tx, domains := NewTestRwTx(b)
 			domains.DiscardWrites(kv.AccountsDomain)
 			domains.DiscardWrites(kv.StorageDomain)
-			domains.SetInMemHistoryReads(false)
 			var views [2]WriteSetView
 			for j := range views {
 				ws := &WriteSet{}

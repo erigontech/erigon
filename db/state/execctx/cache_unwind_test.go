@@ -135,7 +135,6 @@ func TestCachesRepeatedUnwind(t *testing.T) {
 						require.NoError(t, err)
 						defer sd.Close()
 						sd.BindStateCache(sc)
-						sd.SetInMemHistoryReads(true)
 						direct, _, err := tx.GetAsOf(domain, key, 18)
 						require.NoError(t, err)
 						require.Equal(t, b, direct)

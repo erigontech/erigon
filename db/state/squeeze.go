@@ -549,7 +549,6 @@ func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB
 		domains.DiscardWrites(kv.AccountsDomain)
 		domains.DiscardWrites(kv.StorageDomain)
 		domains.DiscardWrites(kv.CodeDomain)
-		domains.SetInMemHistoryReads(false)
 		if cfg.Variant != commitment.VariantCommitmentV3 {
 			domains.EnableParaTrieDB(rwDb)
 		}
@@ -1214,7 +1213,11 @@ func rebuildCommitmentShard(ctx context.Context, sd *execctx.SharedDomains, tx k
 		"keysInShard", common.PrettyCounter(processed), "keysInRange", common.PrettyCounter(cfg.Keys))
 
 	sb := time.Now()
-	writer := sd.GetMemBatch().(*TemporalMemBatch).domainWriters[kv.CommitmentDomain]
+	mem := sd.GetMemBatch().(*TemporalMemBatch)
+	if err := mem.drainChains(kv.CommitmentDomain); err != nil {
+		return nil, err
+	}
+	writer := mem.domainWriters[kv.CommitmentDomain]
 	files, err := aggTx.d[kv.CommitmentDomain].d.dumpStepRangeToPath(ctx, cfg.StepFrom, cfg.StepTo, writer, "")
 	if err != nil {
 		return nil, err
@@ -1251,7 +1254,11 @@ type rebuiltCommitment struct {
 
 func dumpCommitmentStep(ctx context.Context, a *Aggregator, sd *execctx.SharedDomains, step kv.Step) error {
 	d := a.d[kv.CommitmentDomain]
-	wal := sd.GetMemBatch().(*TemporalMemBatch).domainWriters[d.Name]
+	mem := sd.GetMemBatch().(*TemporalMemBatch)
+	wal := mem.domainWriters[d.Name]
+	if err := mem.drainChains(d.Name); err != nil {
+		return err
+	}
 	defer wal.Close()
 	coll, err := d.collateETL(ctx, step, step+1, wal.valsCollector(), "")
 	if err != nil {

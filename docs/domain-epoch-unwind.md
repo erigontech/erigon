@@ -253,8 +253,8 @@ Commitment is the decisive case. Confirmed mechanics:
   (`TblCommitmentIdx` stays empty). §4's "stale → `GetAsOf(floor)`" does not exist for
   commitment, and the touched set is *not* recoverable from a commitment index.
 - **Commitment unwind today is changeset replay, not recompute.** Domain writes feed
-  `w.diff.DomainUpdate(k, step, preval)` (`DomainBufferedWriter.PutWithPrevDiff`), gated only on
-  `w.diff != nil` — independent of history. Unwind iterates `domainDiffs` and restores
+  `DomainBufferedWriter.recordDiff` on the first update per key and transaction when a
+  diff is active. This also works with history disabled. Unwind iterates `domainDiffs` and restores
   prior branch values. So commitment already keeps a **bounded,
   per-block prior-value store (the `DomainDiff` changeset)** for the unwind window.
   (`RebuildCommitmentFiles` in `squeeze.go` is a separate offline rebuild, not normal
