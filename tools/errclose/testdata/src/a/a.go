@@ -587,3 +587,43 @@ func LeaksAfterBlankAssign() (*Service, error) {
 	}
 	return &Service{db: db}, nil
 }
+
+func ClosesThroughPlainStruct() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	res := &result{db: db}
+	if err := check(); err != nil {
+		res.db.Close()
+		return nil, err
+	}
+	return &Service{db: db}, nil
+}
+
+func ClosesThroughPlainStructField() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	var res result
+	res.db = db
+	if err := check(); err != nil {
+		res.db.Close()
+		return nil, err
+	}
+	return &Service{db: db}, nil
+}
+
+func ClosesThroughVarHolder() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	var s = &Service{db: db}
+	if err := check(); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return &Service{db: db}, nil
+}

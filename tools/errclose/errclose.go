@@ -120,17 +120,22 @@ type open struct {
 	gates map[*types.Var]bool
 }
 
-func openedBy(pass *analysis.Pass, n ast.Node, ft *ast.FuncType, body *ast.BlockStmt) []*open {
-	var lhs, rhs []ast.Expr
+// assigned returns the two sides of x = y and var x = y.
+func assigned(n ast.Node) (lhs, rhs []ast.Expr) {
 	switch n := n.(type) {
 	case *ast.AssignStmt:
-		lhs, rhs = n.Lhs, n.Rhs
+		return n.Lhs, n.Rhs
 	case *ast.ValueSpec:
 		for _, name := range n.Names {
 			lhs = append(lhs, name)
 		}
-		rhs = n.Values
+		return lhs, n.Values
 	}
+	return nil, nil
+}
+
+func openedBy(pass *analysis.Pass, n ast.Node, ft *ast.FuncType, body *ast.BlockStmt) []*open {
+	lhs, rhs := assigned(n)
 	if len(rhs) != 1 {
 		return nil
 	}
@@ -206,15 +211,16 @@ func (o *open) findHolders(cleanup *types.Var) {
 	for grown := true; grown; {
 		grown = false
 		ast.Inspect(o.body, func(n ast.Node) bool {
-			as, ok := n.(*ast.AssignStmt)
-			if !ok || as.Pos() < o.stmt.Pos() || as == o.stmt {
+			lhs, rhs := assigned(n)
+			if len(rhs) == 0 || n.Pos() < o.stmt.Pos() || n == o.stmt {
 				return true
 			}
-			for i, l := range as.Lhs {
+			for i, l := range lhs {
 				v := rootVar(o.pass, l)
+				r := rhs[min(i, len(rhs)-1)]
 				_, field := l.(*ast.SelectorExpr)
-				holds := o.isLocal(v) && (closable(v.Type()) || field && o.isNamedResult(v))
-				if holds && !o.holders[v] && o.mentions(as.Rhs[min(i, len(as.Rhs)-1)], o.holders) {
+				holds := o.isLocal(v) && (closable(v.Type()) || field || isStructLit(r))
+				if holds && !o.holders[v] && o.mentions(r, o.holders) {
 					o.holders[v] = true
 					grown = true
 				}
@@ -222,6 +228,14 @@ func (o *open) findHolders(cleanup *types.Var) {
 			return true
 		})
 	}
+}
+
+func isStructLit(e ast.Expr) bool {
+	if u, ok := e.(*ast.UnaryExpr); ok {
+		e = u.X
+	}
+	_, ok := e.(*ast.CompositeLit)
+	return ok
 }
 
 func (o *open) isLocal(v *types.Var) bool {
