@@ -1,5 +1,5 @@
 {
-  "ci_last_updated": "2026-10-19",
+  "ci_last_updated": "2027-01-02",
   "networks": {
     "chiado": {
       "archive": {
@@ -29,16 +29,18 @@
         "source": "manual"
       },
       "full": {
-        "bytes": 314352332800,
-        "display": "314.35 GB",
-        "measured_at": "2026-09-19",
-        "source": "manual"
+        "bytes": 192309118850,
+        "display": "192.31 GB",
+        "measured_at": "2027-01-01",
+        "source": "ci",
+        "method": "seg-du"
       },
       "minimal": {
-        "bytes": 311747514368,
-        "display": "311.75 GB",
-        "measured_at": "2026-09-19",
-        "source": "manual"
+        "bytes": 192431721024,
+        "display": "192.43 GB",
+        "measured_at": "2027-01-02",
+        "source": "ci",
+        "method": "seg-du"
       }
     },
     "hoodi": {
@@ -69,16 +71,18 @@
         "source": "manual"
       },
       "full": {
-        "bytes": 534944866304,
-        "display": "534.94 GB",
-        "measured_at": "2026-09-19",
-        "source": "manual"
+        "bytes": 528674491658,
+        "display": "528.67 GB",
+        "measured_at": "2027-01-01",
+        "source": "ci",
+        "method": "seg-du"
       },
       "minimal": {
-        "bytes": 524452724736,
-        "display": "524.45 GB",
-        "measured_at": "2026-10-19",
-        "source": "ci"
+        "bytes": 494646680294,
+        "display": "494.65 GB",
+        "measured_at": "2027-01-02",
+        "source": "ci",
+        "method": "seg-du"
       }
     },
     "sepolia": {
