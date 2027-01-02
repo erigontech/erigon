@@ -734,7 +734,7 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	oldCount := len(oldLines)
 	maps.DeleteFunc(oldLines, func(name, _ string) bool { return isPrivate(name) })
 	if lost := uncoveredEntries(oldLines, res); len(lost) > 0 {
-		return fmt.Errorf("target file not updated: %d of its entries have no torrent for their range in snapshot dir, first: %s", len(lost), lost[0])
+		return fmt.Errorf("target file not updated: no torrent in snapshot dir covers these entries, remove them from the target file if that is intended:\n%s", strings.Join(lost, "\n"))
 	}
 	if len(oldLines) == oldCount && maps.Equal(oldLines, res) {
 		return nil

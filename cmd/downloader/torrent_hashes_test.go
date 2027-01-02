@@ -177,6 +177,36 @@ func TestTorrentHashesTargetFile(t *testing.T) {
 	}
 }
 
+func TestTorrentHashesCoversShortenedRange(t *testing.T) {
+	// An old entry whose range several new files cover together is not reported lost, so the shorter
+	// list is written. Without the SortFunc in uncoveredEntries the result depends on map order; with
+	// covered = files[i].To instead of the running max a new file that ends before an earlier one stops
+	// the coverage short.
+	for _, tc := range []struct {
+		old      string
+		torrents []string
+	}{
+		{"domain/v2.0-accounts.0-256.kv", []string{
+			"domain/v2.0-accounts.0-32.kv", "domain/v2.0-accounts.32-64.kv",
+			"domain/v2.0-accounts.64-128.kv", "domain/v2.0-accounts.128-256.kv"}},
+		{"domain/v2.0-accounts.0-128.kv", []string{
+			"domain/v2.0-accounts.0-64.kv", "domain/v2.0-accounts.32-48.kv",
+			"domain/v2.0-accounts.64-128.kv"}},
+	} {
+		t.Run(tc.old, func(t *testing.T) {
+			dir := torrentHashesDir(t)
+			want := map[string]string{}
+			for _, name := range tc.torrents {
+				want[name] = writeTestTorrent(t, dir, name, hybridInfo(t, name, []byte(name)))
+			}
+			writeTargetFile(t, map[string]string{tc.old: strings.Repeat("a", 40)})
+			got, err := runTorrentHashes(t)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
 func TestTorrentHashesKeepsTargetFile(t *testing.T) {
 	const accounts0, accounts32, accounts64 = "domain/v2.0-accounts.0-32.kv", "domain/v2.0-accounts.32-64.kv", "domain/v2.0-accounts.64-96.kv"
 	const merged = "domain/v2.0-accounts.0-64.kv"
@@ -184,7 +214,7 @@ func TestTorrentHashesKeepsTargetFile(t *testing.T) {
 		name     string
 		torrents []string
 		target   []string
-		lost     string // first entry the error names, "" when the list is the same
+		lost     string // an entry the error names, "" when the list is the same
 	}{
 		{"same list", []string{"a.seg"}, []string{"a.seg"}, ""},
 		{"empty snapshot dir", nil, []string{accounts0}, accounts0},
@@ -214,7 +244,7 @@ func TestTorrentHashesKeepsTargetFile(t *testing.T) {
 			if tc.lost == "" {
 				require.NoError(t, err)
 			} else {
-				require.ErrorContains(t, err, "first: "+tc.lost)
+				require.ErrorContains(t, err, tc.lost)
 			}
 			stat, err := os.Stat(targetFile)
 			require.NoError(t, err)
