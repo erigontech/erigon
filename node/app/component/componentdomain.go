@@ -174,6 +174,9 @@ func NewComponentDomain(context context.Context, id string, options ...app.Optio
 			WithProvider(cd),
 			WithId(id))...)
 	if err != nil {
+		if cd.execPool != nil {
+			cd.execPool.Stop()
+		}
 		return nil, err
 	}
 

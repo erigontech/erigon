@@ -456,6 +456,7 @@ func MakePreState(rules *chain.Rules, db kv.TemporalRoDB, tx kv.TemporalRwTx, al
 		return nil, err
 	}
 	if err := sd.Flush(context.Background(), tx); err != nil {
+		statedb.Close()
 		return nil, err
 	}
 	return statedb, nil

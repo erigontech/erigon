@@ -1417,6 +1417,7 @@ func openFrozenBeaconBlocks(beaconConfig *clparams.BeaconChainConfig, dirs datad
 	freezingCfg.ChainName = chain
 	csn := freezeblocks.NewCaplinSnapshots(freezingCfg, beaconConfig, dirs, log.Root())
 	if err := csn.OpenBeaconBlocks(); err != nil {
+		csn.Close()
 		return nil, 0, err
 	}
 	frozenBlocks := csn.VisibleSegmentsMaxTo(snaptype.BeaconBlocks.Enum())

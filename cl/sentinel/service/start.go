@@ -86,6 +86,7 @@ func createSentinel(
 	}
 	localNode, err := sent.Start()
 	if err != nil {
+		sent.Stop()
 		return nil, nil, err
 	}
 

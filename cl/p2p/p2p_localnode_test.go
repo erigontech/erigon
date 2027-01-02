@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/p2p/discover"
+	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 )
 
@@ -47,6 +48,24 @@ func TestNewUDPv5ListenerAdvertisesBoundUDPPort(t *testing.T) {
 	var udp enr.UDP
 	require.NoError(t, listener.LocalNode().Node().Load(&udp))
 	require.NotZero(t, udp)
+}
+
+func TestNewUDPv5ListenerErrorReleasesPort(t *testing.T) {
+	privKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	free, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	addr := free.LocalAddr().(*net.UDPAddr)
+	require.NoError(t, free.Close())
+
+	cfg := &P2PConfig{IpAddr: "127.0.0.1", Port: addr.Port, TmpDir: t.TempDir()}
+	noAddress := enode.SignNull(new(enr.Record), enode.ID{1})
+	_, err = NewUDPv5Listener(t.Context(), cfg, discover.Config{PrivateKey: privKey, Bootnodes: []*enode.Node{noAddress}}, log.Root())
+	require.ErrorContains(t, err, "bad bootstrap node")
+
+	conn, err := net.ListenUDP("udp4", addr)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
 }
 
 func TestNewLocalNodeOmitsZeroTCPPort(t *testing.T) {

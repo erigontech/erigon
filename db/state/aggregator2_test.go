@@ -17,6 +17,7 @@
 package state
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -359,4 +360,45 @@ func TestCheckChaindataTrie(t *testing.T) {
 			require.EqualError(t, err, strings.ReplaceAll(tc.wantErr, "{db}", dbPath))
 		})
 	}
+}
+
+// childTrackingCtx records that a context derived from it was released.
+type childTrackingCtx struct {
+	context.Context
+	done     chan struct{}
+	released bool
+}
+
+func (c *childTrackingCtx) Done() <-chan struct{} { return c.done }
+
+func (c *childTrackingCtx) AfterFunc(func()) func() bool {
+	return func() bool {
+		c.released = true
+		return true
+	}
+}
+
+func TestOpenErrorClosesHalfBuiltAggregator(t *testing.T) {
+	t.Parallel()
+	ctx := &childTrackingCtx{Context: context.Background(), done: make(chan struct{})}
+	agg, err := New(datadir.New(t.TempDir())).Logger(log.New()).GenSaltIfNeed(true).StepSize(0).Open(ctx)
+	require.ErrorContains(t, err, "stepSize is 0")
+	require.Nil(t, agg)
+	require.True(t, ctx.released)
+}
+
+func TestCloseHalfConfiguredAggregator(t *testing.T) {
+	t.Parallel()
+	dirs := datadir.New(t.TempDir())
+	a, err := newAggregator(t.Context(), dirs, log.New())
+	require.NoError(t, err)
+	a.stepSize.Store(10)
+	a.stepsInFrozenFile.Store(1)
+	salt, err := getStateIndicesSalt(dirs, true, true, log.New())
+	require.NoError(t, err)
+	a.savedSalt = salt
+	require.NoError(t, a.RegisterII(statecfg.Schema.TracesFromIdx, salt, dirs, log.New()))
+	require.ErrorContains(t, a.ConfigureDomains(), "already registered")
+	require.NotNil(t, a.d[kv.AccountsDomain])
+	a.Close()
 }

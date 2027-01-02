@@ -1509,6 +1509,7 @@ func (ht *HistoryRoTx) HistoryRange(fromTxNum, toTxNum int, asc order.By, limit 
 	}
 	itOnDB, err := ht.iterateChangedRecent(fromTxNum, toTxNum, asc, limit, roTx)
 	if err != nil {
+		itOnFiles.Close()
 		return nil, err
 	}
 	return stream.UnionKV(itOnFiles, itOnDB, limit), nil
@@ -1530,6 +1531,7 @@ func (ht *HistoryRoTx) HistoryKeyTxNumRange(fromTxNum, toTxNum int, asc order.By
 	}
 	itOnDB, err := ht.iterateKeyTxNumRecent(dbFrom, toTxNum, asc, limit, roTx)
 	if err != nil {
+		itOnFiles.Close()
 		return nil, err
 	}
 	return stream.MultisetKU64(itOnFiles, itOnDB, limit), nil
@@ -1697,6 +1699,7 @@ func (ht *HistoryRoTx) IdxRange(key []byte, startTxNum, endTxNum int, asc order.
 	}
 	recentIt, err := ht.idxRangeOnDB(key, startTxNum, endTxNum, asc, limit, roTx)
 	if err != nil {
+		frozenIt.Close()
 		return nil, err
 	}
 	return stream.Union(frozenIt, recentIt, asc, limit), nil

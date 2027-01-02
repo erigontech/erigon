@@ -316,7 +316,7 @@ func MakeWebseedRoundTripper() http.RoundTripper {
 	return requestHandler
 }
 
-func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downloader, error) {
+func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (_ *Downloader, err error) {
 	cfg.ClientConfig.WebTransport = MakeWebseedRoundTripper()
 	metainfoSourcesHttpClient := func() *http.Client {
 		// Separate transport so webseed requests and metainfo fetching don't block each other.
@@ -352,6 +352,12 @@ func New(ctx context.Context, cfg *downloadercfg.Cfg, logger log.Logger) (*Downl
 	if err != nil {
 		return nil, fmt.Errorf("newTorrentClient: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			torrentClient.Close()
+			err = errors.Join(err, m.Close())
+		}
+	}()
 
 	peerID, err := readPeerID(db)
 	if err != nil {

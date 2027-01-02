@@ -90,6 +90,7 @@ func (opts AggOpts) Open(ctx context.Context) (*Aggregator, error) { //nolint:go
 	}
 
 	if err := a.ConfigureDomains(); err != nil {
+		a.Close()
 		return nil, err
 	}
 	if opts.btIndexInMem {

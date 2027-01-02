@@ -2628,8 +2628,9 @@ func TestSeekCommitmentRejectsOtherPlaneState(t *testing.T) {
 			sd.Close()
 
 			t.Cleanup(statecfg.SetCommitmentV3(tc.openV3))
-			_, err = execctx.NewSharedDomains(ctx, rwTx, log.New())
+			sd, err = execctx.NewSharedDomains(ctx, rwTx, log.New())
 			require.ErrorContains(t, err, tc.wantErr)
+			require.Nil(t, sd)
 		})
 	}
 }
