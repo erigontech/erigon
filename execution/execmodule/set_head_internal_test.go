@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -59,7 +60,12 @@ type commitErrorTx struct {
 
 func (tx commitErrorTx) Commit() error { return tx.err }
 
-type setHeadBlockReader struct{ dbservices.FullBlockReader }
+type setHeadBlockReader struct {
+	dbservices.FullBlockReader
+	frozen uint64
+}
+
+func (r setHeadBlockReader) FrozenBlocks() uint64 { return r.frozen }
 
 func (setHeadBlockReader) CanonicalHash(_ context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
 	hash, err := rawdb.ReadCanonicalHash(tx, number)
@@ -160,4 +166,120 @@ func TestSetHeadClearsSafeAndFinalizedAboveTarget(t *testing.T) {
 			}))
 		})
 	}
+}
+
+func writeSetHeadChain(t *testing.T, db kv.RwDB, head uint64) []common.Hash {
+	hashes := make([]common.Hash, head+1)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for n := uint64(1); n <= head; n++ {
+			header := &types.Header{Number: *uint256.NewInt(n), ParentHash: hashes[n-1]}
+			hashes[n] = header.Hash()
+			require.NoError(t, rawdb.WriteHeader(tx, header))
+			require.NoError(t, rawdb.WriteCanonicalHash(tx, hashes[n], n))
+		}
+		rawdb.WriteHeadBlockHash(tx, hashes[head])
+		rawdb.WriteForkchoiceHead(tx, hashes[head])
+		return stages.SaveStageProgress(tx, stages.Headers, head)
+	}))
+	return hashes
+}
+
+func newSetHeadTestModule(db kv.TemporalRwDB, frozen uint64) *ExecModule {
+	logger := log.New()
+	sync := stagedsync.New(ethconfig.Sync{}, []*stagedsync.Stage{{
+		ID: stages.Headers,
+		Unwind: func(u *stagedsync.UnwindState, _ *stagedsync.StageState, _ *execctx.SharedDomains, tx kv.TemporalRwTx, _ log.Logger) error {
+			return u.Done(tx)
+		},
+	}}, []stages.SyncStage{stages.Headers}, nil, logger, stages.ModeApplyingBlocks)
+	return &ExecModule{
+		db:               db,
+		blockReader:      setHeadBlockReader{frozen: frozen},
+		semaphore:        semaphore.NewWeighted(1),
+		pipelineExecutor: &PipelineExecutor{sync: sync},
+		logger:           logger,
+	}
+}
+
+// Block files are immutable: SetHead must not rewind the canonical chain below them.
+func TestSetHeadRefusesTargetBelowFrozenBlocks(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	hashes := writeSetHeadChain(t, db, 4)
+	module := newSetHeadTestModule(db, 3)
+
+	module.blockRetire = setHeadBlockRetire{suspend: func(ctx context.Context) (func(), error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	require.ErrorContains(t, module.SetHead(ctx, 2), "are in files", "a target in files must fail without waiting for the running retire")
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		require.Equal(t, hashes[4], rawdb.ReadHeadBlockHash(tx))
+		canonical, err := rawdb.ReadCanonicalHash(tx, 3)
+		require.Equal(t, hashes[3], canonical)
+		return err
+	}))
+}
+
+type setHeadBlockRetire struct {
+	dbservices.BlockRetire
+	suspend func(context.Context) (func(), error)
+}
+
+func (r setHeadBlockRetire) SuspendRetire(ctx context.Context) (func(), error) { return r.suspend(ctx) }
+
+func TestSetHeadSuspendsBlockRetireAcrossCommit(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	hashes := writeSetHeadChain(t, db, 4)
+	module := newSetHeadTestModule(db, 0)
+	var headAtSuspend, headAtResume common.Hash
+	readHead := func() (head common.Hash) {
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			head = rawdb.ReadHeadBlockHash(tx)
+			return nil
+		}))
+		return head
+	}
+	module.blockRetire = setHeadBlockRetire{suspend: func(context.Context) (func(), error) {
+		headAtSuspend = readHead()
+		return func() { headAtResume = readHead() }, nil
+	}}
+
+	require.NoError(t, module.SetHead(t.Context(), 2))
+	require.Equal(t, hashes[4], headAtSuspend, "the retire must be suspended before the rewind")
+	require.Equal(t, hashes[2], headAtResume, "the retire must resume only after the commit")
+}
+
+func TestSetHeadWaitsForRetireOutsideExecSemaphore(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	writeSetHeadChain(t, db, 4)
+	module := newSetHeadTestModule(db, 0)
+	var semaphoreFree bool
+	module.blockRetire = setHeadBlockRetire{suspend: func(context.Context) (func(), error) {
+		if semaphoreFree = module.semaphore.TryAcquire(1); semaphoreFree {
+			module.semaphore.Release(1)
+		}
+		return func() {}, nil
+	}}
+
+	require.NoError(t, module.SetHead(t.Context(), 2))
+	require.True(t, semaphoreFree, "forkchoice updates must not get Busy while SetHead waits for a retire")
+}
+
+func TestSetHeadRefusesTargetFrozenDuringRetireWait(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	hashes := writeSetHeadChain(t, db, 4)
+	module := newSetHeadTestModule(db, 0)
+	module.blockRetire = setHeadBlockRetire{suspend: func(context.Context) (func(), error) {
+		module.blockReader = setHeadBlockReader{frozen: 3}
+		return func() {}, nil
+	}}
+
+	require.ErrorContains(t, module.SetHead(t.Context(), 2), "are in files")
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		require.Equal(t, hashes[4], rawdb.ReadHeadBlockHash(tx))
+		return nil
+	}))
 }
