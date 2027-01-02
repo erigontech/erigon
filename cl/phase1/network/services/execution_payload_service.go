@@ -416,7 +416,7 @@ func (s *executionPayloadService) storedEnvelopeHash(root common.Hash) (common.H
 		if hash, ok := s.storedEnvelopeHashes.Get(root); ok && s.forkchoiceStore.HasEnvelope(root) {
 			return hash, nil
 		}
-		stored, err := s.forkchoiceStore.ReadEnvelopeFromDisk(root)
+		stored, err := s.forkchoiceStore.ReadEnvelopeForAdmission(root)
 		if err != nil {
 			return nil, err
 		}
@@ -453,8 +453,11 @@ func (s *executionPayloadService) retryLiveDuplicate(block *cltypes.SignedBeacon
 		return
 	}
 	if s.forkchoiceStore.HasEnvelope(root) {
-		// Retain the receipt only within the existing signature, signer and byte limits.
-		_, _ = s.queueSignedEnvelope(root, block, incoming, receivedAt)
+		// If the head is unavailable, keep only the signed hash and time.
+		// The disk retry still has to prove an exact match.
+		if _, err := s.queueSignedEnvelope(root, block, incoming, receivedAt); errors.Is(err, errEnvelopeSignerUnavailable) {
+			s.forkchoiceStore.RememberEnvelopeArrival(incoming, receivedAt)
+		}
 	}
 }
 
@@ -574,7 +577,7 @@ func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, blo
 	}
 	signer, pk, domain, err := s.resolveEnvelopeSigner(block, envelope.Message)
 	if err != nil {
-		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
+		return false, fmt.Errorf("%w: %w: %w", ErrIgnore, errEnvelopeSignerUnavailable, err)
 	}
 	s.pendingMu.Lock()
 	// A later copy can fill the last signer slot while we resolve the key.
@@ -624,8 +627,9 @@ func (s *executionPayloadService) resolveEnvelopeSigner(block *cltypes.SignedBea
 }
 
 var (
-	errSignerEntryCap  = errors.New("pending envelope entry cap of the signer reached")
-	errSignerByteLimit = errors.New("pending envelope byte limit of the signer reached")
+	errEnvelopeSignerUnavailable = errors.New("cannot resolve envelope signer")
+	errSignerEntryCap            = errors.New("pending envelope entry cap of the signer reached")
+	errSignerByteLimit           = errors.New("pending envelope byte limit of the signer reached")
 )
 
 // signerPendingAdmit checks the load the signer puts on the pending queue. The byte limit keeps

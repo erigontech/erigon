@@ -3080,7 +3080,7 @@ func TestConcurrentStoredEnvelopeReads(t *testing.T) {
 		f.SetEnvelope(root, env)
 		release := make(chan struct{})
 		var reads atomic.Int32
-		f.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		f.ReadEnvelopeForAdmissionFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 			reads.Add(1)
 			<-release
 			return env, nil
@@ -3095,7 +3095,7 @@ func TestConcurrentStoredEnvelopeReads(t *testing.T) {
 		require.NoError(t, <-results)
 		require.Equal(t, int32(1), reads.Load())
 		f.DeleteEnvelope(root)
-		f.ReadEnvelopeFromDiskFunc = nil
+		f.ReadEnvelopeForAdmissionFunc = nil
 		_, err := s.storedEnvelopeHash(root)
 		require.Error(t, err, "a cached hash cannot prove storage after removal")
 	})

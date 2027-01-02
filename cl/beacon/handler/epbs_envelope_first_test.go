@@ -749,7 +749,16 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
 				}
 				want := http.StatusBadRequest
+				reads := 0
 				if tc.claimErr != nil {
+					f.forkchoice.ReadEnvelopeForAdmissionFunc = func(root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+						require.Equal(t, f.root, root)
+						reads++
+						return stored, nil
+					}
+					f.forkchoice.RememberEnvelopeArrivalFunc = func(*cltypes.SignedExecutionPayloadEnvelope, time.Time) {
+						t.Error("a successful admission read must not queue another disk read")
+					}
 					f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 						store()
 						return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, tc.claimErr
@@ -762,6 +771,9 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 					f.failImport(tc.importErr)
 				}
 				response := f.postAllBlobs(false, "?broadcast_validation=consensus")
+				if tc.claimErr != nil {
+					require.Equal(t, 1, reads)
+				}
 				require.Equal(t, want, response.Code, response.Body.String())
 				require.Equal(t, !tc.mismatch, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
 			})
@@ -872,6 +884,42 @@ func TestPublishedEnvelopeIsHeldUntilStored(t *testing.T) {
 		require.False(t, held)
 		f.requireNoArrival()
 	})
+}
+
+func TestPostEnvelopeWithoutClaimKeepsReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		claimErr error
+		status   int
+	}{
+		{name: "already seen", claimErr: forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen, status: http.StatusBadRequest},
+		{name: "lookup required", claimErr: forkchoice.ErrExecutionPayloadEnvelopeLookupRequired, status: http.StatusServiceUnavailable},
+		{name: "busy", claimErr: forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy, status: http.StatusServiceUnavailable},
+		{name: "client left while waiting", claimErr: context.Canceled, status: http.StatusBadRequest},
+	} {
+		for _, mode := range []string{"gossip", "consensus"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newEnvelopeContentsFixture(t, 0, 2)
+					f.makePersistedReadFail()
+					early := time.Now()
+					var remembered time.Time
+					f.forkchoice.RememberEnvelopeArrivalFunc = func(signed *cltypes.SignedExecutionPayloadEnvelope, at time.Time) {
+						require.True(t, signed.Equal(f.signedEnvelope))
+						remembered = at
+					}
+					f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+						time.Sleep(2 * time.Millisecond)
+						return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, tc.claimErr
+					}
+					response := f.postAllBlobs(false, "?broadcast_validation="+mode)
+					require.Equal(t, tc.status, response.Code, response.Body.String())
+					require.Equal(t, early, remembered)
+					f.requireNoArrival()
+				})
+			})
+		}
+	}
 }
 
 func TestPostEnvelopeAlreadySeenSkipsLaterRead(t *testing.T) {
@@ -2193,4 +2241,68 @@ func TestBroadcastWithMismatchedBlobHashesGetsNoReceipt(t *testing.T) {
 	resp := f.postAllBlobs(false, "?broadcast_validation=gossip")
 	require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
 	require.False(t, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, time.Now().Add(time.Hour)))
+}
+
+func TestEnvelopePostTransientValidationReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		failure    error
+		remember   bool
+	}{
+		{"block unavailable", "gossip", forkchoice.ErrExecutionPayloadEnvelopeBlockUnavailable, true},
+		{"other ignored gossip", "gossip", forkchoice.ErrIgnore, false},
+		{"state unavailable", "gossip", forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable, true},
+		{"state replay failed", "gossip", forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed, true},
+		{"missing columns", "consensus", nil, true},
+		{"column storage error", "consensus", forkchoice.ErrExecutionPayloadColumnRead, true},
+		{"state lost during contents validation", "contents", forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable, true},
+		{"block lost after contents validation", "contents", nil, true},
+		{"invalid contents", "contents", forkchoice.ErrInvalidExecutionPayloadEnvelope, false},
+		{"state lost after gossip", "consensus", forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable, true},
+		{"invalid gossip", "gossip", forkchoice.ErrInvalidExecutionPayloadEnvelope, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				blobs := 2
+				if tc.mode == "consensus" && tc.failure != nil {
+					blobs = 0
+				}
+				f := newEnvelopeContentsFixture(t, 0, blobs)
+				f.expirePendingLocal()
+				mode := tc.mode
+				switch mode {
+				case "consensus":
+					f.duringConsensusValidation = func() { time.Sleep(time.Millisecond) }
+					f.forkchoice.ValidateExecutionPayloadEnvelopeForConsensusErr = tc.failure
+				case "contents":
+					mode = "gossip"
+					f.forkchoice.ValidateExecutionPayloadEnvelopeFunc = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope) error {
+						time.Sleep(time.Millisecond)
+						if tc.failure == nil {
+							delete(f.forkchoice.Blocks, f.root)
+						}
+						return tc.failure
+					}
+				default:
+					f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+						time.Sleep(time.Millisecond)
+						return tc.failure
+					}
+				}
+				var got time.Time
+				f.forkchoice.RememberEnvelopeArrivalFunc = func(env *cltypes.SignedExecutionPayloadEnvelope, at time.Time) {
+					require.True(t, env.Equal(f.signedEnvelope))
+					got = at
+				}
+				start := time.Now()
+				resp := f.postAllBlobs(tc.mode != "contents", "?broadcast_validation="+mode)
+				require.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
+				if tc.remember {
+					require.Equal(t, start, got)
+				} else {
+					require.True(t, got.IsZero())
+				}
+			})
+		})
+	}
 }

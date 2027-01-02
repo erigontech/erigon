@@ -220,6 +220,11 @@ type ForkChoiceStorageWriter interface {
 	// RecordKnownEnvelopeArrival rechecks gossip transaction limits for a matching signed copy.
 	// Nonempty transactions require a locally available beacon block.
 	RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
+	// ReadEnvelopeForAdmission reuses a stored copy for a queued receipt lookup.
+	ReadEnvelopeForAdmission(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
+	// RememberEnvelopeArrival saves an unverified delivery time. It counts only for an
+	// exact signed match with a gossip-validated, import-validated or stored copy.
+	RememberEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
 	// checkBlobData: run the data availability check; pass false only while holding every bid blob with KZG proofs verified here or received from this node's EL.
 	ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error
 	OnExecutionPayloadAt(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool, receivedAt time.Time) error

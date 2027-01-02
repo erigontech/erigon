@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"sync"
 
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -35,14 +36,10 @@ type envelopeIndexRepairEntry struct {
 const envelopeIndexRepairCapacity = queueCacheSize * 2
 
 type envelopeIndexRepairToken struct {
-	root        common.Hash
-	generation  uint64
-	notify      bool
-	valuesKnown bool
-	slot        uint64
-	blockNumber uint64
-	blockHash   common.Hash
-	signature   common.Bytes96
+	root common.Hash
+	envelopeIndexRepairEntry
+	// Only the caller holds the disk copy. The repair queue stores index values alone.
+	persisted *cltypes.SignedExecutionPayloadEnvelope
 }
 
 type envelopeIndexRepairTracker struct {
@@ -63,6 +60,10 @@ func (t *envelopeIndexRepairTracker) claimAnchor(root common.Hash) (envelopeInde
 func (t *envelopeIndexRepairTracker) add(root common.Hash, capacity int) (envelopeIndexRepairToken, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.addLocked(root, capacity)
+}
+
+func (t *envelopeIndexRepairTracker) addLocked(root common.Hash, capacity int) (envelopeIndexRepairToken, bool) {
 	if entry, ok := t.entries[root]; ok {
 		return tokenForEnvelopeIndexRepair(root, entry), true
 	}
@@ -88,13 +89,17 @@ func (t *envelopeIndexRepairTracker) setValues(token envelopeIndexRepairToken, s
 	if !ok || entry.generation != token.generation {
 		return envelopeIndexRepairToken{}
 	}
+	entry.setValues(slot, blockNumber, blockHash, signature)
+	t.entries[token.root] = entry
+	return tokenForEnvelopeIndexRepair(token.root, entry)
+}
+
+func (entry *envelopeIndexRepairEntry) setValues(slot, blockNumber uint64, blockHash common.Hash, signature common.Bytes96) {
 	entry.valuesKnown = true
 	entry.slot = slot
 	entry.blockNumber = blockNumber
 	entry.blockHash = blockHash
 	entry.signature = signature
-	t.entries[token.root] = entry
-	return tokenForEnvelopeIndexRepair(token.root, entry)
 }
 
 func (t *envelopeIndexRepairTracker) markNotify(token envelopeIndexRepairToken) envelopeIndexRepairToken {
@@ -109,14 +114,27 @@ func (t *envelopeIndexRepairTracker) markNotify(token envelopeIndexRepairToken) 
 	return tokenForEnvelopeIndexRepair(token.root, entry)
 }
 
-func (t *envelopeIndexRepairTracker) complete(token envelopeIndexRepairToken) {
+// A fresh writer and an importer may both have a notification for the same
+// generation. Only the caller that retires it owns the event.
+func (t *envelopeIndexRepairTracker) finishWrite(token envelopeIndexRepairToken, notify bool) bool {
+	token.notify = token.notify || notify
+	return t.complete(token) && notify
+}
+
+// Only the caller that retires this generation may send its pending notification.
+func (t *envelopeIndexRepairTracker) complete(token envelopeIndexRepairToken) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	entry, ok := t.entries[token.root]
 	if !ok || entry.generation != token.generation {
-		return
+		return false
+	}
+	// A stale waiter cannot retire a notification the writer has since queued.
+	if entry.notify && !token.notify {
+		return false
 	}
 	t.remove(token.root)
+	return true
 }
 
 func (t *envelopeIndexRepairTracker) repairs() []envelopeIndexRepairToken {
@@ -133,16 +151,7 @@ func (t *envelopeIndexRepairTracker) repairs() []envelopeIndexRepairToken {
 }
 
 func tokenForEnvelopeIndexRepair(root common.Hash, entry envelopeIndexRepairEntry) envelopeIndexRepairToken {
-	return envelopeIndexRepairToken{
-		root:        root,
-		generation:  entry.generation,
-		notify:      entry.notify,
-		valuesKnown: entry.valuesKnown,
-		slot:        entry.slot,
-		blockNumber: entry.blockNumber,
-		blockHash:   entry.blockHash,
-		signature:   entry.signature,
-	}
+	return envelopeIndexRepairToken{root: root, envelopeIndexRepairEntry: entry}
 }
 
 func (t *envelopeIndexRepairTracker) retryFailed(token envelopeIndexRepairToken) {

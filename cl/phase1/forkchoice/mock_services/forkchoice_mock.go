@@ -119,6 +119,7 @@ type ForkChoiceStorageMock struct {
 	ProcessedPayloads                                  map[common.Hash]struct{}
 	InvalidBlocks                                      map[common.Hash]struct{}
 	ExecutionPayloadReceivedAt                         map[common.Hash]time.Time
+	RememberEnvelopeArrivalFunc                        func(*cltypes.SignedExecutionPayloadEnvelope, time.Time)
 	VerifiedPayloads                                   map[common.Hash]bool
 	OnBlockErr                                         error
 	OnExecutionPayloadErr                              error
@@ -139,6 +140,7 @@ type ForkChoiceStorageMock struct {
 	ValidateExecutionPayloadEnvelopeForConsensusErr    error
 	ValidateExecutionPayloadEnvelopeForConsensusCalled bool
 	EnvelopeGossipAdmissions                           forkchoice.ExecutionPayloadEnvelopeAdmissions
+	ReadEnvelopeForAdmissionFunc                       func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
 	ReadEnvelopeFromDiskFunc                           func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
 	GetBeaconCommitteeMock                             func(slot, committeeIndex uint64) ([]uint64, error)
 	HeadLacksTargetShuffling                           bool
@@ -667,6 +669,12 @@ func (f *ForkChoiceStorageMock) RecordKnownEnvelopeArrival(signed *cltypes.Signe
 	}
 }
 
+func (f *ForkChoiceStorageMock) RememberEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	if f.RememberEnvelopeArrivalFunc != nil {
+		f.RememberEnvelopeArrivalFunc(signed, receivedAt)
+	}
+}
+
 func (f *ForkChoiceStorageMock) RecordExecutionPayloadArrival(blockRoot common.Hash, _ uint64, receivedAt time.Time) {
 	f.executionPayloadMu.Lock()
 	defer f.executionPayloadMu.Unlock()
@@ -956,6 +964,13 @@ func (f *ForkChoiceStorageMock) IsPayloadVerified(blockRoot common.Hash) bool {
 		return false
 	}
 	return f.VerifiedPayloads[blockRoot]
+}
+
+func (f *ForkChoiceStorageMock) ReadEnvelopeForAdmission(root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	if f.ReadEnvelopeForAdmissionFunc != nil {
+		return f.ReadEnvelopeForAdmissionFunc(root)
+	}
+	return f.ReadEnvelopeFromDisk(root)
 }
 
 func (f *ForkChoiceStorageMock) ReadEnvelopeFromDisk(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {

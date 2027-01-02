@@ -1171,9 +1171,16 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 					a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
 				}
 			}
+			// A successful lookup already settles the signed identity. Retry only a miss.
+			recordAdmissionRead := func(stored *cltypes.SignedExecutionPayloadEnvelope) bool {
+				if stored == nil {
+					a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
+				}
+				return recordMatchingArrival(stored)
+			}
 			matched := false
 			if lookupRequired {
-				matched = recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
+				matched = recordAdmissionRead(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
 			}
 			if lookupRequired && !matched {
 				recordGossipArrival()
@@ -1189,7 +1196,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			// Only read for timing if this request can improve the stored receipt.
 			if !matched && !retryClaimed &&
 				(answerFromState || !a.forkchoiceStore.ExecutionPayloadReceivedBefore(gossipKey.BeaconBlockRoot, receivedAt)) {
-				matched = recordMatchingArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
+				matched = recordAdmissionRead(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
 				if !matched {
 					recordGossipArrival()
 				}
@@ -1216,12 +1223,13 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				return
 			}
 			defer a.finishExecutionPayloadEnvelopeRetry(gossipKey)
-			if !lookupRequired && !recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)) {
+			if !lookupRequired && !recordAdmissionRead(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)) {
 				recordGossipArrival()
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
 				return
 			}
 		} else {
+			a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
 			status := http.StatusBadRequest
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
 				status = http.StatusServiceUnavailable
@@ -1241,7 +1249,18 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errExecutionPayloadEnvelopeContentsRequired).WriteTo(w)
 		return
 	}
+	rememberTransient := func(err error) {
+		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeBlockUnavailable) ||
+			errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable) ||
+			errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed) ||
+			errors.Is(err, errEnvelopeContentsBlockUnavailable) ||
+			errors.Is(err, forkchoice.ErrExecutionPayloadColumnRead) ||
+			errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
+			a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
+		}
+	}
 	if err := a.forkchoiceStore.ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope); err != nil {
+		rememberTransient(err)
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -1278,6 +1297,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			err = workCtx.Err()
 		}
 		if err != nil {
+			rememberTransient(err)
 			status := http.StatusBadRequest
 			if envelopeFirst && errors.Is(err, context.DeadlineExceeded) && errors.Is(workCtx.Err(), context.DeadlineExceeded) {
 				status = http.StatusServiceUnavailable
@@ -1294,6 +1314,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	}
 	if validation != BlockPublishingValidationGossip {
 		if err := a.forkchoiceStore.ValidateExecutionPayloadEnvelopeForConsensus(r.Context(), signedEnvelope, columnWork == nil); err != nil {
+			rememberTransient(err)
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -1525,7 +1546,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 }
 
 func (a *ApiHandler) persistedExecutionPayloadEnvelope(blockRoot common.Hash) *cltypes.SignedExecutionPayloadEnvelope {
-	persisted, err := a.forkchoiceStore.ReadEnvelopeFromDisk(blockRoot)
+	persisted, err := a.forkchoiceStore.ReadEnvelopeForAdmission(blockRoot)
 	if err != nil || persisted == nil || persisted.Message == nil {
 		return nil
 	}
@@ -1718,7 +1739,7 @@ func (a *ApiHandler) validateExecutionPayloadEnvelopeContents(ctx context.Contex
 	envelope := contents.SignedExecutionPayloadEnvelope.Message
 	block, ok := a.forkchoiceStore.GetBlock(envelope.BeaconBlockRoot)
 	if !ok || block == nil || block.Block == nil || block.Block.Body == nil {
-		return nil, errors.New("execution payload envelope references an unknown block")
+		return nil, errEnvelopeContentsBlockUnavailable
 	}
 	bid := block.Block.Body.GetSignedExecutionPayloadBid()
 	if bid == nil || bid.Message == nil {
@@ -1738,6 +1759,7 @@ func (a *ApiHandler) validateExecutionPayloadEnvelopeContents(ctx context.Contex
 
 var (
 	errExecutionPayloadEnvelopeIntegration      = errors.New("execution payload envelope integration failed")
+	errEnvelopeContentsBlockUnavailable         = errors.New("execution payload envelope references an unknown block")
 	errExecutionPayloadColumnPublish            = errors.New("execution payload data columns were not published")
 	errExecutionPayloadEnvelopeContentsRequired = errors.New("blob data is required to repair the columns of this execution payload envelope")
 	errExecutionPayloadInvalidated              = errors.New("execution payload was marked invalid")
