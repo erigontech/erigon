@@ -458,17 +458,16 @@ func TestRunAheadLoadsHintsOnlyWhenIdle(t *testing.T) {
 }
 
 func TestRunAheadDropsAHintItsLoaderCannotRead(t *testing.T) {
-	db, bra, _ := newRunAheadDB(t, slotLoopContracts())
 	queue, hints := make(chan runAheadKey, 1), make(chan runAheadKey, 1)
 	hints <- runAheadKey{domain: kv.AccountsDomain, key: mempoolWarmupTo[:]}
 	refused := errors.New("no read transaction")
-	failing := &mempoolWarmupReadDB{TemporalRoDB: db, onBegin: func(context.Context) error {
+	failing := &mempoolWarmupReadDB{onBegin: func(context.Context) error {
 		close(queue)
 		return refused
 	}}
 	var loaded atomic.Int64
 	require.NotPanics(t, func() {
-		require.ErrorIs(t, bra.loadRunAheadKeys(t.Context(), failing, queue, hints, &loaded), refused)
+		require.ErrorIs(t, NewBlockReadAheader().loadRunAheadKeys(t.Context(), failing, queue, hints, &loaded), refused)
 	})
 	require.Zero(t, loaded.Load())
 }
