@@ -140,6 +140,11 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
 
+	epochData, err := state_accessors.ReadEpochData(stateGetter, a.beaconChainCfg.RoundSlotToEpoch(lastSlot), a.beaconChainCfg)
+	if err != nil {
+		return nil, err
+	}
+
 	validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, lastSlot)
 	if err != nil {
 		return nil, historicalValidatorsError(err)
@@ -156,10 +161,6 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch transition is not processed yet"))
 	}
 	if version == clparams.Phase0Version {
-		epochData, err := state_accessors.ReadEpochData(stateGetter, a.beaconChainCfg.RoundSlotToEpoch(lastSlot), a.beaconChainCfg)
-		if err != nil {
-			return nil, err
-		}
 		if epochData == nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch data not found for this epoch"))
 		}
@@ -170,7 +171,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 		resp := a.computeAttestationsRewardsForPhase0(validatorSet, epoch-1-finalizedCheckpoint.Epoch, epochData.TotalActiveBalance, previousAttesters, minInclusionDelays, filterIndicies, epoch)
 		return resp.WithFinalized(isFinalized).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(root)), nil
 	}
-	previousIdx, err := a.stateReader.ReadPreviousParticipation(tx, stateGetter, lastSlot)
+	_, previousIdx, err := a.stateReader.ReadParticipations(tx, stateGetter, lastSlot)
 	if err != nil {
 		return nil, missingHistoryError(err)
 	}
@@ -179,7 +180,7 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 	}
 
 	inactivityScores := solid.NewUint64ListSSZ(int(a.beaconChainCfg.ValidatorRegistryLimit))
-	if err := a.stateReader.ReconstructUint64ListDump(tx, stateGetter, lastSlot, kv.InactivityScores, validatorSet.Length(), inactivityScores); err != nil {
+	if err := a.stateReader.ReconstructUint64ListDump(stateGetter, lastSlot, kv.InactivityScores, validatorSet.Length(), inactivityScores); err != nil {
 		return nil, err
 	}
 	resp, err := a.computeAttestationsRewardsForAltair(

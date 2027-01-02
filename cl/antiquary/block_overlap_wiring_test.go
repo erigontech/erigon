@@ -579,6 +579,17 @@ func TestIndexBeaconSnapshotsStopsAtAMissingWord(t *testing.T) {
 		}
 		return nil
 	}))
+
+	// The index proves that the slot of the missing word is empty.
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, beacon_indicies.TruncateCanonicalChain(tx, last))
+		require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, pruneBlockRoot(last-1), last-1))
+		require.NoError(t, beacon_indicies.MarkRootCanonical(tx, last+1, pruneBlockRoot(last+1)))
+		return beacon_indicies.WriteParentBlockRoot(tx, pruneBlockRoot(last+1), pruneBlockRoot(last-1))
+	}))
+	indexedTo, err := rebuildBeaconSnapshotIndex(t.Context(), a.mainDB, a.sn.BlocksAvailable, readHeader, antiquaryIndexBatchSlots, nil, a.logger)
+	require.NoError(t, err)
+	require.EqualValues(t, last, indexedTo)
 }
 
 func TestLoopPrunesOnlyFromFirstVisibleBeaconSegment(t *testing.T) {

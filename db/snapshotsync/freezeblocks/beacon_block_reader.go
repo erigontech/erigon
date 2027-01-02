@@ -19,6 +19,7 @@ package freezeblocks
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -32,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -135,6 +137,18 @@ func (r *beaconSnapshotReader) ReadBlindedBlockBySlot(ctx context.Context, tx kv
 	return block, err
 }
 
+// getBlockWord returns the word of slot, or nil if the slot is empty. A missing word is an empty slot if the index
+// proves it.
+func getBlockWord(seg *snapshotsync.VisibleSegment, tx kv.Tx, slot uint64) ([]byte, error) {
+	buf, err := seg.Get(slot)
+	if errors.Is(err, snapshotsync.ErrMissingWord) && tx != nil {
+		if empty, emptyErr := beacon_indicies.IsEmptySlot(tx, slot); empty || emptyErr != nil {
+			return nil, emptyErr
+		}
+	}
+	return buf, err
+}
+
 func readStoredBlockBySlot[T any](r *beaconSnapshotReader, tx kv.Tx, slot uint64, decode func(io.Reader) (*T, error)) (block *T, frozen bool, err error) {
 	view := r.sn.View()
 	defer view.Close()
@@ -157,7 +171,7 @@ func readStoredBlockBySlot[T any](r *beaconSnapshotReader, tx kv.Tx, slot uint64
 			return nil, false, err
 		}
 	} else {
-		buf, err = seg.Get(slot)
+		buf, err = getBlockWord(seg, tx, slot)
 		if err != nil {
 			return nil, false, err
 		}

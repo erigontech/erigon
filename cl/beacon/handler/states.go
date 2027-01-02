@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/snapshotsync"
 )
 
 func (a *ApiHandler) blockRootFromStateId(tx kv.Tx, stateId *beaconhttp.SegmentID) (root common.Hash, httpStatusErr int, err error) {
@@ -322,7 +321,7 @@ func (a *ApiHandler) stateRootAtEmptySlot(ctx context.Context, tx kv.Tx, empty *
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
 	recorded, err := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)(kv.StateRoot, base_encoding.Encode64ToBytes4(empty.slot))
-	if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
+	if err != nil {
 		return common.Hash{}, err
 	}
 	if len(recorded) == length.Hash {
@@ -474,7 +473,7 @@ func (a *ApiHandler) getFinalityCheckpoints(w http.ResponseWriter, r *http.Reque
 		}
 		currentJustifiedCheckpoint, previousJustifiedCheckpoint, finalizedCheckpoint, ok, err = state_accessors.ReadCheckpoints(stateGetter, a.beaconChainCfg.RoundSlotToEpoch(*slot), a.beaconChainCfg)
 		if err != nil {
-			return nil, err
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 		}
 		if !ok {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read checkpoints: %x, %d", blockRoot, a.beaconChainCfg.RoundSlotToEpoch(*slot)))

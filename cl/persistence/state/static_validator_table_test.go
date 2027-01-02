@@ -27,14 +27,17 @@ import (
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
-	"github.com/erigontech/erigon/db/snapshotsync/snapshotsynctest"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 type validatorCursorTx struct {
@@ -275,10 +278,45 @@ func TestZeroValueValidatorTableRejectsGap(t *testing.T) {
 	}))
 }
 
+// openShortStateSegment opens segments of 1000 slots of the table. The segment of firstLost lost its words from that
+// slot on after it was indexed. The segment after it is intact.
+func openShortStateSegment(tb testing.TB, table string, firstLost uint64, word func(slot uint64) []byte) *snapshotsync.CaplinStateSnapshots {
+	tb.Helper()
+	const width = 1000
+	from := firstLost - firstLost%width
+	dirs, logger := datadir.New(tb.TempDir()), log.New()
+	types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
+		table: func(slot uint64) ([]byte, []byte, error) { return nil, word(slot), nil },
+	}}
+	open := func() *snapshotsync.CaplinStateSnapshots {
+		s := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, types, logger)
+		tb.Cleanup(s.Close)
+		return s
+	}
+	dump := open()
+	require.NoError(tb, dump.DumpCaplinState(tb.Context(), from+2*width, width, 0, dirs, 1, log.LvlDebug, logger))
+	dump.Close() // Windows cannot remove an open file
+	typeIndex := slices.IndexFunc(snaptype.CaplinStateSnapshotTypes, func(t snaptype.Type) bool { return t.Name() == table })
+	file := snaptype.CaplinStateSnapshotTypes[typeIndex].FileInfo(dirs.SnapCaplin, from, from+width).Path
+	require.NoError(tb, dir.RemoveFile(file))
+	short, err := seg.NewCompressor(tb.Context(), "test", file, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(tb, err)
+	defer short.Close()
+	for slot := from; slot < firstLost; slot++ {
+		require.NoError(tb, short.AddUncompressedWord(word(slot)))
+	}
+	require.NoError(tb, short.Compress())
+	snapshots := open()
+	require.NoError(tb, snapshots.OpenFolder())
+	_, err = snapshots.Get(table, firstLost)
+	require.ErrorIs(tb, err, snapshotsync.ErrMissingWord)
+	return snapshots
+}
+
 func TestFillStaticValidatorsTableContinuesAfterAMissingSegmentWord(t *testing.T) {
 	events := NewStateEvents()
 	events.AddValidator(0, solid.NewValidator().View())
-	snapshots := snapshotsynctest.OpenShortStateSegment(t, kv.StateEvents, 997, func(slot uint64) []byte {
+	snapshots := openShortStateSegment(t, kv.StateEvents, 997, func(slot uint64) []byte {
 		if slot == 1 {
 			return events.CopyBytes()
 		}
@@ -296,6 +334,18 @@ func TestFillStaticValidatorsTableContinuesAfterAMissingSegmentWord(t *testing.T
 	requireMissingWordsWarning(t, <-records, 3, 997)
 }
 
+func TestGetValFnReturnsNilForAMissingSegmentWord(t *testing.T) {
+	snapshots := openShortStateSegment(t, kv.StateEvents, 997, func(uint64) []byte { return []byte{1} })
+	view := snapshots.View()
+	defer view.Close()
+	getVal := GetValFnTxAndSnapshot(nil, view)
+	for slot, want := range map[uint64][]byte{996: {1}, 997: nil} {
+		row, err := getVal(kv.StateEvents, base_encoding.Encode64ToBytes4(slot))
+		require.NoError(t, err)
+		require.Equal(t, want, row)
+	}
+}
+
 func requireMissingWordsWarning(t *testing.T, record *log.Record, slots, first uint64) {
 	t.Helper()
 	require.Len(t, record.Ctx, 4)
@@ -307,7 +357,7 @@ func TestFillStaticValidatorsTableWarnsWhenAMissingWordFailsTheReplay(t *testing
 	lost, later := NewStateEvents(), NewStateEvents()
 	lost.AddValidator(0, solid.NewValidator().View())
 	later.AddValidator(1, solid.NewValidator().View())
-	snapshots := snapshotsynctest.OpenShortStateSegment(t, kv.StateEvents, 999, func(slot uint64) []byte {
+	snapshots := openShortStateSegment(t, kv.StateEvents, 999, func(slot uint64) []byte {
 		switch slot {
 		case 999:
 			return lost.CopyBytes()
@@ -323,74 +373,4 @@ func TestFillStaticValidatorsTableWarnsWhenAMissingWordFailsTheReplay(t *testing
 	require.ErrorContains(t, err, "replay validator events at slot 1500")
 	require.Len(t, records, 1)
 	requireMissingWordsWarning(t, <-records, 1, 999)
-}
-
-func TestGetValFnMissingSegmentWordOfABlockRowTable(t *testing.T) {
-	const noBlock, canonical, onlySlotData = 1, 2, 3
-	tx, err := mdbxtest.NewTestDB(t, dbcfg.ChainDB).BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, canonical, common.Hash{1}))
-	require.NoError(t, tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(onlySlotData), []byte{1}))
-	for _, table := range []string{kv.SlotData, kv.Builders} {
-		t.Run(table, func(t *testing.T) {
-			view := snapshotsynctest.OpenShortStateSegment(t, table, 0, func(uint64) []byte { return nil }).View()
-			defer view.Close()
-			get := GetValFnTxAndSnapshot(tx, view)
-			row, err := get(table, base_encoding.Encode64ToBytes4(noBlock))
-			require.NoError(t, err)
-			require.Empty(t, row)
-			for _, slot := range []uint64{0, canonical} {
-				_, err = get(table, base_encoding.Encode64ToBytes4(slot))
-				require.ErrorIs(t, err, snapshotsync.ErrMissingWord, slot)
-			}
-			if table != kv.SlotData {
-				_, err = get(table, base_encoding.Encode64ToBytes4(onlySlotData))
-				require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
-			}
-			readErr := errors.New("read failed")
-			for _, failing := range slices.Compact([]string{table, kv.SlotData, kv.CanonicalBlockRoots}) {
-				_, err = GetValFnTxAndSnapshot(failingTableTx{tx, failing, readErr}, view)(table, base_encoding.Encode64ToBytes4(noBlock))
-				require.ErrorIs(t, err, readErr, failing)
-				require.NotErrorIs(t, err, snapshotsync.ErrMissingWord, failing)
-			}
-		})
-	}
-}
-
-type failingTableTx struct {
-	kv.Tx
-	table string
-	err   error
-}
-
-func (tx failingTableTx) GetOne(table string, key []byte) ([]byte, error) {
-	if table == tx.table {
-		return nil, tx.err
-	}
-	return tx.Tx.GetOne(table, key)
-}
-
-func TestGetValFnReadsTheTableAfterAMissingSegmentWord(t *testing.T) {
-	frozen, stored := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
-	view := snapshotsynctest.OpenShortStateSegment(t, kv.BlockRoot, 999, func(uint64) []byte { return frozen }).View()
-	defer view.Close()
-	tx, err := mdbxtest.NewTestDB(t, dbcfg.ChainDB).BeginRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	get := GetValFnTxAndSnapshot(tx, view)
-	missing := base_encoding.Encode64ToBytes4(999)
-
-	_, err = get(kv.BlockRoot, missing)
-	require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
-
-	for _, slot := range []uint64{998, 999} {
-		require.NoError(t, tx.Put(kv.BlockRoot, base_encoding.Encode64ToBytes4(slot), stored))
-	}
-	row, err := get(kv.BlockRoot, missing)
-	require.NoError(t, err)
-	require.Equal(t, stored, row)
-	row, err = get(kv.BlockRoot, base_encoding.Encode64ToBytes4(998))
-	require.NoError(t, err)
-	require.Equal(t, frozen, row)
 }

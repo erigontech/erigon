@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -46,7 +45,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
@@ -405,46 +403,6 @@ func TestFindNearestSlotBackwards_NoRoots(t *testing.T) {
 	require.Equal(t, uint64(0), result)
 }
 
-func TestLastPQRegistrationsRowSlotWithAMissingSegmentWord(t *testing.T) {
-	const dump, first, second, next = clparams.SlotsPerDump, clparams.SlotsPerDump + 100, clparams.SlotsPerDump + 200, clparams.SlotsPerDump + 300
-	diffRow := func(previousSlot uint64) []byte {
-		return base_encoding.AppendPQRegistrationsRowHeader(nil, base_encoding.PQRegistrationsRowDiff, previousSlot)
-	}
-	for _, tc := range []struct {
-		name          string
-		missing, slot uint64
-		nextPrevious  uint64
-		want          uint64
-		wantErr       bool
-	}{
-		{"above the slot", second, second - 1, 0, first, false},
-		{"no later row", second, second + 1, 0, 0, true},
-		{"the next row names the found row", second, second + 1, first, first, false},
-		{"the next row names the missing row", second, second + 1, second, 0, true},
-		{"at the dump slot", dump, first - 1, 0, 0, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := lastPQRegistrationsRowSlot(func(_ string, key []byte) ([]byte, error) {
-				switch slot := base_encoding.Decode64FromBytes4(key); {
-				case slot == tc.missing:
-					return nil, fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)
-				case slot == first:
-					return diffRow(dump), nil
-				case slot == next && tc.nextPrevious != 0:
-					return diffRow(tc.nextPrevious), nil
-				}
-				return nil, nil
-			}, tc.slot)
-			if tc.wantErr {
-				require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.want, got)
-		})
-	}
-}
-
 func TestPtcWindowEpochReconstructionStart(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	tx, err := db.BeginRw(context.Background())
@@ -458,20 +416,18 @@ func TestPtcWindowEpochReconstructionStart(t *testing.T) {
 	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, lastPreForkEpochStart, common.Hash{1}))
 	const targetSlot = uint64(1_000_000)
 
-	for _, readErr := range []error{nil, fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)} {
-		missing := func(string, []byte) ([]byte, error) { return nil, readErr }
-		attempt, forced, err := ptcWindowEpochReconstructionStart(tx, &cfg, 0, targetSlot, missing)
-		require.NoError(t, err)
-		require.True(t, forced)
-		require.Equal(t, lastPreForkEpochStart, attempt)
-	}
+	missing := func(string, []byte) ([]byte, error) { return nil, nil }
+	attempt, forced, err := ptcWindowEpochReconstructionStart(tx, &cfg, 0, targetSlot, missing)
+	require.NoError(t, err)
+	require.True(t, forced)
+	require.Equal(t, lastPreForkEpochStart, attempt)
 
 	present := func(table string, key []byte) ([]byte, error) {
 		require.Equal(t, kv.PtcWindowEpochTable, table)
 		require.Equal(t, base_encoding.Encode64ToBytes4(forkSlot), key)
 		return []byte{1}, nil
 	}
-	attempt, forced, err := ptcWindowEpochReconstructionStart(tx, &cfg, 0, targetSlot, present)
+	attempt, forced, err = ptcWindowEpochReconstructionStart(tx, &cfg, 0, targetSlot, present)
 	require.NoError(t, err)
 	require.False(t, forced)
 	require.Equal(t, targetSlot, attempt)

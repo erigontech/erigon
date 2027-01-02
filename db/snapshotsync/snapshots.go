@@ -190,7 +190,7 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	idxSlot := s.src.Index()
 
 	if idxSlot == nil {
-		return nil, nil
+		return nil, fmt.Errorf("no index for segment %s", s.src.FileName())
 	}
 	blockOffset, err := slotOffset(idxSlot, globalId)
 	if err != nil {

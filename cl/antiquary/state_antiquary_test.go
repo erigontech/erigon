@@ -44,7 +44,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
@@ -68,7 +67,6 @@ func TestShouldBackoffHistoricalStateRead(t *testing.T) {
 		{name: "missing active set", err: historical_states_reader.ErrActiveIndiciesUnavailable, want: true},
 		{name: "corrupt queue diff", err: base_encoding.ErrCorruptQueueDiff, want: true},
 		{name: "history rebuild required", err: state_accessors.ErrHistoryRebuildRequired, want: true},
-		{name: "missing segment word", err: snapshotsync.ErrMissingWord, want: true},
 		{name: "generic error", err: errors.New("read failed"), want: false},
 	}
 	for _, test := range tests {

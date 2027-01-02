@@ -111,12 +111,12 @@ func (a *ApiHandler) getSyncDuties(w http.ResponseWriter, r *http.Request) (*bea
 			state_accessors.GetValFnTxAndSnapshot(tx, snRoTx),
 			periodStartSlot,
 		)
-		if err != nil {
-			return nil, err
-		}
 		if syncCommittee == nil {
 			log.Warn("could not find sync committee for epoch", "epoch", epoch, "period", period)
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not find sync committee for epoch %d", epoch))
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 

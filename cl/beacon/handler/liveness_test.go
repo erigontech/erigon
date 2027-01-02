@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -36,13 +35,9 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
-	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
-	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
-	"github.com/erigontech/erigon/db/snapshotsync/snapshotsynctest"
 )
 
 type consensusBodyOnlyReader struct {
@@ -59,18 +54,6 @@ func (r *consensusBodyOnlyReader) ReadBeaconBlockBodyBySlot(_ context.Context, _
 		return r.block, nil
 	}
 	return nil, nil
-}
-
-type missingBeforeReader struct {
-	freezeblocks.BeaconSnapshotReader
-	slot uint64
-}
-
-func (r missingBeforeReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
-	if slot < r.slot {
-		return nil, fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)
-	}
-	return r.BeaconSnapshotReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
 }
 
 func TestUpdateLivenessWithBlock_ProposerIsLive(t *testing.T) {
@@ -255,7 +238,7 @@ func TestLivenessOfFirstHistoryEpoch(t *testing.T) {
 }
 
 func TestLivenessNeedsOnlyTheCurrentActiveIndicies(t *testing.T) {
-	db, blocks, _, preState, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.New(), true)
+	db, blocks, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.New(), true)
 	head := blocks[len(blocks)-1].Block
 	epoch := head.Slot / handler.beaconChainCfg.SlotsPerEpoch
 	participation := func() (current *solid.ParticipationBitList, err error) {
@@ -283,32 +266,6 @@ func TestLivenessNeedsOnlyTheCurrentActiveIndicies(t *testing.T) {
 	got, err := participation()
 	require.NoError(t, err)
 	require.Equal(t, want.Bytes(), got.Bytes())
-
-	stateSnapshots := handler.caplinStateSnapshots
-	handler.caplinStateSnapshots = snapshotsynctest.OpenShortStateSegment(t, kv.ActiveValidatorIndicies,
-		(epoch-1)*handler.beaconChainCfg.SlotsPerEpoch, func(uint64) []byte { return nil })
-	got, err = participation()
-	require.NoError(t, err)
-	require.Equal(t, want.Bytes(), got.Bytes())
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		view := handler.caplinStateSnapshots.View()
-		defer view.Close()
-		_, err := handler.stateReader.ReadPreviousParticipation(tx, state_accessors.GetValFnTxAndSnapshot(tx, view), head.Slot)
-		require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
-		return nil
-	}))
-	handler.caplinStateSnapshots = stateSnapshots
-
-	blockReader := missingBeforeReader{BeaconSnapshotReader: handler.blockReader, slot: epoch * handler.beaconChainCfg.SlotsPerEpoch}
-	handler.stateReader = historical_states_reader.NewHistoricalStatesReader(handler.beaconChainCfg, blockReader, nil, preState, nil, handler.syncedData)
-	got, err = participation()
-	require.NoError(t, err)
-	require.Equal(t, want.Bytes(), got.Bytes())
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		_, err := handler.stateReader.ReadPreviousParticipation(tx, tx.GetOne, head.Slot)
-		require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
-		return nil
-	}))
 
 	deleteActiveIndicies(epoch)
 	status, body := dutiesSpecStatusRequest(t, handler, http.MethodPost, "/eth/v1/validator/liveness/"+epochStr(epoch), `["0"]`)
@@ -403,31 +360,25 @@ func epochStr(v uint64) string {
 }
 
 func TestMissingParticipationRandaoMix(t *testing.T) {
-	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	db, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = 159
-	epochEnd := blocks[62].Block
-	require.EqualValues(t, 127, epochEnd.Slot)
-	data := epochEnd.Body.Attestations.Get(0).Data
-	data.Slot, data.Target.Epoch = 126, 3
 	h.beaconChainCfg.MinSeedLookahead = h.beaconChainCfg.EpochsPerHistoricalVector - 1
-	deleteMixes := func(from, to uint64) {
-		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			_, err := tx.DeleteRange(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(from), base_encoding.Encode64ToBytes4(to), 0)
-			return err
-		}))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.ClearTable(kv.IntraRandaoMixes)
+	}))
+	for _, test := range []struct {
+		path   string
+		method string
+		want   int
+	}{
+		{"/eth/v1/validator/liveness/3", http.MethodPost, http.StatusInternalServerError},
+		{"/lighthouse/validator_inclusion/3/global", http.MethodGet, http.StatusNotFound},
+		{"/lighthouse/validator_inclusion/3/0", http.MethodGet, http.StatusNotFound},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			status, body := dutiesSpecStatusRequest(t, h, test.method, test.path, `["0"]`)
+			require.Equal(t, test.want, status, "%.200s", body)
+			require.Contains(t, body, "randao mix unavailable")
+		})
 	}
-	deleteMixes(64, 96)
-	const livenessPath = "/eth/v1/validator/liveness/3"
-	status, body := dutiesSpecStatusRequest(t, h, http.MethodPost, livenessPath, `["0"]`)
-	require.Equal(t, http.StatusOK, status, "the liveness needs only the mixes of its epoch: %.200s", body)
-	for _, path := range []string{"/lighthouse/validator_inclusion/3/global", "/lighthouse/validator_inclusion/3/0"} {
-		status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
-		require.Equal(t, http.StatusNotFound, status, "%s: %.200s", path, body)
-		require.Contains(t, body, "randao mix unavailable")
-	}
-
-	deleteMixes(data.Slot, data.Slot+1)
-	status, body = dutiesSpecStatusRequest(t, h, http.MethodPost, livenessPath, `["0"]`)
-	require.Equal(t, http.StatusInternalServerError, status, "%.200s", body)
-	require.Contains(t, body, "randao mix unavailable")
 }

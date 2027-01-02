@@ -34,19 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/db/snapshotsync"
 )
-
-// withMissingWords returns the getter with a missing segment word at each slot without a row in the table.
-func withMissingWords(getter state_accessors.GetValFn, table string) state_accessors.GetValFn {
-	return func(name string, key []byte) ([]byte, error) {
-		v, err := getter(name, key)
-		if name == table && err == nil && len(v) == 0 {
-			return nil, snapshotsync.ErrMissingWord
-		}
-		return v, err
-	}
-}
 
 func dumpGetter(t *testing.T, table string, dump []byte, validatorLengths map[uint64]uint64) state_accessors.GetValFn {
 	return dumpAndDiffGetter(t, table, dump, "", nil, validatorLengths)
@@ -273,17 +261,6 @@ func TestEffectiveBalanceReplayNeedsCrossingDiffs(t *testing.T) {
 				if tc.wantError {
 					require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
 				} else {
-					require.NoError(t, err)
-					require.Equal(t, tc.want, values)
-				}
-
-				values, err = reader.reconstructEffectiveBalances(tx, withMissingWords(getter, kv.ValidatorEffectiveBalance), 2, tc.slot)
-				switch {
-				case len(tc.canonicalOnly) != 0:
-					require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired)
-				case tc.wantError:
-					require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
-				default:
 					require.NoError(t, err)
 					require.Equal(t, tc.want, values)
 				}

@@ -1597,7 +1597,9 @@ func TestSnapshotReadsAfterTheIndexEnd(t *testing.T) {
 	}
 }
 
-func TestSnapshotReadsOfAMissingWord(t *testing.T) {
+// openSnapshotsWithAMissingLastWord opens a block and a blob segment of empty slots that lost the word of the last slot.
+func openSnapshotsWithAMissingLastWord(t *testing.T) (*CaplinSnapshots, BeaconSnapshotReader) {
+	t.Helper()
 	const last = snaptype.CaplinMergeLimit - 1
 	cfg := &clparams.MainnetBeaconConfig
 	dirs := datadir.New(t.TempDir())
@@ -1611,8 +1613,12 @@ func TestSnapshotReadsOfAMissingWord(t *testing.T) {
 	t.Cleanup(snapshots.Close)
 	require.NoError(t, snapshots.OpenFolder())
 	require.EqualValues(t, last, snapshots.BlocksAvailable())
-	reader := NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+	return snapshots, NewBeaconSnapshotReader(snapshots, unavailableExecutionBlockReader{}, cfg)
+}
 
+func TestSnapshotReadsOfAMissingWord(t *testing.T) {
+	const last = snaptype.CaplinMergeLimit - 1
+	snapshots, reader := openSnapshotsWithAMissingLastWord(t)
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	roots := make(map[uint64]common.Hash)
 	for _, slot := range []uint64{last - 1, last} {
@@ -1666,6 +1672,42 @@ func TestSnapshotReadsOfAMissingWord(t *testing.T) {
 			require.ErrorContains(t, err, ".idx")
 		})
 	}
+}
+
+func TestBlockReadsOfAMissingWordAtAnEmptySlot(t *testing.T) {
+	const last = snaptype.CaplinMergeLimit - 1
+	_, tx := mdbxtest.NewTestTx(t)
+	snapshots, reader := openSnapshotsWithAMissingLastWord(t)
+	reads := map[string]func() (found, frozen bool, err error){
+		"full": func() (bool, bool, error) {
+			block, frozen, err := reader.ReadBlockBySlotWithCoverage(t.Context(), tx, last)
+			return block != nil, frozen, err
+		},
+		"body": func() (bool, bool, error) {
+			block, err := reader.ReadBeaconBlockBodyBySlot(t.Context(), tx, last)
+			return block != nil, true, err
+		},
+		"header": func() (bool, bool, error) {
+			header, _, _, err := snapshots.ReadHeader(last, tx)
+			return header != nil, true, err
+		},
+	}
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, last-1, common.Hash{1}))
+	require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, common.Hash{1}, last-1))
+	for name, read := range reads {
+		_, _, err := read()
+		require.ErrorIs(t, err, snapshotsync.ErrMissingWord, name)
+	}
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, last+1, common.Hash{2}))
+	require.NoError(t, beacon_indicies.WriteParentBlockRoot(tx, common.Hash{2}, common.Hash{1}))
+	for name, read := range reads {
+		found, frozen, err := read()
+		require.NoError(t, err, name)
+		require.False(t, found, name)
+		require.True(t, frozen, name)
+	}
+	_, _, _, err := snapshots.ReadHeader(last, nil)
+	require.ErrorIs(t, err, snapshotsync.ErrMissingWord, "no index without a transaction")
 }
 
 func TestSnapshotReadOfADamagedWord(t *testing.T) {

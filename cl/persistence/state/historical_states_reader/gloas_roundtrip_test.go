@@ -41,8 +41,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
-	"github.com/erigontech/erigon/db/snapshotsync"
-	"github.com/erigontech/erigon/db/snapshotsync/snapshotsynctest"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -640,7 +638,6 @@ func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uin
 	slotData := &state_accessors.SlotData{
 		Version:                      version,
 		ValidatorLength:              numValidators,
-		Eth1DataLength:               1,
 		Eth1Data:                     genesisState.Eth1Data(),
 		Eth1DepositIndex:             genesisState.Eth1DepositIndex(),
 		Fork:                         genesisState.Fork(),
@@ -714,9 +711,6 @@ func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uin
 	require.NoError(t, tx.Put(kv.StatesProcessingProgress, kv.StatesProcessingKey, slotKey))
 	require.NoError(t, tx.Put(kv.SlotData, slotKey, slotDataBuf.Bytes()))
 	require.NoError(t, tx.Put(kv.EpochData, roundedKey, epochDataBuf.Bytes()))
-	eth1DataVote, err := genesisState.Eth1Data().EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, tx.Put(kv.Eth1DataVotes, slotKey, eth1DataVote))
 	require.NoError(t, tx.Put(kv.BalancesDump, dumpKey, compressedBalances))
 	require.NoError(t, tx.Put(kv.EffectiveBalancesDump, dumpKey, compressedEffBalances))
 	require.NoError(t, tx.Put(kv.ValidatorEffectiveBalance, slotKey, listDiff(t, genesisBalances, genesisBalances)))
@@ -802,130 +796,6 @@ func TestReadHistoricalState_GloasQueuesBeforeFirstDump(t *testing.T) {
 	require.Equal(t, uint64(777), reconstructed.GetBuilderPendingWithdrawals().Get(0).Amount)
 	require.Equal(t, uint64(3), reconstructed.GetBuilderPendingWithdrawals().Get(0).BuilderIndex)
 	require.Equal(t, 0, reconstructed.GetPayloadExpectedWithdrawals().Len())
-}
-
-func TestReadHistoricalState_WithAMissingSegmentWord(t *testing.T) {
-	const dumpSlot = clparams.SlotsPerDump
-	for _, forkSlot := range []uint64{dumpSlot, dumpSlot + 32} {
-		cfg := clparams.MainnetBeaconConfig
-		cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
-		cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
-		cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
-		cfg.GloasForkEpoch = forkSlot / cfg.SlotsPerEpoch
-		fixture := seedGloasHistoricalState(t, &cfg, forkSlot)
-		require.NoError(t, fixture.db.Update(t.Context(), func(tx kv.RwTx) error {
-			putGloasForkSlotQueues(t, tx, fixture, forkSlot)
-			return nil
-		}))
-		for _, table := range []string{
-			kv.BuildersDump, kv.BuilderPendingWithdrawalsDump, kv.PayloadExpectedWithdrawalsDump,
-			kv.Builders, kv.BuilderPendingWithdrawals, kv.PayloadExpectedWithdrawals,
-			kv.SlotData, kv.ValidatorEffectiveBalance, kv.ActiveValidatorIndicies,
-		} {
-			t.Run(fmt.Sprintf("fork at %d/%s", forkSlot, table), func(t *testing.T) {
-				fixture.reader.stateSn = snapshotsynctest.OpenShortStateSegment(t, table, dumpSlot, func(uint64) []byte { return nil })
-				require.NoError(t, fixture.db.View(t.Context(), func(tx kv.Tx) error {
-					got, err := fixture.reader.ReadHistoricalState(t.Context(), tx, forkSlot)
-					require.NoError(t, err)
-					require.Equal(t, readerBuilderBalances(fixture.expectedBuilders), readerBuilderBalances(got.GetBuilders()))
-					require.Equal(t, 1, got.GetBuilderPendingWithdrawals().Len())
-					require.Equal(t, fixture.expectedBPW.Get(0), got.GetBuilderPendingWithdrawals().Get(0))
-					require.Zero(t, got.GetPayloadExpectedWithdrawals().Len())
-					return nil
-				}))
-			})
-		}
-	}
-}
-
-func TestReadHistoricalState_MissingWordsAtSlotsWithoutABlock(t *testing.T) {
-	const slot, firstLost = 1024, 990
-	cfg := clparams.MainnetBeaconConfig
-	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch = 0, 0
-	cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0
-	cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
-	cfg.GloasForkEpoch = 0
-	fixture := seedGloasHistoricalState(t, &cfg, slot)
-	require.NoError(t, fixture.db.Update(t.Context(), func(tx kv.RwTx) error {
-		putGloasForkSlotQueues(t, tx, fixture, slot)
-		return nil
-	}))
-	read := func(t *testing.T) common.Hash {
-		var root common.Hash
-		require.NoError(t, fixture.db.View(t.Context(), func(tx kv.Tx) error {
-			got, err := fixture.reader.ReadHistoricalState(t.Context(), tx, slot)
-			require.NoError(t, err)
-			require.Equal(t, 1, got.Eth1DataVotes().Len())
-			root, err = got.HashSSZ()
-			return err
-		}))
-		return root
-	}
-	want := read(t)
-	for _, table := range []string{
-		kv.SlotData, kv.ValidatorEffectiveBalance, kv.InactivityScores, kv.ValidatorSlashings, kv.Eth1DataVotes,
-		kv.PendingDeposits, kv.PendingConsolidations, kv.PendingPartialWithdrawals,
-		kv.Builders, kv.BuilderPendingWithdrawals, kv.PayloadExpectedWithdrawals,
-	} {
-		t.Run(table, func(t *testing.T) {
-			fixture.reader.stateSn = snapshotsynctest.OpenShortStateSegment(t, table, firstLost, func(slot uint64) (row []byte) {
-				require.NoError(t, fixture.db.View(t.Context(), func(tx kv.Tx) error {
-					v, err := tx.GetOne(table, base_encoding.Encode64ToBytes4(slot))
-					row = bytes.Clone(v)
-					return err
-				}))
-				return row
-			})
-			require.Equal(t, want, read(t))
-		})
-	}
-}
-
-func TestReadGloasQueuesStartAtTheForkAfterAMissingDump(t *testing.T) {
-	const forkSlot = clparams.SlotsPerDump + 32
-	withdrawals := solid.NewStaticListSSZ[*cltypes.Withdrawal](16, new(cltypes.Withdrawal).EncodingSizeSSZ())
-	withdrawals.Append(&cltypes.Withdrawal{Index: 7})
-	var queueDiff bytes.Buffer
-	require.NoError(t, base_encoding.NewSSZQueueEncoder[*cltypes.Withdrawal](func(a, b *cltypes.Withdrawal) bool { return *a == *b }).WriteDiff(&queueDiff, withdrawals))
-	builders := readerBuilders()
-	builders.Append(&cltypes.Builder{Balance: 9})
-	rows := map[string][]byte{
-		kv.Builders:                   encodeBuildersRow(t, readerBuilders(), builders),
-		kv.PayloadExpectedWithdrawals: queueDiff.Bytes(),
-		kv.SlotData:                   {1},
-	}
-	getter := func(table string, key []byte) ([]byte, error) {
-		if base_encoding.Decode64FromBytes4(key) < forkSlot {
-			return nil, snapshotsync.ErrMissingWord
-		}
-		return rows[table], nil
-	}
-	gotBuilders := readerBuilders()
-	require.NoError(t, ReadBuildersSSZ(getter, forkSlot, forkSlot, readerBuilderLimit, gotBuilders))
-	require.Equal(t, readerBuilderBalances(builders), readerBuilderBalances(gotBuilders))
-	gotWithdrawals := solid.NewStaticListSSZ[*cltypes.Withdrawal](16, new(cltypes.Withdrawal).EncodingSizeSSZ())
-	require.NoError(t, ReadRequiredQueueSSZ(getter, forkSlot, forkSlot, kv.PayloadExpectedWithdrawalsDump, kv.PayloadExpectedWithdrawals, gotWithdrawals))
-	require.Equal(t, 1, gotWithdrawals.Len())
-	require.Equal(t, uint64(7), gotWithdrawals.Get(0).Index)
-}
-
-func TestReadGloasQueuesKeepTheErrorOfARequiredDump(t *testing.T) {
-	getter := func(table string, _ []byte) ([]byte, error) {
-		if table == kv.BuildersDump || table == kv.PayloadExpectedWithdrawalsDump {
-			return nil, snapshotsync.ErrMissingWord
-		}
-		return nil, nil
-	}
-	for name, slots := range map[string]struct{ slot, forkSlot uint64 }{
-		"Gloas from genesis":  {1, 0},
-		"dump after the fork": {clparams.SlotsPerDump + 1, clparams.SlotsPerDump - 1},
-	} {
-		t.Run(name, func(t *testing.T) {
-			require.ErrorIs(t, ReadBuildersSSZ(getter, slots.slot, slots.forkSlot, readerBuilderLimit, readerBuilders()), snapshotsync.ErrMissingWord)
-			withdrawals := solid.NewStaticListSSZ[*cltypes.Withdrawal](16, new(cltypes.Withdrawal).EncodingSizeSSZ())
-			require.ErrorIs(t, ReadRequiredQueueSSZ(getter, slots.slot, slots.forkSlot, kv.PayloadExpectedWithdrawalsDump, kv.PayloadExpectedWithdrawals, withdrawals), snapshotsync.ErrMissingWord)
-		})
-	}
 }
 
 // TestReadHistoricalState_GloasQueuesMissingDumpAfterFork reads a slot whose
@@ -1491,56 +1361,6 @@ func TestReadPQRegistrationsRejectsBrokenChain(t *testing.T) {
 	err = read(dump + 2)
 	require.ErrorIs(t, err, state_accessors.ErrHistoryRebuildRequired, "the first row after the read slot is unreadable")
 	require.ErrorContains(t, err, fmt.Sprintf("slot %d", dump+3))
-}
-
-func TestReadPQRegistrationsWithMissingWords(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	const dump = clparams.SlotsPerDump
-	newLists := func() *solid.PQRegistrations {
-		return solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
-	}
-	cur := newLists()
-	cur.Validators.Append(&solid.ValidatorPQRegistration{ValidatorIndex: 1})
-	full := pqRow(t, base_encoding.PQRegistrationsRowFull, base_encoding.PQRegistrationsNoPreviousRow, cur)
-	diff := func(slot, previousSlot uint64) []byte {
-		prev := copyPQLists(t, cur)
-		cur.Validators.Set(0, &solid.ValidatorPQRegistration{ValidatorIndex: 1, PQData: common.Bytes80{byte(slot - dump)}})
-		return pqDiffRow(t, previousSlot, prev, cur)
-	}
-	rows := map[uint64][]byte{dump: full, dump + 5: diff(dump+5, dump), dump + 9: diff(dump+9, dump+5)}
-	for _, tc := range []struct {
-		name     string
-		slot     uint64
-		lost     uint64
-		wantByte byte
-		wantErr  bool
-	}{
-		{"before the first diff", dump + 3, 0, 0, false},
-		{"between two diffs", dump + 7, 0, 5, false},
-		{"at the last row", dump + 9, 0, 9, false},
-		{"no later row", dump + 12, 0, 9, true},
-		{"lost row before the slot", dump + 7, dump + 5, 0, true},
-		{"lost row in the chain", dump + 9, dump + 5, 0, true},
-		{"lost row after the slot", dump + 3, dump + 5, 0, true},
-		{"lost full row", dump + 3, dump, 0, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			table := map[string][]byte{}
-			for slot, row := range rows {
-				if slot != tc.lost {
-					table[string(base_encoding.Encode64ToBytes4(slot))] = row
-				}
-			}
-			got := newLists()
-			err := ReadPQRegistrations(withMissingWords(mockGetValFn(map[string]map[string][]byte{kv.PQRegistrations: table}), kv.PQRegistrations), tc.slot, got)
-			if tc.wantErr {
-				require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, common.Bytes80{tc.wantByte}, got.Validators.Get(0).PQData)
-		})
-	}
 }
 
 func TestReadPQRegistrationsRejectsUnreadableRowAfterGenesisRow(t *testing.T) {

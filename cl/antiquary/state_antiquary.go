@@ -137,9 +137,6 @@ func (s *Antiquary) seedPQRegistrations(tx kv.Tx, collector *beaconStatesCollect
 	view := s.stateSn.View()
 	defer view.Close()
 	lastRowSlot, err := lastPQRegistrationsRowSlot(state_accessors.GetValFnTxAndSnapshot(tx, view), scanned)
-	if errors.Is(err, snapshotsync.ErrMissingWord) && scanned == s.genesisState.Slot() {
-		err = nil // the genesis row has no previous row, and addGenesisState writes it again
-	}
 	if err != nil {
 		return err
 	}
@@ -147,26 +144,18 @@ func (s *Antiquary) seedPQRegistrations(tx kv.Tx, collector *beaconStatesCollect
 }
 
 // lastPQRegistrationsRowSlot returns the slot of the last row at or before the slot. Every dump slot from the fork
-// slot has a row, so the search stops at the dump slot. A missing segment word can hide the last row, so it is an
-// error unless the next row names the found row as its previous row.
+// slot has a row, so the search stops at the dump slot.
 func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (uint64, error) {
-	var missingWord error
-	dumpSlot := slot - slot%clparams.SlotsPerDump
-	for rowSlot := slot; ; rowSlot-- {
-		row, err := getter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(rowSlot))
-		if errors.Is(err, snapshotsync.ErrMissingWord) {
-			missingWord = err
-		} else if err != nil {
+	for dumpSlot := slot - slot%clparams.SlotsPerDump; ; slot-- {
+		row, err := getter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot))
+		if err != nil {
 			return 0, err
 		}
 		if len(row) != 0 {
-			if missingWord != nil {
-				err = historical_states_reader.CheckNextPQRegistrationsRowLink(getter, slot, rowSlot, missingWord)
-			}
-			return rowSlot, err
+			return slot, nil
 		}
-		if rowSlot == dumpSlot {
-			return base_encoding.PQRegistrationsNoPreviousRow, missingWord
+		if slot == dumpSlot {
+			return base_encoding.PQRegistrationsNoPreviousRow, nil
 		}
 	}
 }
@@ -859,7 +848,7 @@ func ptcWindowEpochReconstructionStart(tx kv.Tx, cfg *clparams.BeaconChainConfig
 	forkSlot := cfg.GloasForkEpoch * cfg.SlotsPerEpoch
 	firstRowSlot := cfg.RoundSlotToEpoch(max(forkSlot, genesisSlot))
 	row, err := getter(kv.PtcWindowEpochTable, base_encoding.Encode64ToBytes4(firstRowSlot))
-	if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
+	if err != nil {
 		return 0, false, err
 	}
 	if len(row) != 0 {
@@ -881,7 +870,6 @@ func shouldBackoffHistoricalStateRead(err error) bool {
 		errors.Is(err, historical_states_reader.ErrMissingHistoryVectorData) ||
 		errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) ||
 		errors.Is(err, base_encoding.ErrCorruptQueueDiff) ||
-		errors.Is(err, snapshotsync.ErrMissingWord) ||
 		errors.Is(err, state_accessors.ErrHistoryRebuildRequired)
 }
 

@@ -40,11 +40,8 @@ import (
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/snapshotsync"
-	"github.com/erigontech/erigon/db/snapshotsync/snapshotsynctest"
 )
 
 // emptySlotFixture serves a fixture chain and holds the state at one of its
@@ -614,51 +611,6 @@ func TestStateRootAtEmptySlotWithoutRecordedRoot(t *testing.T) {
 	require.NoError(t, err)
 	for range 2 {
 		requireJSONData(t, rootResponse{Root: want}, f.get(t, "/root").Data)
-	}
-}
-
-func TestStateRootAtEmptySlotAfterAMissingSegmentWord(t *testing.T) {
-	const slot = 8320
-	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
-	f.handler.caplinStateSnapshots = snapshotsynctest.OpenShortStateSegment(t, kv.StateRoot, slot, func(uint64) []byte { return make([]byte, length.Hash) })
-	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.Delete(kv.StateRoot, base_encoding.Encode64ToBytes4(slot))
-	}))
-
-	want, err := f.state.HashSSZ()
-	require.NoError(t, err)
-	requireJSONData(t, rootResponse{Root: want}, f.get(t, "/root").Data)
-}
-
-func TestStateReadsReportAMissingSegmentWordAsAServerError(t *testing.T) {
-	db, _, _, _, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
-	h.beaconChainCfg.AltairForkEpoch = 0
-	fcu.HeadSlotVal = postState.Slot()
-	epochSlot := h.beaconChainCfg.RoundSlotToEpoch(postState.Slot())
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		if err := tx.Delete(kv.CurrentSyncCommittee, base_encoding.Encode64ToBytes4(0)); err != nil {
-			return err
-		}
-		return tx.Delete(kv.EpochData, base_encoding.Encode64ToBytes4(epochSlot))
-	}))
-	for _, tc := range []struct {
-		table              string
-		slot               uint64
-		method, path, body string
-	}{
-		{kv.EpochData, epochSlot, http.MethodGet, fmt.Sprintf("/eth/v1/beacon/states/%d/finality_checkpoints", postState.Slot()), ""},
-		{kv.CurrentSyncCommittee, 0, http.MethodPost, "/eth/v1/validator/duties/sync/0", `["1"]`},
-	} {
-		t.Run(tc.table, func(t *testing.T) {
-			h.caplinStateSnapshots = nil
-			status, body := dutiesSpecStatusRequest(t, h, tc.method, tc.path, tc.body)
-			require.Equal(t, http.StatusNotFound, status, body)
-
-			h.caplinStateSnapshots = snapshotsynctest.OpenShortStateSegment(t, tc.table, tc.slot, func(uint64) []byte { return []byte{1} })
-			status, body = dutiesSpecStatusRequest(t, h, tc.method, tc.path, tc.body)
-			require.Equal(t, http.StatusInternalServerError, status, body)
-			require.Contains(t, body, snapshotsync.ErrMissingWord.Error())
-		})
 	}
 }
 

@@ -564,7 +564,7 @@ func (s *CaplinSnapshots) readHeader(sn *snapshotsync.VisibleSegment, slot uint6
 		}
 	}()
 
-	buf, err := sn.Get(slot)
+	buf, err := getBlockWord(sn, tx, slot)
 	if err != nil {
 		return nil, 0, common.Hash{}, err
 	}
