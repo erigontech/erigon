@@ -184,7 +184,7 @@ func TestEth1BlockJSONIgnoresWithdrawalsBeforeCapella(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	encoded, err := json.Marshal(NewEth1Block(clparams.CapellaVersion, cfg))
 	require.NoError(t, err)
-	for _, withdrawals := range []string{`null`, `[{"index":"1","validator_index":"2","address":"0x0000000000000000000000000000000000000003","amount":"4"}]`} {
+	for _, withdrawals := range []string{`null`, `[null]`, `[{"index":"1","validator_index":"2","address":"0x0000000000000000000000000000000000000003","amount":"4"}]`} {
 		t.Run(withdrawals, func(t *testing.T) {
 			input := bytes.Replace(encoded, []byte(`"withdrawals":[]`), []byte(`"withdrawals":`+withdrawals), 1)
 			require.NotEqual(t, encoded, input)
