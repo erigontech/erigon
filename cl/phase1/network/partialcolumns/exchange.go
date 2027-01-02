@@ -62,7 +62,8 @@ const (
 	maxQueuedMessagesPerPeer = maxQueuedMessages / 4
 	maxQueuedBytesPerPeer    = maxQueuedBytes / 4
 
-	maxQueuedFeedback = maxQueuedMessages // room for one result for each queued message
+	maxQueuedFeedback        = maxQueuedMessages // room for one result for each queued message
+	maxQueuedFeedbackPerPeer = maxQueuedMessagesPerPeer
 )
 
 var (
@@ -78,54 +79,63 @@ var (
 
 type peerStates = map[peer.ID]*peerState
 
-// exchangeConfig connects an exchange to the rest of the node. Only currentSlot is called on the pubsub loop.
-type exchangeConfig struct {
-	beacon      *clparams.BeaconChainConfig
-	currentSlot func() uint64
-	// block returns an imported block, with the columns whose topics use partial messages. It returns errUnknownBlock if
-	// the block is not imported, and another error if the block is invalid.
-	block func(root common.Hash) (blockInfo, error)
+// nodeFuncs connects an exchange to the rest of the node. None of them is called on the pubsub loop.
+type nodeFuncs struct {
+	// block returns a block that is imported, or that this node published and has not imported yet. Its needed columns are
+	// those whose topics use partial messages. It returns errUnknownBlock if there is no such block or the node is syncing,
+	// and another error if the block is invalid.
+	block func(root common.Hash) (info blockInfo, imported bool, err error)
 	// topic returns the topic of a column at the slot. It returns false if the topic does not use partial messages.
 	topic func(slot, column uint64) (string, bool)
 	// cells applies every gossip rule except the KZG verification. It returns the cells left to verify.
 	cells func(ctx context.Context, column uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) ([]das.PartialCell, error)
 	// complete is described at assembler.
 	complete func(ctx context.Context, columns []*cltypes.DataColumnSidecar) error
+	// useful takes a peer that sent valid cells that the node missed.
+	useful func(peer.ID)
 }
 
 // exchange exchanges the cells of data columns with peers over the partial messages of gossipsub. It tells each peer which
 // cells the node has and requests the others. It sends a peer only cells that the peer requested.
 type exchange struct {
 	ctx            context.Context
-	config         exchangeConfig
-	assembler      *assembler
+	beacon         *clparams.BeaconChainConfig
+	currentSlot    func() uint64 // also called on the pubsub loop
 	maxBlobs       uint64
 	maxMessageSize int
+	outbound       *outbound
 
+	// These fields are set by start.
+	node           nodeFuncs
+	assembler      *assembler
 	publishPartial func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) error
 	peerFeedback   func(topic string, from peer.ID, kind pubsub.PeerFeedbackKind) error
+	peers          func() []peer.ID // all peers of pubsub
 
-	received chan cellMessage
-	wake     chan struct{} // there is something in dirty or feedback
+	received      chan cellMessage
+	wakePublisher chan struct{} // there is something in dirty or feedback
+	wakePending   chan struct{} // there is something new in pending
 
-	// mu is not held during calls to pubsub or the functions of the config. Of the assembler, only addBlock is called
-	// with it.
+	// mu is not held during calls to pubsub or nodeFuncs. Of the assembler, only addBlock is called with it.
 	mu           sync.Mutex
+	pending      map[common.Hash]*pendingBlock
 	blocks       map[common.Hash]*exchangedBlock // the blocks under assembly
 	dirty        map[columnRef]struct{}          // columns to publish
 	feedback     []feedback
-	queuedBytes  int // in received
+	feedbackOf   map[peer.ID]int // the number of entries in feedback
+	queuedBytes  int             // in received
 	queuedByPeer map[peer.ID]queueUse
 
-	// These fields are only used on the pubsub loop.
-	streams map[peer.ID]*outboundStream
-	queued  bool // the last partial message is in the outbound queue of its peer
+	queued bool // the last partial message is in the outbound queue of its peer; only used on the pubsub loop
 }
 
 type exchangedBlock struct {
 	slot    uint64
 	version clparams.StateVersion
 	needed  []uint64
+	// These fields are guarded by exchange.mu. The node requests missing cells when both are true.
+	imported  bool // only set by runPending
+	requested bool
 }
 
 // queueUse is what the messages of one peer use in the received queue.
@@ -151,36 +161,43 @@ type feedback struct {
 	kind  pubsub.PeerFeedbackKind
 }
 
-func newExchange(ctx context.Context, config exchangeConfig) *exchange {
-	maxBlobs := config.beacon.MaxBlobsPerBlockUpperBound()
-	x := &exchange{
+func newExchange(ctx context.Context, beacon *clparams.BeaconChainConfig, currentSlot func() uint64) *exchange {
+	maxBlobs := beacon.MaxBlobsPerBlockUpperBound()
+	return &exchange{
 		ctx:            ctx,
-		config:         config,
+		beacon:         beacon,
+		currentSlot:    currentSlot,
 		maxBlobs:       maxBlobs,
-		maxMessageSize: maxSidecarSize(int(maxBlobs)),
+		maxMessageSize: sidecarSize(int(maxBlobs), int(maxBlobs)),
+		outbound:       newOutbound(),
 		received:       make(chan cellMessage, maxQueuedMessages),
-		wake:           make(chan struct{}, 1),
+		wakePublisher:  make(chan struct{}, 1),
+		wakePending:    make(chan struct{}, 1),
+		pending:        make(map[common.Hash]*pendingBlock),
 		blocks:         make(map[common.Hash]*exchangedBlock),
 		dirty:          make(map[columnRef]struct{}),
+		feedbackOf:     make(map[peer.ID]int),
 		queuedByPeer:   make(map[peer.ID]queueUse),
-		streams:        make(map[peer.ID]*outboundStream),
 	}
-	x.assembler = newAssembler(ctx, config.complete, x.onReject, x.onProgress)
-	return x
 }
 
-// maxSidecarSize is the size of an encoded sidecar with all cells: three offsets, the bitlist, the cells and the proofs.
-func maxSidecarSize(blobs int) int {
-	return 3*4 + blobs/8 + 1 + blobs*(cltypes.BytesPerCell+length.Bytes48)
+// sidecarSize is the size of an encoded sidecar: three offsets, a bitlist with one bit for each blob, the cells and the
+// proofs.
+func sidecarSize(blobs, cells int) int {
+	return 3*4 + blobs/8 + 1 + cells*(cltypes.BytesPerCell+length.Bytes48)
 }
 
 // pubsubOptions returns the options that the pubsub given to start must have.
 func (x *exchange) pubsubOptions() []pubsub.Option {
-	return []pubsub.Option{pubsub.WithRawTracer(sendTracer{x}), pubsub.WithPartialMessagesExtension(x.extension())}
+	return []pubsub.Option{
+		pubsub.WithRawTracer(sendTracer{x}),
+		pubsub.WithPartialMessagesExtension(x.extension()),
+		pubsub.WithAppSpecificRpcInspector(inspectRPC),
+	}
 }
 
 func (x *exchange) extension() *partialmessages.PartialMessagesExtension[*peerState] {
-	slot := time.Duration(x.config.beacon.SecondsPerSlot) * time.Second
+	slot := time.Duration(x.beacon.SecondsPerSlot) * time.Second
 	return &partialmessages.PartialMessagesExtension[*peerState]{
 		Logger:             slog.New(slog.DiscardHandler),
 		OnIncomingRPC:      x.onIncomingRPC,
@@ -189,65 +206,22 @@ func (x *exchange) extension() *partialmessages.PartialMessagesExtension[*peerSt
 	}
 }
 
-func (x *exchange) start(ps *pubsub.PubSub) {
+// start must be called before the node joins a topic with partial messages. Before that, pubsub only reports streams.
+func (x *exchange) start(ps *pubsub.PubSub, node nodeFuncs) {
 	x.publishPartial = func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) error {
 		return pubsub.PublishPartial(ps, topic, groupID, actions)
 	}
 	x.peerFeedback = ps.PeerFeedback
+	x.peers = func() []peer.ID { return ps.ListPeers("") }
+	x.run(node)
+}
+
+func (x *exchange) run(node nodeFuncs) {
+	x.node = node
+	x.assembler = newAssembler(x.ctx, node.complete, x.onReject, x.onProgress)
 	go x.runPublisher()
 	go x.runReceiver()
-}
-
-// addBlock starts to request the columns of a block from the peers. It returns an error if the block is not imported.
-func (x *exchange) addBlock(root common.Hash) error {
-	if _, err := x.exchangedBlock(root); !errors.Is(err, errNoBlobs) {
-		return err
-	}
-	return nil
-}
-
-// addColumn takes a full column that the node validated and stored in another way, so that peers can request its cells.
-// It returns an error if the block is not imported or has no blobs.
-func (x *exchange) addColumn(sidecar *cltypes.DataColumnSidecar) error {
-	if !x.isRecent(sidecar.Slot) {
-		return nil
-	}
-	if b, err := x.exchangedBlock(sidecar.BeaconBlockRoot); err != nil || b == nil {
-		return err
-	}
-	return x.assembler.addColumn(sidecar.BeaconBlockRoot, sidecar)
-}
-
-// exchangedBlock returns the block and starts its assembly if needed. It returns nil for a new block that is too old or
-// has no columns to exchange.
-func (x *exchange) exchangedBlock(root common.Hash) (*exchangedBlock, error) {
-	if b := x.knownBlock(root); b != nil {
-		return b, nil
-	}
-	info, err := x.config.block(root)
-	if err != nil {
-		return nil, err
-	}
-	if info.commitments.Len() == 0 {
-		return nil, errNoBlobs
-	}
-	if !x.isRecent(info.slot) {
-		return nil, nil
-	}
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if b, ok := x.blocks[root]; ok {
-		return b, nil // added in the meantime, maybe with other columns
-	}
-	dropped, ok := x.assembler.addBlock(info)
-	if !ok {
-		return nil, nil
-	}
-	delete(x.blocks, dropped)
-	b := &exchangedBlock{slot: info.slot, version: info.version, needed: info.needed}
-	x.blocks[root] = b
-	x.markBlock(root, b)
-	return b, nil
+	go x.runPending()
 }
 
 func (x *exchange) knownBlock(root common.Hash) *exchangedBlock {
@@ -256,7 +230,7 @@ func (x *exchange) knownBlock(root common.Hash) *exchangedBlock {
 	return x.blocks[root]
 }
 
-func (x *exchange) isRecent(slot uint64) bool { return isRecent(slot, x.config.currentSlot()) }
+func (x *exchange) isRecent(slot uint64) bool { return isRecent(slot, x.currentSlot()) }
 
 // isRecent reports whether peers still exchange columns of the slot.
 func isRecent(slot, current uint64) bool { return slot+1 >= current && slot <= current+1 }
@@ -288,6 +262,10 @@ func (x *exchange) onIncomingRPC(from peer.ID, peers peerStates, rpc *pb.Partial
 			x.markColumn(columnRef{root: groupID.BeaconBlockRoot, column: column})
 		}
 	}
+	if size := len(rpc.PartialMessage); size > x.maxMessageSize {
+		x.addFeedback(topic, from, pubsub.PeerFeedbackInvalidMessage)
+		return fmt.Errorf("partial sidecar has %d bytes, want at most %d", size, x.maxMessageSize)
+	}
 	if len(rpc.PartialMessage) > 0 && !x.enqueue(cellMessage{from: from, topic: topic, groupID: groupID, column: column, sidecar: rpc.PartialMessage}) {
 		droppedMessagesCounter.Inc()
 	}
@@ -297,7 +275,7 @@ func (x *exchange) onIncomingRPC(from peer.ID, peers peerStates, rpc *pb.Partial
 // peerState returns the state of the peer. State from an earlier outbound stream does not count: pubsub can keep it if
 // the inbound stream closed first. But a peer can send messages before the new outbound stream is open.
 func (x *exchange) peerState(peers peerStates, id peer.ID) *peerState {
-	p, stream := peers[id], x.streams[id]
+	p, stream := peers[id], x.outbound.stream(id)
 	if p == nil || p.stream != nil && p.stream != stream {
 		p = &peerState{}
 		peers[id] = p
@@ -320,12 +298,12 @@ func (x *exchange) onEmitGossip(topic string, id []byte, gossipPeers []peer.ID, 
 	}
 }
 
-// enqueue returns false if the message is too large or the queue is full.
+// enqueue returns false if the queue is full, or if the peer used its part of it.
 func (x *exchange) enqueue(m cellMessage) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	size, use := len(m.sidecar), x.queuedByPeer[m.from]
-	if size > x.maxMessageSize || len(x.received) == cap(x.received) || x.queuedBytes+size > maxQueuedBytes ||
+	if len(x.received) == cap(x.received) || x.queuedBytes+size > maxQueuedBytes ||
 		use.messages >= maxQueuedMessagesPerPeer || use.bytes+size > maxQueuedBytesPerPeer {
 		return false
 	}
@@ -363,27 +341,26 @@ func (x *exchange) dequeued(m cellMessage) {
 	}
 }
 
-// receive hands the cells of a message to the assembler. It returns an error if the message is invalid or ignored.
+// receive hands the cells of a message to the assembler. It returns an error if the message breaks a gossip rule other
+// than the KZG check. Cells of a block that is not under assembly or of a column that is not needed are dropped: the node
+// did not request them.
 func (x *exchange) receive(m cellMessage) error {
 	root := m.groupID.BeaconBlockRoot
-	b, err := x.exchangedBlock(root)
-	if errors.Is(err, errUnknownBlock) {
+	b := x.knownBlock(root)
+	if b == nil {
+		return x.checkBlock(root)
+	}
+	if !slices.Contains(b.needed, m.column) {
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	if b == nil || !slices.Contains(b.needed, m.column) {
+	if topic, ok := x.node.topic(b.slot, m.column); !ok || topic != m.topic {
 		return nil
 	}
-	if topic, ok := x.config.topic(b.slot, m.column); !ok || topic != m.topic {
-		return nil
-	}
-	sidecar := cltypes.NewPartialDataColumnSidecar(b.version)
+	sidecar := &cltypes.PartialDataColumnSidecar{}
 	if err := decodeCanonicalSSZ(sidecar, m.sidecar, b.version); err != nil {
 		return err
 	}
-	cells, err := x.config.cells(x.ctx, m.column, m.groupID, sidecar)
+	cells, err := x.node.cells(x.ctx, m.column, m.groupID, sidecar)
 	if err != nil {
 		return err
 	}
@@ -395,6 +372,20 @@ func (x *exchange) receive(m cellMessage) error {
 	return nil
 }
 
+// checkBlock returns an error if peers must not send cells of the block.
+func (x *exchange) checkBlock(root common.Hash) error {
+	info, _, err := x.node.block(root)
+	switch {
+	case errors.Is(err, errUnknownBlock):
+		return nil
+	case err != nil:
+		return err
+	case info.commitments.Len() == 0:
+		return errNoBlobs
+	}
+	return nil
+}
+
 func (x *exchange) onReject(source string, b *blockInfo, column uint64) {
 	x.addColumnFeedback(b.slot, column, pubsub.PeerFeedbackInvalidMessage, source)
 }
@@ -402,6 +393,9 @@ func (x *exchange) onReject(source string, b *blockInfo, column uint64) {
 func (x *exchange) onProgress(b *blockInfo, column uint64, added int, sources []string) {
 	usefulCellsCounter.AddInt(added)
 	x.markColumn(columnRef{root: b.root, column: column})
+	for _, source := range sources {
+		x.node.useful(peer.ID(source))
+	}
 	x.addColumnFeedback(b.slot, column, pubsub.PeerFeedbackUsefulMessage, sources...)
 }
 
@@ -409,7 +403,7 @@ func (x *exchange) addColumnFeedback(slot, column uint64, kind pubsub.PeerFeedba
 	if len(sources) == 0 {
 		return
 	}
-	topic, ok := x.config.topic(slot, column)
+	topic, ok := x.node.topic(slot, column)
 	if !ok {
 		return
 	}
@@ -421,12 +415,13 @@ func (x *exchange) addColumnFeedback(slot, column uint64, kind pubsub.PeerFeedba
 func (x *exchange) addFeedback(topic string, from peer.ID, kind pubsub.PeerFeedbackKind) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if len(x.feedback) == maxQueuedFeedback {
+	if len(x.feedback) == maxQueuedFeedback || x.feedbackOf[from] == maxQueuedFeedbackPerPeer {
 		droppedFeedbackCounter.Inc()
 		return
 	}
 	x.feedback = append(x.feedback, feedback{topic: topic, peer: from, kind: kind})
-	x.wakePublisher()
+	x.feedbackOf[from]++
+	wake(x.wakePublisher)
 }
 
 // markColumn publishes the column again, if its block is under assembly.
@@ -435,7 +430,7 @@ func (x *exchange) markColumn(ref columnRef) {
 	defer x.mu.Unlock()
 	if _, ok := x.blocks[ref.root]; ok {
 		x.dirty[ref] = struct{}{}
-		x.wakePublisher()
+		wake(x.wakePublisher)
 	}
 }
 
@@ -444,12 +439,12 @@ func (x *exchange) markBlock(root common.Hash, b *exchangedBlock) {
 	for _, column := range b.needed {
 		x.dirty[columnRef{root: root, column: column}] = struct{}{}
 	}
-	x.wakePublisher()
+	wake(x.wakePublisher)
 }
 
-func (x *exchange) wakePublisher() {
+func wake(ch chan struct{}) {
 	select {
-	case x.wake <- struct{}{}:
+	case ch <- struct{}{}:
 	default:
 	}
 }
@@ -462,8 +457,9 @@ func (x *exchange) runPublisher() {
 		case <-x.ctx.Done():
 			return
 		case <-ticker.C:
+			x.outbound.closeLost(x.peers)
 			x.refresh()
-		case <-x.wake:
+		case <-x.wakePublisher:
 		}
 		// The set is emptied before the columns are read, so a change during the loop is published next time.
 		dirty, feedback := x.takeWork()
@@ -485,14 +481,19 @@ func (x *exchange) takeWork() (map[columnRef]struct{}, []feedback) {
 	defer x.mu.Unlock()
 	dirty, feedback := x.dirty, x.feedback
 	x.dirty, x.feedback = make(map[columnRef]struct{}), nil
+	clear(x.feedbackOf)
 	return dirty, feedback
 }
 
-// refresh publishes the columns of recent blocks again, for new mesh peers and repeated requests.
+// refresh publishes the columns of recent blocks again, for new mesh peers and repeated requests. It also looks at the
+// pending blocks again.
 func (x *exchange) refresh() {
-	current := x.config.currentSlot()
+	current := x.currentSlot()
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	if len(x.pending) > 0 {
+		wake(x.wakePending)
+	}
 	for root, b := range x.blocks {
 		if isRecent(b.slot, current) {
 			x.markBlock(root, b)
@@ -506,7 +507,10 @@ func (x *exchange) publish(ref columnRef) error {
 	if !ok || !x.isRecent(column.slot) {
 		return nil // the block was dropped or is too old, or the column is not needed
 	}
-	topic, ok := x.config.topic(column.slot, column.index)
+	if column.missing > 0 && !x.requests(ref.root) {
+		return nil // metadata always requests the missing cells
+	}
+	topic, ok := x.node.topic(column.slot, ref.column)
 	if !ok {
 		return nil
 	}
@@ -515,7 +519,7 @@ func (x *exchange) publish(ref columnRef) error {
 	if err != nil {
 		return err
 	}
-	groupID, err := encodeGroupID(column.root, column.slot)
+	groupID, err := encodeGroupID(ref.root, column.slot)
 	if err != nil {
 		return err
 	}
@@ -527,31 +531,40 @@ func (x *exchange) publish(ref columnRef) error {
 				if p.stream == nil {
 					continue
 				}
-				action := partialmessages.PublishAction{EncodedPartsMetadata: metadata}
 				var cells bitfield.Bitlist
 				if requestsPartial(id) {
 					cells = p.wantedCells(column)
 				}
-				switch {
-				case cells.Count() > 0:
+				var message *outboundMessage
+				if cells.Count() > 0 {
+					message = x.outbound.reserve(id, metadata, sidecarSize(len(column.cells), int(cells.Count())))
+				}
+				action := partialmessages.PublishAction{EncodedPartsMetadata: metadata}
+				if message == nil {
+					cells = nil // above a limit, the next refresh tries again
+				} else {
 					// Always with the metadata: Lighthouse can drop cells of a peer whose metadata it does not know.
-					message, ok := encoded[string(cells)]
+					sidecar, ok := encoded[string(cells)]
 					if !ok {
-						if message, action.Err = column.encodeCells(cells); action.Err == nil {
-							encoded[string(cells)] = message
+						if sidecar, action.Err = column.encodeCells(cells); action.Err == nil {
+							encoded[string(cells)] = sidecar
 						}
 					}
-					action.EncodedPartialMessage = message
-				case !p.needsMetadata(column, have, time.Now()):
+					action.EncodedPartialMessage = sidecar
+				}
+				if message == nil && !p.needsMetadata(column, have, time.Now()) {
 					continue
 				}
 				x.queued = false
-				if !yield(id, action) {
-					return
-				}
-				if x.queued { // otherwise the outbound queue was full, and the next refresh tries again
-					p.delivered(have, cells, time.Now())
+				next := yield(id, action)
+				if x.queued {
+					p.delivered(have, cells, message, time.Now())
 					sentCellsCounter.AddInt(int(cells.Count()))
+				} else if message != nil { // the outbound queue was full, and the next refresh tries again
+					x.outbound.remove(id, metadata)
+				}
+				if !next {
+					return
 				}
 			}
 		}
@@ -588,8 +601,17 @@ func columnOfTopic(topic string) (uint64, bool) {
 	return column, err == nil
 }
 
-// sendTracer tells the exchange which partial messages reach the outbound queues, and when a stream to a peer opens or
-// closes.
+// inspectRPC cuts a group ID that is too long, before pubsub stores it. It stays invalid. A peer could fill the memory with
+// long ones, because pubsub keeps the group ID also after an error. It can run before start.
+func inspectRPC(_ peer.ID, rpc *pubsub.RPC) error {
+	if id := rpc.GetPartial().GetGroupID(); len(id) > groupIDLength {
+		rpc.Partial.GroupID = slices.Clone(id[:groupIDLength+1])
+	}
+	return nil
+}
+
+// sendTracer tells the exchange which partial messages enter and leave the outbound queues, and when a stream to a peer
+// opens or closes.
 type sendTracer struct{ *exchange }
 
 // SendRPC runs on the pubsub loop for partial messages, before the loop of publish continues.
@@ -599,19 +621,25 @@ func (t sendTracer) SendRPC(rpc *pubsub.RPC, _ peer.ID) {
 	}
 }
 
-func (t sendTracer) OnNewOutboundStream(p peer.ID, _ protocol.ID) { t.streams[p] = &outboundStream{} }
-func (t sendTracer) OnClosedOutboundStream(p peer.ID)             { delete(t.streams, p) }
+// SendRPCCompleted runs on the goroutine that writes to the peer. It can run before SendRPC for the same RPC.
+func (t sendTracer) SendRPCCompleted(rpc *pubsub.RPC, p peer.ID, _ time.Duration) {
+	if metadata := rpc.GetPartial().GetPartsMetadata(); len(metadata) > 0 {
+		t.outbound.remove(p, metadata)
+	}
+}
 
-func (sendTracer) Join(string)                                          {}
-func (sendTracer) Leave(string)                                         {}
-func (sendTracer) Graft(peer.ID, string)                                {}
-func (sendTracer) Prune(peer.ID, string)                                {}
-func (sendTracer) ValidateMessage(*pubsub.Message)                      {}
-func (sendTracer) DeliverMessage(*pubsub.Message)                       {}
-func (sendTracer) RejectMessage(*pubsub.Message, string)                {}
-func (sendTracer) DuplicateMessage(*pubsub.Message)                     {}
-func (sendTracer) ThrottlePeer(peer.ID)                                 {}
-func (sendTracer) RecvRPC(*pubsub.RPC)                                  {}
-func (sendTracer) SendRPCCompleted(*pubsub.RPC, peer.ID, time.Duration) {}
-func (sendTracer) DropRPC(*pubsub.RPC, peer.ID)                         {}
-func (sendTracer) UndeliverableMessage(*pubsub.Message)                 {}
+func (t sendTracer) OnNewOutboundStream(p peer.ID, _ protocol.ID) { t.outbound.open(p) }
+func (t sendTracer) OnClosedOutboundStream(p peer.ID)             { t.outbound.close(p) }
+
+func (sendTracer) Join(string)                           {}
+func (sendTracer) Leave(string)                          {}
+func (sendTracer) Graft(peer.ID, string)                 {}
+func (sendTracer) Prune(peer.ID, string)                 {}
+func (sendTracer) ValidateMessage(*pubsub.Message)       {}
+func (sendTracer) DeliverMessage(*pubsub.Message)        {}
+func (sendTracer) RejectMessage(*pubsub.Message, string) {}
+func (sendTracer) DuplicateMessage(*pubsub.Message)      {}
+func (sendTracer) ThrottlePeer(peer.ID)                  {}
+func (sendTracer) RecvRPC(*pubsub.RPC)                   {}
+func (sendTracer) DropRPC(*pubsub.RPC, peer.ID)          {}
+func (sendTracer) UndeliverableMessage(*pubsub.Message)  {}

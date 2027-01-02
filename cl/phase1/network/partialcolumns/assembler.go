@@ -42,7 +42,7 @@ const (
 	verifyCallCost = 12
 	// verifyBudgetBase and verifyBudgetPerCell give the KZG work allowed for one block, in cells. Verifying every cell
 	// once in full batches costs about 1 per cell. The rest is for small batches and invalid cells. With the interval
-	// below, valid cells that arrive one by one do not use it up within a slot.
+	// below, valid cells that arrive one by one do not use it up within a slot of 12 seconds.
 	verifyBudgetBase    = 3000
 	verifyBudgetPerCell = 4
 	// The keptCopies oldest queued copies of a cell are never dropped to make room for others. With two, one source that
@@ -72,7 +72,7 @@ type blockInfo struct {
 	slot        uint64
 	version     clparams.StateVersion
 	commitments *solid.ListSSZ[*cltypes.KZGCommitment] // one for each blob
-	needed      []uint64                               // without duplicates; the assembler keeps the slice
+	needed      []uint64                               // without duplicates; the slice must not change later
 }
 
 // assembler collects the cells of the columns that the node needs, verifies them and hands over each complete column.
@@ -86,8 +86,8 @@ type assembler struct {
 	// is used up, it can report a source again. If the source sent cells of several columns, the invalid one can be in
 	// another column than the given one. addCells and addColumn can call it before they return.
 	reject func(source string, b *blockInfo, column uint64)
-	// progress reports new verified cells of a column. sources are the peers whose cells were the first valid ones that
-	// they sent for this column. added counts the cells of all sources; it is 0 after addColumn.
+	// progress reports new verified cells of a column. sources are the peers that sent some of them, without those that
+	// were already reported for this column. added counts the cells of all sources; it is 0 after addColumn.
 	progress func(b *blockInfo, column uint64, added int, sources []string)
 
 	verify      func(cells []das.PartialCell, kzgCommitments *solid.ListSSZ[*cltypes.KZGCommitment]) error
@@ -102,7 +102,7 @@ type block struct {
 	blockInfo
 	ctx  context.Context // done when the block is dropped
 	drop context.CancelFunc
-	// These fields are guarded by assembler.mu.
+	// These fields and needed are guarded by assembler.mu.
 	columns      map[uint64]*column
 	sources      map[string]*source
 	queuedCopies int                          // sum of source.copies
@@ -123,10 +123,8 @@ type column struct {
 
 // columnSnapshot is the state of a column at one time.
 type columnSnapshot struct {
-	root    common.Hash
 	slot    uint64
 	version clparams.StateVersion
-	index   uint64
 	cells   []*cltypes.Cell // nil if not verified yet
 	proofs  []*cltypes.KZGProof
 	missing int
@@ -185,9 +183,9 @@ func maxVerifyCalls(cores int) int {
 	return 2
 }
 
-// addBlock starts the assembly of the block's columns. If there are too many blocks, it drops the oldest one, which can
-// be the new block itself. It returns the root of another block that it dropped, and false if the new block is not under
-// assembly afterwards.
+// addBlock starts the assembly of the block's columns. A block that is already under assembly gets the columns that it does
+// not have yet. If there are too many blocks, addBlock drops the oldest one, which can be the new block itself. It returns
+// the root of another block that it dropped, and false if the new block is not under assembly afterwards.
 func (a *assembler) addBlock(info blockInfo) (dropped common.Hash, ok bool) {
 	blobs := info.commitments.Len()
 	if blobs == 0 || len(info.needed) == 0 {
@@ -195,7 +193,8 @@ func (a *assembler) addBlock(info blockInfo) (dropped common.Hash, ok bool) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if _, ok := a.blocks[info.root]; ok {
+	if b, ok := a.blocks[info.root]; ok {
+		b.addColumns(info.needed)
 		return common.Hash{}, true
 	}
 	if len(a.blocks) >= maxBlocks {
@@ -213,25 +212,37 @@ func (a *assembler) addBlock(info blockInfo) (dropped common.Hash, ok bool) {
 		delete(a.blocks, oldest.root)
 		dropped = oldest.root
 	}
+	needed := info.needed
+	info.needed = nil // addColumns adds them
 	ctx, drop := context.WithCancel(a.ctx)
 	b := &block{
 		blockInfo: info,
 		ctx:       ctx,
 		drop:      drop,
-		columns:   make(map[uint64]*column, len(info.needed)),
+		columns:   make(map[uint64]*column, len(needed)),
 		sources:   make(map[string]*source),
-		budget:    verifyBudgetBase + verifyBudgetPerCell*len(info.needed)*blobs,
+		budget:    verifyBudgetBase,
 	}
-	for _, index := range info.needed {
+	b.addColumns(needed)
+	a.blocks[info.root] = b
+	return dropped, true
+}
+
+func (b *block) addColumns(needed []uint64) {
+	blobs := b.commitments.Len()
+	for _, index := range needed {
+		if b.columns[index] != nil {
+			continue
+		}
 		b.columns[index] = &column{
 			cells:   make([]*cltypes.Cell, blobs),
 			proofs:  make([]*cltypes.KZGProof, blobs),
 			queued:  make([][]queuedCell, blobs),
 			missing: blobs,
 		}
+		b.needed = append(b.needed, index)
+		b.budget += verifyBudgetPerCell * blobs
 	}
-	a.blocks[info.root] = b
-	return dropped, true
 }
 
 // snapshot returns false if the column is not under assembly.
@@ -247,10 +258,8 @@ func (a *assembler) snapshot(root common.Hash, index uint64) (*columnSnapshot, b
 		return nil, false
 	}
 	return &columnSnapshot{
-		root:    root,
 		slot:    b.slot,
 		version: b.version,
-		index:   index,
 		cells:   slices.Clone(c.cells),
 		proofs:  slices.Clone(c.proofs),
 		missing: c.missing,
@@ -284,7 +293,7 @@ func (a *assembler) addCells(from string, root common.Hash, cells []das.PartialC
 	return err
 }
 
-// queueCells returns the block unless it is unknown.
+// queueCells also returns the block if a cell is invalid.
 func (a *assembler) queueCells(from string, root common.Hash, cells []das.PartialCell) (*block, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -327,7 +336,7 @@ func (a *assembler) queueCells(from string, root common.Hash, cells []das.Partia
 		}
 	}
 	// A copy from another source is queued as well: the oldest one can be lost with an invalid cell of its source, and
-	// a peer does not send a cell again. To bound the memory, a copy after the oldest keptCopies of its cell is only
+	// a peer does not send a cell again soon. To bound the memory, a copy after the oldest keptCopies of its cell is only
 	// added if the block has fewer such copies than its budget has cells left now, or in place of another one.
 	room := max(0, b.budget-b.queuedCopies)
 	if copies > room {
@@ -618,12 +627,13 @@ func (a *assembler) verifyBatch(b *block, batch []*message) (valid, invalid []*m
 		if !a.takeSlot(b) {
 			break
 		}
-		if a.verify(m.cells, b.commitments) == nil {
+		err := a.verify(m.cells, b.commitments)
+		<-a.verifySlots
+		if err == nil {
 			valid = append(valid, m)
 		} else {
 			invalid = append(invalid, m)
 		}
-		<-a.verifySlots
 	}
 	return valid, invalid
 }
