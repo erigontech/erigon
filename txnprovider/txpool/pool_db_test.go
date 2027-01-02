@@ -28,9 +28,11 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
@@ -102,5 +104,16 @@ func TestAssembleClosesPoolDBWithoutChainConfig(t *testing.T) {
 
 	_, _, err := Assemble(ctx, txpoolcfg.Config{}, nil, nil, nil, nil, nil, log.New(), nil, WithPoolDBInitializer(initPoolDB))
 	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, poolDB.View(t.Context(), func(kv.Tx) error { return nil }), "closed")
+}
+
+func TestAssembleClosesPoolDBOnBadConfig(t *testing.T) {
+	coreDB := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	writeCoreChainConfig(t, coreDB)
+	poolDB := mdbxtest.NewTestPoolDB(t)
+	initPoolDB := func(context.Context, txpoolcfg.Config, log.Logger) (kv.RwDB, error) { return poolDB, nil }
+
+	_, _, err := Assemble(t.Context(), txpoolcfg.Config{PendingSubPoolLimit: -1}, coreDB, nil, nil, nil, nil, log.New(), nil, WithPoolDBInitializer(initPoolDB))
+	require.ErrorContains(t, err, "must not be negative")
 	require.ErrorContains(t, poolDB.View(t.Context(), func(kv.Tx) error { return nil }), "closed")
 }

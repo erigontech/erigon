@@ -78,6 +78,7 @@ func Assemble(
 		opts...,
 	)
 	if err != nil {
+		poolDB.Close()
 		return nil, nil, err
 	}
 

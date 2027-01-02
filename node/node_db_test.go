@@ -17,11 +17,17 @@
 package node
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/node/nodecfg"
 )
 
@@ -35,4 +41,19 @@ func TestExecWorkerCountPrefersNodeConfig(t *testing.T) {
 
 	require.Equal(t, 64, execWorkerCount(&nodecfg.Config{ExecWorkerCount: 64}))
 	require.Equal(t, 8, execWorkerCount(&nodecfg.Config{}))
+}
+
+func TestOpenDatabaseErrorClosesDB(t *testing.T) {
+	cfg := &nodecfg.Config{Dirs: datadir.New(t.TempDir())}
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(cfg.Dirs.Chaindata).MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		var newer [12]byte
+		binary.BigEndian.PutUint32(newer[:], kv.DBSchemaVersion.Major+1)
+		return tx.Put(kv.DatabaseInfo, kv.DBSchemaVersionKey, newer[:])
+	}))
+	db.Close()
+	for range 2 {
+		_, err := OpenDatabase(t.Context(), cfg, dbcfg.ChainDB, "", false, log.New())
+		require.ErrorContains(t, err, "was written by a newer Erigon")
+	}
 }

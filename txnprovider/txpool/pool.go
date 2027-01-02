@@ -3465,6 +3465,9 @@ func (p *TxPool) promoteSubPools(pendingBaseFee uint64, pendingBlobFee uint64, a
 	p.enforceTotalCapacity(pendingBaseFee)
 }
 
+// Close releases a pool that never ran; Run closes its pool on return.
+func (p *TxPool) Close() { p.poolDB.Close() }
+
 // Run - does:
 // send pending byHash to p2p:
 //   - new byHash
@@ -3475,7 +3478,7 @@ func (p *TxPool) promoteSubPools(pendingBaseFee uint64, pendingBlobFee uint64, a
 // reorgs
 func (p *TxPool) Run(ctx context.Context) error {
 	defer p.logger.Info("[txpool] stopped")
-	defer p.poolDB.Close()
+	defer p.Close()
 	p.p2pFetcher.ConnectCore()
 	p.p2pFetcher.ConnectSentries()
 	defer p.p2pFetcher.Wait()

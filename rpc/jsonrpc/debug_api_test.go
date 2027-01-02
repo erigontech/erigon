@@ -3314,14 +3314,14 @@ func testIntermediateRootsPreByzantium(t *testing.T, v3 bool) {
 // TestIntermediateRootsTimeout pins that the EVM timeout ends a replay or a fold with the abort error. The first
 // block's only transaction runs about 80 ms of pairing checks, far past the 1 ms timeout and a timer tick on Windows,
 // whose clock moves only on the tick, so the result does not depend on the clock's resolution. The second block's only
-// transaction creates a contract over 10,000 stored slots, which its fold reads and clears for far longer than the
-// replay takes.
+// transaction creates a contract over 50,000 stored slots, which its fold reads and clears for about 100 ms, far past
+// the tick and the replay.
 func TestIntermediateRootsTimeout(t *testing.T) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	slots := map[common.Hash]common.Hash{}
-	for i := range 10_000 {
+	for i := range 50_000 {
 		slots[common.BigToHash(big.NewInt(int64(i)))] = common.Hash{31: 1}
 	}
 	gspec := &types.Genesis{Config: chain.TestChainOsakaConfig.Copy(), GasLimit: 30_000_000, Alloc: types.GenesisAlloc{
