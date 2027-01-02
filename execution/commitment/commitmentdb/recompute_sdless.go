@@ -120,19 +120,18 @@ func recomputeAtTxNumWithoutSDInternal(
 	variant := CommitmentTrieVariant()
 	stateKey := CommitmentStateKey(variant)
 
-	// Baseline lookup: files only, bounded by maxStep. The file at
-	// endTxNum ≤ maxStep*stepSize always has a commitment record at
-	// endTxNum-1, which is by construction ≤ toTxNum. Touches in
-	// (baselineTxNum, toTxNum+1] cover the rest. For aligned cuts the
-	// file containing lastTxNum is directly the baseline; for
-	// non-aligned cuts an earlier file is the baseline and history
-	// covers the gap.
+	// Baseline lookup: files only, bounded by toTxNum+1. A file ending
+	// there has its commitment record at endTxNum-1, which is ≤ toTxNum.
+	// Touches in (baselineTxNum, toTxNum+1] cover the rest. For aligned
+	// cuts the file containing lastTxNum is directly the baseline; for
+	// non-aligned cuts an earlier file is the baseline and history covers
+	// the gap.
 	var baselineBytes []byte
 	var baselineFound bool
 	var baselineFileEndStep kv.Step
-	filesVal, fileEndStep, filesHas, err := tx.Debug().GetLatestFromFilesUpToStep(kv.CommitmentDomain, stateKey, maxStep)
+	filesVal, fileEndStep, filesHas, err := tx.Debug().GetLatestFromFilesUpToTxNum(kv.CommitmentDomain, stateKey, toTxNum+1)
 	if err != nil {
-		return nil, nil, 0, nil, fmt.Errorf("GetLatestFromFilesUpToStep(commitment, maxStep=%d): %w", maxStep, err)
+		return nil, nil, 0, nil, fmt.Errorf("GetLatestFromFilesUpToTxNum(commitment, maxTxNum=%d): %w", toTxNum+1, err)
 	}
 	if filesHas {
 		baselineBytes = filesVal
@@ -183,7 +182,7 @@ func recomputeAtTxNumWithoutSDInternal(
 	} else {
 		plainReader = NewHistoryStateReader(tx, toTxNum+1)
 	}
-	commitmentReader := NewStepBoundedStateReader(tx, maxStep)
+	commitmentReader := NewStepBoundedStateReader(tx, maxStep, toTxNum+1)
 	stateReader := NewCommitmentSplitStateReader(commitmentReader, plainReader, true /* withHistory */)
 
 	// Branch collector — captures every commitment branch Process

@@ -4040,27 +4040,21 @@ func (at *AggregatorRoTx) DebugGetLatestFromFiles(domain kv.Domain, k []byte, ma
 	return
 }
 
-// DebugGetLatestFromFilesUpToStep returns the latest file-side value
-// whose containing file's end step is ≤ maxStep. Used by admin
-// SetHead mode B to find a commitment baseline at-or-before toBlock's
-// step boundary without going through GetAsOf (which can't time-travel
-// on the commitment domain — Hist.HistoryDisabled=true).
+// DebugGetLatestFromFilesUpToTxNum returns the latest file-side value
+// whose containing file ends at ≤ maxTxNum. Used by admin SetHead mode B
+// to find a commitment baseline at-or-before toBlock's last txNum without
+// going through GetAsOf (which can't time-travel on the commitment
+// domain — Hist.HistoryDisabled=true).
 //
 // Returns the value, the file's end step, found, error.
-func (at *AggregatorRoTx) DebugGetLatestFromFilesUpToStep(domain kv.Domain, k []byte, maxStep kv.Step) (v []byte, fileEndStep kv.Step, found bool, err error) {
-	v, found, fileEndStep, err = at.d[domain].getLatestFromFilesUpToStep(k, maxStep)
+func (at *AggregatorRoTx) DebugGetLatestFromFilesUpToTxNum(domain kv.Domain, k []byte, maxTxNum uint64) (v []byte, fileEndStep kv.Step, found bool, err error) {
+	var fileStartTxNum, fileEndTxNum uint64
+	v, found, fileStartTxNum, fileEndTxNum, err = at.d[domain].getLatestFromFilesUpToTxNum(k, maxTxNum)
 	if !found || err != nil {
 		return
 	}
+	fileEndStep = kv.Step(fileEndTxNum / at.StepSize())
 	if domain == kv.CommitmentDomain {
-		fileEndTxNum := uint64(fileEndStep) * at.StepSize()
-		var fileStartTxNum uint64
-		for _, v := range slices.Backward(at.d[domain].files) {
-			if v.endTxNum == fileEndTxNum {
-				fileStartTxNum = v.startTxNum
-				break
-			}
-		}
 		v, err = at.replaceShortenedKeysInBranch(k, branch.BranchData(v), fileStartTxNum, fileEndTxNum)
 	}
 	return

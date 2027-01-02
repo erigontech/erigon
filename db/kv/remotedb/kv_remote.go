@@ -376,7 +376,7 @@ func (tx *tx) GetLatestFromFiles(domain kv.Domain, k []byte, maxTxNum uint64) (v
 	panic("not implemented")
 }
 
-func (tx *tx) GetLatestFromFilesUpToStep(domain kv.Domain, k []byte, maxStep kv.Step) (v []byte, fileEndStep kv.Step, found bool, err error) {
+func (tx *tx) GetLatestFromFilesUpToTxNum(domain kv.Domain, k []byte, maxTxNum uint64) (v []byte, fileEndStep kv.Step, found bool, err error) {
 	panic("not implemented")
 }
 

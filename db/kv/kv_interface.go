@@ -597,7 +597,7 @@ type TemporalDebugTx interface {
 	// mode B to find a commitment baseline at-or-before toBlock's
 	// step boundary on the commitment domain (which has history
 	// disabled, so GetAsOf can't time-travel there).
-	GetLatestFromFilesUpToStep(domain Domain, k []byte, maxStep Step) (v []byte, fileEndStep Step, found bool, err error)
+	GetLatestFromFilesUpToTxNum(domain Domain, k []byte, maxTxNum uint64) (v []byte, fileEndStep Step, found bool, err error)
 
 	// TraceKey returns stream of <txNum->value_after_txnum_change> for a given key
 	TraceKey(domain Domain, k []byte, fromTxNum, toTxNum uint64) (stream.U64V, error)

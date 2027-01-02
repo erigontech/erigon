@@ -73,7 +73,7 @@ func readBounded(t *testing.T, db kv.TemporalRwDB, key []byte, maxStep kv.Step) 
 	tx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	enc, step, err := commitmentdb.NewStepBoundedStateReader(tx, maxStep).
+	enc, step, err := commitmentdb.NewStepBoundedStateReader(tx, maxStep, uint64(maxStep)*boundedReaderStepSize).
 		Read(kv.CommitmentDomain, key, boundedReaderStepSize)
 	require.NoError(t, err)
 	return enc, step

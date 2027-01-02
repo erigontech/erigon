@@ -229,10 +229,12 @@ func (r *HistoryStateReaderBounded) Read(d kv.Domain, plainKey []byte, stepSize 
 	if hOk {
 		return histSeek, kv.Step(r.limitReadAsOfTxNum / stepSize), nil
 	}
-	maxStep := kv.Step(r.limitReadAsOfTxNum/stepSize) + 1
-	boundedVal, endStep, found, bErr := r.roTx.Debug().GetLatestFromFilesUpToStep(d, plainKey, maxStep)
+	// A file holds records below its end, so one ending at the limit holds
+	// none at or past it. Rounding the limit up to the next step admits the
+	// whole step the limit sits inside, records past it included.
+	boundedVal, endStep, found, bErr := r.roTx.Debug().GetLatestFromFilesUpToTxNum(d, plainKey, r.limitReadAsOfTxNum)
 	if bErr != nil {
-		return nil, 0, fmt.Errorf("HistoryStateReaderBounded(GetLatestFromFilesUpToStep) %q: (limitTxNum=%d): %w", d, r.limitReadAsOfTxNum, bErr)
+		return nil, 0, fmt.Errorf("HistoryStateReaderBounded(GetLatestFromFilesUpToTxNum) %q: (limitTxNum=%d): %w", d, r.limitReadAsOfTxNum, bErr)
 	}
 	if !found {
 		return nil, 0, nil
@@ -303,12 +305,17 @@ func (r *FilesOnlyStateReader) CloneForWorker(_ context.Context, tx kv.TemporalT
 // carries state from past the boundary where a file ending there does not.
 // See spec/lean/Format/Stores.lean.
 type StepBoundedStateReader struct {
-	roTx    kv.TemporalTx
-	maxStep kv.Step
+	roTx     kv.TemporalTx
+	maxStep  kv.Step
+	maxTxNum uint64
 }
 
-func NewStepBoundedStateReader(roTx kv.TemporalTx, maxStep kv.Step) *StepBoundedStateReader {
-	return &StepBoundedStateReader{roTx: roTx, maxStep: maxStep}
+// NewStepBoundedStateReader bounds rows by step and files by txNum. The two
+// cannot share a coordinate: a row is written at a step, while a v4 file
+// covers part of one, so no step names the position inside a step that an
+// unwind into the volatile range cuts at.
+func NewStepBoundedStateReader(roTx kv.TemporalTx, maxStep kv.Step, maxTxNum uint64) *StepBoundedStateReader {
+	return &StepBoundedStateReader{roTx: roTx, maxStep: maxStep, maxTxNum: maxTxNum}
 }
 
 func (r *StepBoundedStateReader) WithHistory() bool                           { return false }
@@ -324,9 +331,9 @@ func (r *StepBoundedStateReader) Read(d kv.Domain, plainKey []byte, stepSize uin
 			return enc, rowStep, nil
 		}
 	}
-	enc, fileEndStep, found, err := r.roTx.Debug().GetLatestFromFilesUpToStep(d, plainKey, r.maxStep)
+	enc, fileEndStep, found, err := r.roTx.Debug().GetLatestFromFilesUpToTxNum(d, plainKey, r.maxTxNum)
 	if err != nil {
-		return nil, 0, fmt.Errorf("StepBoundedStateReader %q files (maxStep=%d): %w", d, r.maxStep, err)
+		return nil, 0, fmt.Errorf("StepBoundedStateReader %q files (maxTxNum=%d): %w", d, r.maxTxNum, err)
 	}
 	if !found {
 		return nil, 0, nil
@@ -335,11 +342,11 @@ func (r *StepBoundedStateReader) Read(d kv.Domain, plainKey []byte, stepSize uin
 }
 
 func (r *StepBoundedStateReader) Clone(tx kv.TemporalTx) StateReader {
-	return NewStepBoundedStateReader(tx, r.maxStep)
+	return NewStepBoundedStateReader(tx, r.maxStep, r.maxTxNum)
 }
 
 func (r *StepBoundedStateReader) CloneForWorker(_ context.Context, tx kv.TemporalTx) StateReader {
-	return NewStepBoundedStateReader(tx, r.maxStep)
+	return NewStepBoundedStateReader(tx, r.maxStep, r.maxTxNum)
 }
 func (r *FilesOnlyStateReader) BindsWorkerTx() bool { return true }
 

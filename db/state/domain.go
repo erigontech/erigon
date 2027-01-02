@@ -1880,31 +1880,36 @@ func (dt *DomainRoTx) lookupLatestFromFiles(k, buf []byte, maxTxNum uint64, boun
 	return nil, false, 0, 0, nil
 }
 
-// getLatestFromFilesUpToStep is the step-bounded variant of
-// getLatestFromFiles. It iterates files newest→oldest and skips any
-// file whose end step (endTxNum / stepSize) is strictly greater than
-// maxStep. Returns the first surviving file's value for key, with its
-// file end step.
+// getLatestFromFilesUpToTxNum iterates files newest→oldest and skips any
+// file reaching past maxTxNum. Returns the first surviving file's value
+// for key, with that file's own txNum range.
+//
+// The bound is a txNum, not a step, because a v4 file covers part of a
+// step and exists for exactly that reason. A step can only name a step
+// boundary, so a step bound either excludes every v4 file of the step it
+// names or admits all of them — it cannot name a position inside the
+// step, which is the only question an unwind into the volatile range asks.
+//
+// The range must be read off the file that answered rather than recovered
+// from its step, for the same reason: the step does not determine it.
 //
 // Mode-B's commitment-anchor sub-op uses this to find a file-side
 // commitment baseline whose internal txnum lands at-or-before
 // toBlock's last txnum: the commitment domain has no history
 // tracking (Hist.HistoryDisabled=true), so GetAsOf can't time-travel;
-// instead we filter by file end step. A commitment file's
+// instead we filter by the file's end txNum. A commitment file's
 // KeyCommitmentState record is written at the file's last txnum
-// (endTxNum-1) — a file whose end step ≤ maxStep necessarily has
-// its record at ≤ toBlock's last txnum, which is what we need.
-func (dt *DomainRoTx) getLatestFromFilesUpToStep(k []byte, maxStep kv.Step) (v []byte, found bool, fileEndStep kv.Step, err error) {
+// (endTxNum-1) — a file ending at ≤ maxTxNum necessarily has its
+// record at ≤ toBlock's last txnum, which is what we need.
+func (dt *DomainRoTx) getLatestFromFilesUpToTxNum(k []byte, maxTxNum uint64) (v []byte, found bool, fileStartTxNum, fileEndTxNum uint64, err error) {
 	if len(dt.files) == 0 {
 		return
 	}
 	useExistenceFilter := dt.d.Accessors.Has(statecfg.AccessorExistence)
 	hi, lo := dt.ht.iit.hashKey(k)
 
-	maxAllowedEndTxNum := uint64(maxStep) * dt.stepSize
-
 	for i, v0 := range slices.Backward(dt.files) {
-		if v0.endTxNum > maxAllowedEndTxNum {
+		if v0.endTxNum > maxTxNum {
 			continue
 		}
 		if useExistenceFilter && v0.src.existence != nil {
@@ -1914,14 +1919,14 @@ func (dt *DomainRoTx) getLatestFromFilesUpToStep(k []byte, maxStep kv.Step) (v [
 		}
 		v, found, _, err = dt.getLatestFromFile(i, k, nil, hi, lo)
 		if err != nil {
-			return nil, false, 0, err
+			return nil, false, 0, 0, err
 		}
 		if !found {
 			continue
 		}
-		return v, true, kv.Step(v0.endTxNum / dt.stepSize), nil
+		return v, true, v0.startTxNum, v0.endTxNum, nil
 	}
-	return nil, false, 0, nil
+	return nil, false, 0, 0, nil
 }
 
 func (dt *DomainRoTx) getLatestFromFilesValSize(k []byte, maxTxNum uint64) (size int, found bool, err error) {
