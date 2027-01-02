@@ -93,6 +93,9 @@ func hintCalldataAddresses(data []byte, hints chan<- runAheadKey) {
 		if _, ok := seen[common.Address(addr)]; ok {
 			continue
 		}
+		if len(seen) == runAheadHints {
+			return
+		}
 		seen[common.Address(addr)] = struct{}{}
 		select {
 		case hints <- runAheadKey{domain: kv.AccountsDomain, key: addr}:
