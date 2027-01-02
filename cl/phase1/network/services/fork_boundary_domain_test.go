@@ -164,7 +164,8 @@ func TestGossipSignatureDomainsUseMessageEpochForkVersion(t *testing.T) {
 				{
 					name: "aggregate attestation",
 					sign: func() ([]byte, []byte, []byte, error) {
-						return AggregateMessageSignature(headState, aggregate, []uint64{0})
+						signature, root, _, err := AggregateMessageSignature(headState, aggregate, []uint64{0})
+						return signature, root, nil, err
 					},
 					want: signingRoot(attestationData, cfg.DomainBeaconAttester),
 				},
