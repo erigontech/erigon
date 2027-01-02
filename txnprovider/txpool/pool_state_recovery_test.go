@@ -477,7 +477,7 @@ func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
 	require.Equal(t, initial.ChangeBatch[0].BlockHeight, change.ChangeBatch[0].BlockHeight)
 	readErr := errors.New("account read failed")
 	// Observe the state at lock release, before OnNewBlock's outer error handler runs.
-	_, err = pool.applyBlockUpdate(change, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil)
+	_, err = pool.applyBlockUpdate(change, TxnSlots{}, TxnSlots{}, TxnSlots{}, failingFrameCacheView{err: readErr}, nil, 0)
 	require.ErrorIs(t, err, readErr)
 	require.Equal(t, common.Hash{2}, pool.stateBlockHash)
 
@@ -725,8 +725,10 @@ func TestPoolRefreshesRemovedSender(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 	require.Equal(t, PendingSubPool, pool.byHash[string(txn.IDHash[:])].currentSubPool)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{2}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Equal(t, PendingSubPool, pool.byHash[string(txn.IDHash[:])].currentSubPool)
 
-	change := newBlockChangeForAccounts(common.Hash{2}, 0)
+	change := newBlockChangeForAccounts(common.Hash{3}, 0)
 	change.ChangeBatch = append([]*remoteproto.StateChange{{
 		Direction: remoteproto.Direction_UNWIND,
 		Changes: []*remoteproto.AccountChange{{

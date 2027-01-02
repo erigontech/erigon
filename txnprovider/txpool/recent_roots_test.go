@@ -277,7 +277,7 @@ func TestFramePoolRecentRootActivationUnwindRetry(t *testing.T) {
 		view, err := pool._stateCache.View(ctx, tx)
 		require.NoError(t, err)
 		failing := frameEvictionErrorView{view, pool, string(frame.IDHash[:]), readErr}
-		_, err = pool.applyBlockUpdate(change, unwind, TxnSlots{}, TxnSlots{}, failing, nil)
+		_, err = pool.applyBlockUpdate(change, unwind, TxnSlots{}, TxnSlots{}, failing, nil, 0)
 		require.ErrorIs(t, err, readErr)
 		return nil
 	}))
