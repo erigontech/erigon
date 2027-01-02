@@ -182,7 +182,7 @@ func (f *repairFixture) verify(dirs datadir.Dirs, to uint64) error {
 	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, cfg, dirs, log.New())
 	defer sn.Close()
 	require.NoError(t, sn.OpenFolder())
-	if err := integrity.CheckCaplinBlobSidecars(t.Context(), db, sn, cfg, f.from, true, nil, log.New()); err != nil {
+	if err := integrity.CheckCaplinBlobSidecars(t.Context(), db, sn, cfg, f.from, true, true, nil, log.New()); err != nil {
 		return err
 	}
 	view := sn.View()

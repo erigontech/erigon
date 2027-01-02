@@ -387,7 +387,7 @@ func TestPeerEventSourceSharesProtocol(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	first, second := newClient(ctrl, 1, nil), newClient(ctrl, 2, nil)
 	mux := libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{first, second})
-	sources := libsentry.PeerEventSources(mux)
+	sources := libsentry.Sources(mux)
 	require.Len(t, sources, 2)
 	_, err := sources[1].HandShake(t.Context(), &emptypb.Empty{})
 	require.NoError(t, err)

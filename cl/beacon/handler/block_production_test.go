@@ -2658,26 +2658,12 @@ func TestForwardPublishedBlockToBuilderRetriesAfterFailure(t *testing.T) {
 		builderClient := builder_mock.NewMockBuilderClient(ctrl)
 		firstStarted := make(chan struct{})
 		releaseFirst := make(chan struct{})
-		thirdDone := make(chan struct{})
-		gomock.InOrder(
-			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
-				func(context.Context, string, *cltypes.SignedBeaconBlock) error {
-					close(firstStarted)
-					<-releaseFirst
-					return errors.New("temporary failure")
-				},
-			),
-			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
-				func(context.Context, string, *cltypes.SignedBeaconBlock) error {
-					return errors.New("still unavailable")
-				},
-			),
-			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
-				func(context.Context, string, *cltypes.SignedBeaconBlock) error {
-					close(thirdDone)
-					return nil
-				},
-			),
+		builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
+			func(context.Context, string, *cltypes.SignedBeaconBlock) error {
+				close(firstStarted)
+				<-releaseFirst
+				return errors.New("temporary failure")
+			},
 		)
 		handler.builderClient = builderClient
 
@@ -2686,6 +2672,18 @@ func TestForwardPublishedBlockToBuilderRetriesAfterFailure(t *testing.T) {
 		for range 32 {
 			handler.forwardPublishedBlockToBuilder(builderURL, block)
 		}
+		synctest.Wait()
+
+		thirdDone := make(chan struct{})
+		gomock.InOrder(
+			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).Return(errors.New("still unavailable")),
+			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
+				func(context.Context, string, *cltypes.SignedBeaconBlock) error {
+					close(thirdDone)
+					return nil
+				},
+			),
+		)
 		close(releaseFirst)
 		requireClosedWithin(t, thirdDone, 2*time.Second, "submission was not retained through repeated failure")
 	})
@@ -2707,6 +2705,10 @@ func (c *publicBuilderSubmitter) SubmitSignedBeaconBlockPublic(ctx context.Conte
 }
 
 func TestForwardPublishedBlockUnboundFailuresConsumeRouteBudget(t *testing.T) {
+	synctest.Test(t, checkUnboundRouteBudget)
+}
+
+func checkUnboundRouteBudget(t *testing.T) {
 	handler, block := newBuilderHandoff(clparams.GloasVersion)
 	handler.builderRoutes = newBuilderRouteStore(1, time.Minute, time.Now)
 	handler.beaconChainCfg.SecondsPerSlot = 1
@@ -4191,6 +4193,46 @@ func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 			require.ErrorAs(t, err, &endpointErr)
 			require.Equal(t, http.StatusBadRequest, endpointErr.Code)
 		})
+	}
+}
+
+func TestPublishBlocksRejectsObjectAfterNull(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	h := &ApiHandler{beaconChainCfg: cfg}
+	// The body made after the null has version Phase0, so only a complete Phase0 body passes the check of its fields.
+	phase0Body, err := json.Marshal(cltypes.NewBeaconBody(cfg, clparams.Phase0Version))
+	require.NoError(t, err)
+	wrapped := []string{
+		`{"signed_block":{"message":{"body":null,"body":{}}}}`,
+		`{"signed_block":{"message":null,"message":{"body":{}}}}`,
+		`{"signed_block":null,"signed_block":{"message":{"body":{}}}}`,
+	}
+	plain := []string{
+		`{"message":{"body":null,"body":{}}}`,
+		`{"message":null,"message":{"body":{}}}`,
+	}
+	for version, inputs := range map[clparams.StateVersion][]string{
+		clparams.DenebVersion:   wrapped,
+		clparams.ElectraVersion: wrapped,
+		clparams.FuluVersion:    wrapped,
+		clparams.GloasVersion:   plain,
+		clparams.HezeVersion:    plain,
+	} {
+		for _, input := range inputs {
+			t.Run(version.String()+"/"+input, func(t *testing.T) {
+				body := strings.Replace(input, `{}`, string(phase0Body), 1)
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Eth-Consensus-Version", version.String())
+
+				var err error
+				require.NotPanics(t, func() { _, err = h.postBeaconBlocks(req, 2) })
+				require.ErrorContains(t, err, "beacon body has no beacon config")
+				var endpointErr *beaconhttp.EndpointError
+				require.ErrorAs(t, err, &endpointErr)
+				require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+			})
+		}
 	}
 }
 

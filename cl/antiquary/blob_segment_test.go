@@ -420,7 +420,7 @@ func TestBoundedBlobArchivePassesTheIntegrityCheckAfterReopen(t *testing.T) {
 			require.Equal(t, start, stored)
 			sn := b.reopen(t)
 			require.Equal(t, []uint64{2 * limit}, blobSegmentStarts(sn))
-			require.NoError(t, integrity.CheckCaplinBlobSidecars(t.Context(), b.db, sn, b.cfg, stored, true, nil, b.logger))
+			require.NoError(t, integrity.CheckCaplinBlobSidecars(t.Context(), b.db, sn, b.cfg, stored, true, true, nil, b.logger))
 		})
 	}
 }

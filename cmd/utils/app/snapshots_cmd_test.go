@@ -27,6 +27,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -2286,9 +2287,8 @@ func TestIntegrityCaplinBlobRetention(t *testing.T) {
 	}
 }
 
-func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {
+func caplinIntegrityCommand(t *testing.T, dirs datadir.Dirs, chainName string, from, genesisTime uint64) func(string) error {
 	t.Helper()
-	dirs := datadir.New(t.TempDir())
 	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	cfg := *chainspec.Bloatnet.Config
 	cfg.ChainName = chainName
@@ -2304,6 +2304,9 @@ func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {
 	}
 	st, err := initial_state.GetGenesisState(t.Context(), chainspec.BloatnetNetworkID)
 	require.NoError(t, err)
+	if genesisTime != 0 {
+		st.SetGenesisTime(genesisTime)
+	}
 	require.NoError(t, os.MkdirAll(dirs.CaplinGenesis, 0o755))
 	require.NoError(t, genesisdb.NewGenesisDB(st.BeaconConfig(), dirs.CaplinGenesis).Initialize(st))
 	if chainName == chainspec.Bloatnet.Name {
@@ -2311,7 +2314,7 @@ func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {
 		parent, err := st.BlockRoot()
 		require.NoError(t, err)
 		require.NoError(t, blocks.Update(t.Context(), func(tx kv.RwTx) error {
-			for slot := uint64(1); slot < snaptype.CaplinMergeLimit; slot += 1000 {
+			for slot := from + 1; slot < from+snaptype.CaplinMergeLimit; slot += 1000 {
 				b := cltypes.NewSignedBeaconBlock(st.BeaconConfig(), st.Version())
 				b.Block.Slot = slot
 				b.Block.ParentRoot = parent
@@ -2326,22 +2329,67 @@ func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {
 			}
 			return nil
 		}))
-		require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), blocks, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New()))
+		require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), blocks, from, from+snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New()))
 	}
-	command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
-	return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", "CaplinBlocks"})
+	return func(checks string) error {
+		command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+		return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", checks})
+	}
 }
 
 func TestCaplinBlocksAcceptsBloatnetChain(t *testing.T) {
-	require.NoError(t, caplinIntegrityCommandWithGenesis(t, chainspec.Bloatnet.Name))
+	require.NoError(t, caplinIntegrityCommand(t, datadir.New(t.TempDir()), chainspec.Bloatnet.Name, 0, 0)("CaplinBlocks"))
 }
 
 func TestCaplinBlocksGenesisWithoutBeaconConfig(t *testing.T) {
 	var err error
 	require.NotPanics(t, func() {
-		err = caplinIntegrityCommandWithGenesis(t, "custom")
+		err = caplinIntegrityCommand(t, datadir.New(t.TempDir()), "custom", 0, 0)("CaplinBlocks")
 	})
 	require.Error(t, err)
+}
+
+func TestCaplinBlocksFollowsStoredRetention(t *testing.T) {
+	const checks = "CaplinBlocks,CaplinState,CaplinBlobSidecars"
+	const lateStart = "beacon snapshot segments start at slot 10000, expected slot 0"
+	window := &clparams.CaplinRetention{}
+	keepAll := &clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	for _, tc := range []struct {
+		name        string
+		retention   *clparams.CaplinRetention
+		genesisTime uint64
+		wantErr     string
+	}{
+		{"window", window, 0, ""},
+		{"recent genesis", window, uint64(time.Now().Unix()), ""},
+		{"keep-all", keepAll, 0, lateStart},
+		{"no stored retention", nil, 0, lateStart},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			if tc.retention != nil {
+				writeIntegrityRetention(t, dirs, *tc.retention)
+			}
+			err := caplinIntegrityCommand(t, dirs, chainspec.Bloatnet.Name, snaptype.CaplinMergeLimit, tc.genesisTime)(checks)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestIntegrityUnknownCaplinRetentionMember(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), []byte(`{"Unknown":true}`), 0o600))
+	run := caplinIntegrityCommand(t, dirs, chainspec.Bloatnet.Name, 0, 0)
+	t.Run("Blocks", func(t *testing.T) {
+		require.NoError(t, run("Blocks"))
+	})
+	t.Run("CaplinBlocks", func(t *testing.T) {
+		require.ErrorContains(t, run("CaplinBlocks"), "read Caplin retention")
+	})
 }
 
 func reviewDump(t *testing.T, dirs datadir.Dirs, cfg *clparams.BeaconChainConfig, table string, end uint64, getter snapshotsync.KeyValueGetter) {
@@ -2404,6 +2452,44 @@ func TestSegMetaMissingFileReturnsError(t *testing.T) {
 			app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
 			err := app.Run(t.Context(), []string{"erigon", "seg", "meta", "--log.dir.disable", filepath.Join(dir, name)})
 			require.Error(t, err)
+		})
+	}
+}
+
+func TestSegDiff(t *testing.T) {
+	dir := t.TempDir()
+	writeSegment := func(name string, words ...string) string {
+		t.Helper()
+		path := filepath.Join(dir, name+".seg")
+		c, err := seg.NewCompressor(t.Context(), t.Name(), path, dir, seg.DefaultCfg, log.LvlDebug, log.New())
+		require.NoError(t, err)
+		defer c.Close()
+		c.DisableFsync()
+		for _, word := range words {
+			require.NoError(t, c.AddWord([]byte(word)))
+		}
+		require.NoError(t, c.Compress())
+		return path
+	}
+
+	a := writeSegment("a", "A")
+	ab := writeSegment("ab", "A", "B")
+	for _, tc := range []struct {
+		name, src, dst, wantErr string
+	}{
+		{"equal", ab, writeSegment("equal", "A", "B"), ""},
+		{"source shorter", a, ab, "segment lengths differ at word 2"},
+		{"different content", ab, writeSegment("ac", "A", "C"), "segments differ at word 2"},
+		{"destination shorter", ab, a, "segment lengths differ at word 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+			err := app.Run(t.Context(), []string{"erigon", "seg", "diff", "--log.dir.disable", "--src", tc.src, "--dst", tc.dst})
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
 		})
 	}
 }
