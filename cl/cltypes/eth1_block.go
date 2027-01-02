@@ -266,28 +266,27 @@ func (b *Eth1Block) UnmarshalJSON(data []byte) error {
 		return errors.New("execution payload is not part of this fork")
 	}
 	var aux struct {
-		ParentHash      common.Hash                 `json:"parent_hash"`
-		FeeRecipient    common.Address              `json:"fee_recipient"`
-		StateRoot       common.Hash                 `json:"state_root"`
-		ReceiptsRoot    common.Hash                 `json:"receipts_root"`
-		LogsBloom       types.Bloom                 `json:"logs_bloom"`
-		PrevRandao      common.Hash                 `json:"prev_randao"`
-		BlockNumber     uint64                      `json:"block_number,string"`
-		GasLimit        uint64                      `json:"gas_limit,string"`
-		GasUsed         uint64                      `json:"gas_used,string"`
-		Time            uint64                      `json:"timestamp,string"`
-		Extra           *solid.ExtraData            `json:"extra_data"`
-		BaseFeePerGas   string                      `json:"base_fee_per_gas"`
-		BlockHash       common.Hash                 `json:"block_hash"`
-		Transactions    *solid.TransactionsSSZ      `json:"transactions"`
-		Withdrawals     *solid.ListSSZ[*Withdrawal] `json:"withdrawals"`
-		BlobGasUsed     uint64                      `json:"blob_gas_used,string"`
-		ExcessBlobGas   uint64                      `json:"excess_blob_gas,string"`
-		BlockAccessList *solid.ByteListSSZ          `json:"block_access_list"`
-		SlotNumber      uint64                      `json:"slot_number,string"`
+		ParentHash      common.Hash            `json:"parent_hash"`
+		FeeRecipient    common.Address         `json:"fee_recipient"`
+		StateRoot       common.Hash            `json:"state_root"`
+		ReceiptsRoot    common.Hash            `json:"receipts_root"`
+		LogsBloom       types.Bloom            `json:"logs_bloom"`
+		PrevRandao      common.Hash            `json:"prev_randao"`
+		BlockNumber     uint64                 `json:"block_number,string"`
+		GasLimit        uint64                 `json:"gas_limit,string"`
+		GasUsed         uint64                 `json:"gas_used,string"`
+		Time            uint64                 `json:"timestamp,string"`
+		Extra           *solid.ExtraData       `json:"extra_data"`
+		BaseFeePerGas   string                 `json:"base_fee_per_gas"`
+		BlockHash       common.Hash            `json:"block_hash"`
+		Transactions    *solid.TransactionsSSZ `json:"transactions"`
+		Withdrawals     json.RawMessage        `json:"withdrawals"`
+		BlobGasUsed     uint64                 `json:"blob_gas_used,string"`
+		ExcessBlobGas   uint64                 `json:"excess_blob_gas,string"`
+		BlockAccessList *solid.ByteListSSZ     `json:"block_access_list"`
+		SlotNumber      uint64                 `json:"slot_number,string"`
 	}
 	aux.Transactions = NewExecutionPayloadTransactions(b.version, b.beaconCfg)
-	aux.Withdrawals = NewExecutionPayloadWithdrawals(b.version, b.beaconCfg)
 	if b.version >= clparams.GloasVersion {
 		aux.BlockAccessList = solid.NewByteListSSZ(b.beaconCfg.MaxBytesPerTransaction)
 	}
@@ -312,7 +311,14 @@ func (b *Eth1Block) UnmarshalJSON(data []byte) error {
 	_, _ = tmp.MarshalSSZAppend(b.BaseFeePerGas[:0])
 	b.BlockHash = aux.BlockHash
 	b.Transactions = aux.Transactions
-	b.Withdrawals = aux.Withdrawals
+	// The payload root does not cover withdrawals before Capella, so a value in the JSON is
+	// not authenticated. Leave the field undecoded there, so a malformed list is ignored too.
+	b.Withdrawals = NewExecutionPayloadWithdrawals(b.version, b.beaconCfg)
+	if b.version >= clparams.CapellaVersion && len(aux.Withdrawals) > 0 {
+		if err := json.Unmarshal(aux.Withdrawals, &b.Withdrawals); err != nil {
+			return err
+		}
+	}
 	b.BlobGasUsed = aux.BlobGasUsed
 	b.ExcessBlobGas = aux.ExcessBlobGas
 	if aux.BlockAccessList != nil {
@@ -320,6 +326,19 @@ func (b *Eth1Block) UnmarshalJSON(data []byte) error {
 	}
 	b.SlotNumber = aux.SlotNumber
 	return nil
+}
+
+// IsDefault reports whether the payload equals the empty one that Bellatrix blocks carry before the merge.
+func (b *Eth1Block) IsDefault() (bool, error) {
+	root, err := b.HashSSZ()
+	if err != nil {
+		return false, err
+	}
+	defaultRoot, err := NewEth1Block(b.version, b.beaconCfg).HashSSZ()
+	if err != nil {
+		return false, err
+	}
+	return root == defaultRoot, nil
 }
 
 // PayloadHeader returns the equivalent ExecutionPayloadHeader object.

@@ -1013,7 +1013,7 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 
 	isHeze := b.Version.IsHezeLineage()
 	var err error
-	if b.Version < clparams.GloasVersion {
+	if b.Version >= clparams.DenebVersion && b.Version < clparams.GloasVersion {
 		err = json.Unmarshal(buf, &tmp)
 	} else {
 		// DisallowUnknownFields on the calling decoder has no effect in this method.

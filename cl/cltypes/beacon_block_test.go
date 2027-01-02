@@ -1046,7 +1046,7 @@ func TestBeaconBodyJSONUnknownFields(t *testing.T) {
 		t.Run(version.String(), func(t *testing.T) {
 			body := NewBeaconBody(&clparams.MainnetBeaconConfig, version)
 			err := json.Unmarshal(bodyJSONWith(t, body, `{"no_such_field":1}`), body)
-			if version < clparams.GloasVersion {
+			if version >= clparams.DenebVersion && version < clparams.GloasVersion {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, `unknown field "no_such_field"`)

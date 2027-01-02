@@ -17,6 +17,7 @@
 package cltypes
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 
@@ -177,4 +178,20 @@ func TestEth1BlockJSONRejectsGloasWithdrawalsOverLimit(t *testing.T) {
 func TestUnmarshalJSONWithoutBeaconConfig(t *testing.T) {
 	require.ErrorContains(t, json.Unmarshal([]byte(`{}`), &Eth1Block{}), "execution payload is not part of this fork")
 	require.ErrorContains(t, json.Unmarshal([]byte(`{}`), &ExecutionRequests{}), "execution requests are not part of this fork")
+}
+
+func TestEth1BlockJSONIgnoresWithdrawalsBeforeCapella(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	encoded, err := json.Marshal(NewEth1Block(clparams.CapellaVersion, cfg))
+	require.NoError(t, err)
+	for _, withdrawals := range []string{`null`, `[null]`, `[{"index":"1","validator_index":"2","address":"0x0000000000000000000000000000000000000003","amount":"4"}]`} {
+		t.Run(withdrawals, func(t *testing.T) {
+			input := bytes.Replace(encoded, []byte(`"withdrawals":[]`), []byte(`"withdrawals":`+withdrawals), 1)
+			require.NotEqual(t, encoded, input)
+			payload := NewEth1Block(clparams.BellatrixVersion, cfg)
+			require.NoError(t, json.Unmarshal(input, payload))
+			require.NotNil(t, payload.Withdrawals)
+			require.Zero(t, payload.Withdrawals.Len())
+		})
+	}
 }

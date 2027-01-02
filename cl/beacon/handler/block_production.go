@@ -3010,19 +3010,20 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 	// are part of the ExecutionPayloadEnvelope. The VC may also include a signed
 	// ExecutionPayloadEnvelope in JSON mode.
 	if version >= clparams.GloasVersion {
-		return a.parseGloasRequestBeaconBlock(version, r)
-	}
-	block := cltypes.NewDenebSignedBeaconBlock(a.beaconChainCfg, version)
-	if block == nil {
-		return nil, errors.New("failed to create block")
-	}
-	contentType, err := publishedBlockContentType(r)
-	if err != nil {
-		return nil, err
+		return a.parsePlainRequestBeaconBlock(version, r, maxGloasPublishedBlockSize)
 	}
 	limit, err := a.publishedBlockBodyLimit(version, false)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+	}
+	// There are no blobs to wrap the block with before Deneb.
+	if version < clparams.DenebVersion {
+		return a.parsePlainRequestBeaconBlock(version, r, limit)
+	}
+	block := cltypes.NewDenebSignedBeaconBlock(a.beaconChainCfg, version)
+	contentType, err := publishedBlockContentType(r)
+	if err != nil {
+		return nil, err
 	}
 	body, err := readBoundedBody(r, limit)
 	if err != nil {
@@ -3052,6 +3053,27 @@ func requireSignedBlock(body []byte) error {
 	}
 	if request.SignedBlock == nil {
 		return errors.New("signed_block is missing or null")
+	}
+	return nil
+}
+
+// requireMessage is requireSignedBlock for a block without the signed_block wrapper.
+// A message without a body would decode to a block with an empty body and reach gossip
+// validation, so the body is required here too.
+func requireMessage(body []byte) error {
+	var request struct {
+		Message *struct {
+			Body *struct{} `json:"body"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		return err
+	}
+	if request.Message == nil {
+		return errors.New("message is missing or null")
+	}
+	if request.Message.Body == nil {
+		return errors.New("body is missing or null")
 	}
 	return nil
 }
@@ -3093,9 +3115,11 @@ func (a *ApiHandler) publishedBlockBodyLimit(version clparams.StateVersion, blin
 
 const maxGloasPublishedBlockSize = 10 << 20
 
-func (a *ApiHandler) parseGloasRequestBeaconBlock(
+// parsePlainRequestBeaconBlock decodes a SignedBeaconBlock that is not wrapped with blobs and proofs.
+func (a *ApiHandler) parsePlainRequestBeaconBlock(
 	version clparams.StateVersion,
 	r *http.Request,
+	limit int64,
 ) (*cltypes.DenebSignedBeaconBlock, error) {
 	contentType, err := publishedBlockContentType(r)
 	if err != nil {
@@ -3105,7 +3129,7 @@ func (a *ApiHandler) parseGloasRequestBeaconBlock(
 
 	switch contentType {
 	case "application/json":
-		body, err := readBoundedBody(r, maxGloasPublishedBlockSize)
+		body, err := readBoundedBody(r, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -3114,15 +3138,16 @@ func (a *ApiHandler) parseGloasRequestBeaconBlock(
 		if err := decoder.Decode(signedBlock); err != nil {
 			return nil, fmt.Errorf("json: %w", err)
 		}
-		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			return nil, errors.New("request body contains trailing data")
+		// requireMessage unmarshals the whole body, which also rejects trailing data.
+		if err := requireMessage(body); err != nil {
+			return nil, err
 		}
 		return &cltypes.DenebSignedBeaconBlock{
 			SignedBlock: signedBlock,
 		}, nil
 
 	default:
-		octect, err := readBoundedBody(r, maxGloasPublishedBlockSize)
+		octect, err := readBoundedBody(r, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -3564,11 +3589,14 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	currentSlot := a.ethClock.GetCurrentSlot()
 	a.forkchoiceStore.OnTick(utils.SecondsToMilliseconds(a.ethClock.GenesisTime() + currentSlot*a.beaconChainCfg.SecondsPerSlot))
 	if !knownBlock {
-		var blockErr error
+		newPayload, blockErr := hasExecutionPayload(block)
+		if blockErr != nil {
+			return blockErr
+		}
 		if rejectEquivocation {
-			blockErr = a.forkchoiceStore.OnBlockWithEquivocationCheck(ctx, block, true, true, false)
+			blockErr = a.forkchoiceStore.OnBlockWithEquivocationCheck(ctx, block, newPayload, true, false)
 		} else {
-			blockErr = a.forkchoiceStore.OnBlock(ctx, block, true, true, false)
+			blockErr = a.forkchoiceStore.OnBlock(ctx, block, newPayload, true, false)
 		}
 		if blockErr != nil {
 			return blockErr
@@ -3630,7 +3658,10 @@ func (a *ApiHandler) storeBlockAndBlobs(
 		executionHead = a.forkchoiceStore.GetEth1Hash(headRoot)
 	}
 	finalizedHash, safeHash = a.forkchoiceStore.GetExecutionFinalityHashes(headRoot, finalizedHash, safeHash)
-	_, err = a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
+	// Before the merge the head has no execution block to send.
+	if isGloas || executionHead != (common.Hash{}) {
+		_, err = a.engine.ForkChoiceUpdate(ctx, finalizedHash, safeHash, executionHead, nil, headVersion)
+	}
 	if isGloas {
 		a.forkchoiceStore.RecordExecutionHead(executionHead, err)
 	}
@@ -3651,6 +3682,16 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	}
 
 	return nil
+}
+
+// hasExecutionPayload reports whether the execution layer has a payload to validate for the block.
+// A default payload after the merge needs no check here, because the state transition rejects its parent hash.
+func hasExecutionPayload(block *cltypes.SignedBeaconBlock) (bool, error) {
+	if block.Version() != clparams.BellatrixVersion {
+		return block.Version() > clparams.BellatrixVersion, nil
+	}
+	isDefault, err := block.Block.Body.ExecutionPayload.IsDefault()
+	return !isDefault, err
 }
 
 func rootKeyedSignedBlockReplayMatches(stored, incoming *cltypes.SignedBeaconBlock) bool {
