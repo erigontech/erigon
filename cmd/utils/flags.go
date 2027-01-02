@@ -1230,6 +1230,11 @@ var (
 		Usage: "Compute commitment on the v3 trie.",
 		Value: statecfg.DefaultCommitmentV3,
 	}
+	ExperimentalFrame8141SSZFlag = cli.BoolFlag{
+		Name:  "experimental.8141.ssz",
+		Usage: "EIP-8141 frame transactions: encode and decode the wire form as SSZ. Unstable; no SSZ wire format is frozen upstream.",
+		Value: false,
+	}
 	GDBMeFlag = cli.BoolFlag{
 		Name:  "gdbme",
 		Usage: "restart erigon under gdb for debug purposes",
@@ -2094,6 +2099,17 @@ func setCommitmentV3(ctx *cli.Command, dirs datadir.Dirs, chain string, logger l
 	}
 }
 
+// setFrame8141SSZ applies the experimental EIP-8141 SSZ wire toggle. The tree
+// hash is the default from devnet-2; only the wire form is still opt-in and
+// unstable (no SSZ format is frozen upstream).
+func setFrame8141SSZ(ctx *cli.Command, logger log.Logger) {
+	ssz := ctx.Bool(ExperimentalFrame8141SSZFlag.Name)
+	types.SetFrameSSZWire(ssz)
+	if ssz {
+		logger.Warn("[experimental] EIP-8141 frame-transaction SSZ wire enabled (unstable)", "ssz-wire", ssz)
+	}
+}
+
 func CheckCommitmentV3Env() error {
 	_, _, _, err := commitmentV3Env()
 	return err
@@ -2260,6 +2276,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 
 	warnParallelCommitmentDeprecated(ctx, logger)
 	setCommitmentV3(ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
+	setFrame8141SSZ(ctx, logger)
 
 	cfg.FcuTimeout = ctx.Duration(FcuTimeoutFlag.Name)
 	cfg.FcuBackgroundPrune = ctx.Bool(FcuBackgroundPruneFlag.Name)
