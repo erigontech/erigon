@@ -31,6 +31,7 @@ import (
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -40,7 +41,14 @@ type proposerSlashingService struct {
 	beaconCfg         *clparams.BeaconChainConfig
 	ethClock          eth_clock.EthereumClock
 	emitters          *beaconevents.EventEmitter
-	seenProposers     sync.Map
+
+	seenMu        sync.Mutex
+	seenProposers map[uint64][]seenProposerSlashing
+}
+
+type seenProposerSlashing struct {
+	epoch  uint64
+	domain common.Hash
 }
 
 func NewProposerSlashingService(
@@ -83,10 +91,9 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 	}
 	h1 := msg.Header1.Header
 	pIndex := h1.ProposerIndex
-	if _, fromGossip := serviceinterface.GossipPeer(ctx); fromGossip {
-		if _, seen := s.seenProposers.Load(pIndex); seen {
-			return ErrIgnore
-		}
+	_, fromGossip := serviceinterface.GossipPeer(ctx)
+	if fromGossip && s.seenOnHead(pIndex) {
+		return ErrIgnore
 	}
 	if msg.Header2 == nil || msg.Header2.Header == nil {
 		return errors.New("proposer slashing is missing signed_header_2 or its message")
@@ -109,6 +116,9 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 	}
 
 	return s.syncedDataManager.ViewHeadState(func(state *st.CachingBeaconState) error {
+		if fromGossip && s.seen(state, pIndex, nil) {
+			return ErrIgnore
+		}
 		proposer, err := state.ValidatorForValidatorIndex(int(h1.ProposerIndex))
 		if err != nil {
 			return fmt.Errorf("unable to retrieve state: %w", err)
@@ -117,19 +127,20 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 		// The head can lag an epoch boundary, so checking gossip against the state would reject a
 		// slashable proposer and get the forwarding peer banned.
 		checkEpoch := st.Epoch(state)
-		if _, fromGossip := serviceinterface.GossipPeer(ctx); fromGossip {
+		if fromGossip {
 			checkEpoch = s.ethClock.GetCurrentEpoch()
 		}
 		if !proposer.IsSlashable(checkEpoch) {
 			return fmt.Errorf("proposer is not slashable: %v", proposer)
 		}
 
+		epoch := st.GetEpochAtSlot(s.beaconCfg, h1.Slot)
+		domain, err := state.GetDomain(s.beaconCfg.DomainBeaconProposer, epoch)
+		if err != nil {
+			return fmt.Errorf("unable to get domain: %w", err)
+		}
 		// Verify signatures for both headers
 		for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{msg.Header1, msg.Header2} {
-			domain, err := state.GetDomain(s.beaconCfg.DomainBeaconProposer, st.GetEpochAtSlot(s.beaconCfg, signedHeader.Header.Slot))
-			if err != nil {
-				return fmt.Errorf("unable to get domain: %w", err)
-			}
 			pk := proposer.PublicKey()
 			signingRoot, err := computeSigningRoot(signedHeader.Header, domain)
 			if err != nil {
@@ -144,11 +155,42 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 			}
 		}
 
-		if _, loaded := s.seenProposers.LoadOrStore(pIndex, struct{}{}); loaded {
+		if s.seen(state, pIndex, &seenProposerSlashing{epoch: epoch, domain: common.BytesToHash(domain)}) {
 			return ErrIgnore
 		}
 		s.operationsPool.ProposerSlashingsPool.Insert(pool.ComputeKeyForProposerSlashing(msg), msg)
 		s.emitters.Operation().SendProposerSlashing(msg)
 		return nil
 	})
+}
+
+func (s *proposerSlashingService) seenOnHead(pIndex uint64) bool {
+	var seen bool
+	if err := s.syncedDataManager.ViewHeadState(func(state *st.CachingBeaconState) error {
+		seen = s.seen(state, pIndex, nil)
+		return nil
+	}); err != nil {
+		s.seenMu.Lock()
+		defer s.seenMu.Unlock()
+		seen = len(s.seenProposers[pIndex]) > 0
+	}
+	return seen
+}
+
+func (s *proposerSlashingService) seen(state *st.CachingBeaconState, pIndex uint64, accepted *seenProposerSlashing) bool {
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	// A proposer counts as seen while any of its accepted slashings still verifies on the head.
+	for _, prev := range s.seenProposers[pIndex] {
+		if domain, err := state.GetDomain(s.beaconCfg.DomainBeaconProposer, prev.epoch); err == nil && common.BytesToHash(domain) == prev.domain {
+			return true
+		}
+	}
+	if accepted != nil {
+		if s.seenProposers == nil {
+			s.seenProposers = map[uint64][]seenProposerSlashing{}
+		}
+		s.seenProposers[pIndex] = append(s.seenProposers[pIndex], *accepted)
+	}
+	return false
 }
