@@ -410,7 +410,7 @@ func (evm *EVM) ForgiveReverts(forgive func() bool) {
 	execute := table[REVERT].execute
 	table[REVERT].execute = func(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		next, ret, err := execute(pc, evm, scope)
-		if evm.depth > 1 && forgive() {
+		if forgive() {
 			success := [32]byte{31: 1}
 			return next, success[:], errStopToken
 		}

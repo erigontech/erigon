@@ -114,6 +114,16 @@ func (g *runAheadGetter) ask(domain kv.Domain, key []byte) {
 	g.queue <- runAheadKey{domain: domain, key: bytes.Clone(key), loads: &g.loads}
 }
 
+func (g *runAheadGetter) askCalldataAddresses(data []byte) {
+	for i := 0; i+32 <= len(data) && len(g.asked) < runAheadHints; i += 4 {
+		padding, addr := data[i:i+12], data[i+12:i+32]
+		padded := binary.BigEndian.Uint64(padding) == 0 && binary.BigEndian.Uint32(padding[8:]) == 0
+		if padded && binary.BigEndian.Uint32(addr) != 0 && binary.BigEndian.Uint64(addr[8:]) != 0 {
+			g.ask(kv.AccountsDomain, addr)
+		}
+	}
+}
+
 func (g *runAheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
 	if err := g.ctx.Err(); err != nil {
 		return nil, 0, err
@@ -294,34 +304,19 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 	}
 	msg.SetCheckNonce(false)
 	gp := protocol.NewGasPool(0, 0)
-	for _, addr := range calldataAddresses(txn.GetData()) {
-		getter.ask(kv.AccountsDomain, addr)
-	}
+	getter.askCalldataAddresses(txn.GetData())
 	for rounds < runAheadRounds {
 		rounds++
-		asked := len(getter.asked)
 		getter.startRound()
 		ts.Reset()
 		gp.Reset(header.GasLimit, txn.GetBlobGas())
 		if err := applyWarmupMessage(ctx, evm, ts, msg, gp); err != nil {
 			return rounds, err
 		}
-		if len(getter.asked) == asked {
+		if !getter.guessing {
 			break
 		}
 		getter.loads.Wait()
 	}
 	return rounds, nil
-}
-
-func calldataAddresses(data []byte) [][]byte {
-	var addrs [][]byte
-	for i := 0; i+32 <= len(data) && len(addrs) < runAheadHints; i += 4 {
-		padding, addr := data[i:i+12], data[i+12:i+32]
-		padded := binary.BigEndian.Uint64(padding) == 0 && binary.BigEndian.Uint32(padding[8:]) == 0
-		if padded && binary.BigEndian.Uint32(addr) != 0 && binary.BigEndian.Uint64(addr[8:]) != 0 {
-			addrs = append(addrs, addr)
-		}
-	}
-	return addrs
 }
