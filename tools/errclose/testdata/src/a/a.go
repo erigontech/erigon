@@ -1,12 +1,16 @@
 package a
 
-import "errors"
+import (
+	"context"
+	"errors"
+	"fmt"
+)
 
 type DB struct{ dir string }
 
 func (db *DB) Close()      {}
 func (db *DB) Ping() error { return nil }
-func (db *DB) Get() []byte { return nil }
+func (db *DB) Meta() *int  { return nil }
 
 type Service struct {
 	db    *DB
@@ -23,11 +27,13 @@ var errBusy = errors.New("busy")
 
 func OpenDB() (*DB, error)                  { return &DB{}, nil }
 func OpenDBFor(t testingT) (*DB, error)     { return &DB{}, nil }
-func ViewOnBytes(b []byte) (*DB, error)     { return &DB{}, nil }
 func openWithCleanup() (*DB, func(), error) { return &DB{}, func() {}, nil }
+func openTwoDBs() (*DB, *DB, error)         { return &DB{}, &DB{}, nil }
 func tryOpenDB() (*DB, bool, error)         { return nil, false, nil }
 func wrapDB(db *DB) (*Service, error)       { return &Service{db: db}, nil }
 func check() error                          { return nil }
+func closeDB(db *DB) error                  { return nil }
+func checkAndClose(db *DB) error            { return nil }
 func isBusy(err error) bool                 { return errors.Is(err, errBusy) }
 
 func LeaksOnNextError() (*Service, error) {
@@ -228,17 +234,6 @@ func OpensWhenOK() (*DB, error) {
 	return db, nil
 }
 
-func Borrowed(b []byte) (*DB, error) {
-	db, err := ViewOnBytes(b)
-	if err != nil {
-		return nil, err
-	}
-	if err := check(); err != nil {
-		return nil, err
-	}
-	return db, nil
-}
-
 func ClosedByTest(t testingT) (*DB, error) {
 	db, err := OpenDBFor(t)
 	if err != nil {
@@ -301,4 +296,249 @@ func ClosesOptionalField(open bool) (*Service, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func LeaksWhenDeferChecksShadowedErr() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
+	if err := check(); err != nil {
+		return nil, err // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksWhenDeferChecksOtherErr() (_ *Service, retErr error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
+	if e := check(); e != nil {
+		return nil, e // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksWhenDeferMissesNewError() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
+	if db.dir == "" {
+		return nil, errBusy // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func ClosesWhenDeferChecksReturnedErr() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
+	if err = check(); err != nil {
+		return nil, fmt.Errorf("check: %w", err)
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksWhenDeferOnlyReads() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer fmt.Println(db.dir)
+	if err := check(); err != nil {
+		return nil, err // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksWithNamedErr() (_ *Service, err error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	if err = db.Ping(); err != nil {
+		return nil, err // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksNamedResource() (db *DB, err error) {
+	db, err = OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	if e := check(); e != nil {
+		return nil, e // want `db \(line \d+\) stays open`
+	}
+	return db, nil
+}
+
+func LeaksOnNilMethodResult() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	if db.Meta() == nil {
+		return nil, errBusy // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksWhenErrorReadsIt() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	if db.dir == "" {
+		return nil, fmt.Errorf("bad %s", db.dir) // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func ClosesInReturn() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		return nil, errors.Join(err, closeDB(db))
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksFromVarDecl() (*Service, error) {
+	var db, err = OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		return nil, err // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksSecondResult() (*Service, error) {
+	db, extra, err := openTwoDBs()
+	if err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		db.Close()
+		return nil, err // want `extra \(line \d+\) stays open`
+	}
+	return &Service{db: db, extra: extra}, nil
+}
+
+func ClosesThroughMethodValue() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	undo := db.Close
+	if err := check(); err != nil {
+		undo()
+		return nil, err
+	}
+	return &Service{db: db}, nil
+}
+
+func ClosesWithContext(ctx context.Context) (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	context.AfterFunc(ctx, db.Close)
+	if err := check(); err != nil {
+		return nil, err
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksFromLoop(n int) (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+outer:
+	for i := range n {
+		for {
+			switch i {
+			case 3:
+				break outer
+			case 4:
+				goto bad
+			}
+			continue outer
+		}
+	}
+	return &Service{db: db}, nil
+bad:
+	return nil, errBusy // want `db \(line \d+\) stays open`
+}
+
+func LeaksInTypeSwitch(x any) (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	switch x.(type) {
+	case int:
+	default:
+		return nil, errBusy // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func ClosesInCallee() (*Service, error) {
+	db, extra, err := openTwoDBs()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkAndClose(db); err != nil {
+		extra.Close()
+		return nil, err
+	}
+	return &Service{extra: extra}, nil
+}
+
+type result struct{ db *DB }
+
+func ClosesFieldOfNamedResult() (res result, err error) {
+	defer func() {
+		if err != nil && res.db != nil {
+			res.db.Close()
+		}
+	}()
+	db, err := OpenDB()
+	if err != nil {
+		return res, err
+	}
+	res.db = db
+	if err := check(); err != nil {
+		return res, err
+	}
+	return res, nil
 }

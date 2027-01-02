@@ -29,6 +29,7 @@ import (
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
 	"golang.org/x/tools/go/cfg"
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 var analyzer = &analysis.Analyzer{
@@ -40,74 +41,61 @@ var analyzer = &analysis.Analyzer{
 
 var (
 	constructs = regexp.MustCompile(`(?i)^(new|open|create|dial|listen|begin|start|make|setup)`)
-	releases   = regexp.MustCompile(`(?i)^(must)?(close|stop|unlock|rollback|commit|shutdown|release|destroy|cleanup|abort|discard|teardown|dispose|cancel)`)
+	releases   = regexp.MustCompile(`(?i)^(must)?(close|stop|unlock|rollback|commit|shutdown|release|destroy|cleanup|abort|discard|teardown|dispose|cancel)|andclose$`)
 )
 
 func run(pass *analysis.Pass) (any, error) {
 	in := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	cfgs := pass.ResultOf[ctrlflow.Analyzer].(*ctrlflow.CFGs)
 	in.Preorder([]ast.Node{(*ast.FuncDecl)(nil), (*ast.FuncLit)(nil)}, func(n ast.Node) {
-		var g *cfg.CFG
-		var ft *ast.FuncType
-		var body *ast.BlockStmt
-		switch n := n.(type) {
-		case *ast.FuncDecl:
-			if n.Body == nil {
-				return
-			}
-			g, ft, body = cfgs.FuncDecl(n), n.Type, n.Body
-		case *ast.FuncLit:
-			g, ft, body = cfgs.FuncLit(n), n.Type, n.Body
-		}
-		name := ""
-		if d, ok := n.(*ast.FuncDecl); ok {
-			name = d.Name.Name
-		}
-		if g == nil || !isConstructor(pass, name, ft) || strings.HasSuffix(pass.Fset.File(n.Pos()).Name(), "_test.go") {
+		if strings.HasSuffix(pass.Fset.File(n.Pos()).Name(), "_test.go") {
 			return
 		}
-		checkFunc(pass, g, body)
+		switch n := n.(type) {
+		case *ast.FuncDecl:
+			if n.Body != nil && isConstructor(pass, n.Name.Name, n.Type) {
+				checkFunc(pass, cfgs.FuncDecl(n), n.Type, n.Body)
+			}
+		case *ast.FuncLit:
+			if isConstructor(pass, "", n.Type) {
+				checkFunc(pass, cfgs.FuncLit(n), n.Type, n.Body)
+			}
+		}
 	})
 	return nil, nil
 }
 
-func returnsError(pass *analysis.Pass, ft *ast.FuncType) bool {
+// isConstructor reports whether the function returns an error, and next to it a resource that its caller closes.
+func isConstructor(pass *analysis.Pass, name string, ft *ast.FuncType) bool {
 	if ft.Results == nil || len(ft.Results.List) == 0 {
 		return false
 	}
-	return isError(pass.TypesInfo.TypeOf(ft.Results.List[len(ft.Results.List)-1].Type))
+	results := ft.Results.List
+	return isError(pass.TypesInfo.TypeOf(results[len(results)-1].Type)) &&
+		(constructs.MatchString(name) && ft.Results.NumFields() > 1 ||
+			slices.ContainsFunc(results, func(f *ast.Field) bool { return closable(pass.TypesInfo.TypeOf(f.Type)) }))
 }
 
 func isError(t types.Type) bool {
 	return t != nil && types.Identical(t, types.Universe.Lookup("error").Type())
 }
 
-// open is one call that opens a resource: owner is the local variable that holds it.
-type open struct {
-	stmt  ast.Node
-	call  *ast.CallExpr
-	owner *types.Var
-	err   *types.Var
-	// cleanup is the function returned next to the resource: db, closeDB, err := openDB()
-	cleanup *types.Var
-	// gates are the other results, such as ok in db, ok, err := tryOpen(): they tell whether the resource is open
-	gates map[*types.Var]bool
+func closable(t types.Type) bool {
+	return slices.ContainsFunc([]string{"Close", "Rollback", "Stop"}, func(name string) bool {
+		obj, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
+		f, ok := obj.(*types.Func)
+		return ok && f.Signature().Params().Len() == 0
+	})
 }
 
-// isConstructor reports whether the function returns an error, and next to it a resource that its caller closes.
-func isConstructor(pass *analysis.Pass, name string, ft *ast.FuncType) bool {
-	return returnsError(pass, ft) && (constructs.MatchString(name) && ft.Results.NumFields() > 1 ||
-		slices.ContainsFunc(ft.Results.List, func(f *ast.Field) bool { return closable(pass.TypesInfo.TypeOf(f.Type)) }))
-}
-
-func checkFunc(pass *analysis.Pass, g *cfg.CFG, body *ast.BlockStmt) {
+func checkFunc(pass *analysis.Pass, g *cfg.CFG, ft *ast.FuncType, body *ast.BlockStmt) {
 	for _, b := range g.Blocks {
 		if !b.Live {
 			continue
 		}
 		for i, n := range b.Nodes {
-			if o := openedBy(pass, n, body); o != nil {
-				if ret := leak(pass, o, b, i+1, body); ret != nil {
+			for _, o := range openedBy(pass, n, ft, body) {
+				if ret := o.leak(b, i+1); ret != nil {
 					pass.ReportRangef(ret, "%s (line %d) stays open when this error returns: close it first", o.owner.Name(), pass.Fset.Position(o.call.Pos()).Line)
 				}
 			}
@@ -115,89 +103,82 @@ func checkFunc(pass *analysis.Pass, g *cfg.CFG, body *ast.BlockStmt) {
 	}
 }
 
-func openedBy(pass *analysis.Pass, n ast.Node, body *ast.BlockStmt) *open {
-	as, ok := n.(*ast.AssignStmt)
-	if !ok || len(as.Rhs) != 1 {
+// open is one resource opened by a call: owner is the local variable that holds it, expr is where it was stored.
+type open struct {
+	pass  *analysis.Pass
+	ft    *ast.FuncType
+	body  *ast.BlockStmt
+	stmt  ast.Node
+	call  *ast.CallExpr
+	owner *types.Var
+	expr  string
+	err   *types.Var
+	// holders are the owner, the cleanup function returned next to it (db, closeDB, err := openDB()),
+	// and every local variable built from them, such as s in s := &S{db: db}
+	holders map[*types.Var]bool
+	// gates are the other results, such as ok in db, ok, err := tryOpen(): they tell whether the resource is open
+	gates map[*types.Var]bool
+}
+
+func openedBy(pass *analysis.Pass, n ast.Node, ft *ast.FuncType, body *ast.BlockStmt) []*open {
+	var lhs, rhs []ast.Expr
+	switch n := n.(type) {
+	case *ast.AssignStmt:
+		lhs, rhs = n.Lhs, n.Rhs
+	case *ast.ValueSpec:
+		for _, name := range n.Names {
+			lhs = append(lhs, name)
+		}
+		rhs = n.Values
+	}
+	if len(rhs) != 1 {
 		return nil
 	}
-	call, ok := ast.Unparen(as.Rhs[0]).(*ast.CallExpr)
-	if !ok || borrows(pass, call) {
+	call, ok := ast.Unparen(rhs[0]).(*ast.CallExpr)
+	if !ok || closedByTest(pass, call) {
 		return nil
 	}
-	var o *open
+	var opens []*open
 	var err, cleanup *types.Var
 	gates := map[*types.Var]bool{}
-	for _, l := range as.Lhs {
+	for _, l := range lhs {
 		v := rootVar(pass, l)
 		if v == nil {
 			continue
 		}
 		t := pass.TypesInfo.TypeOf(l)
-		if isError(t) {
+		sig, isFunc := t.Underlying().(*types.Signature)
+		switch {
+		case isError(t):
 			err = v
-			continue
-		}
-		if sig, ok := t.Underlying().(*types.Signature); ok && sig.Params().Len() == 0 {
+		case isFunc && sig.Params().Len() == 0:
 			cleanup = v
-			continue
-		}
-		// A parameter, receiver or outer variable outlives the function: its owner closes it.
-		if !closable(t) {
+		case !closable(t):
 			gates[v] = true
-		} else if o == nil && isLocal(v, body) {
-			o = &open{stmt: n, call: call, owner: v}
+		default:
+			o := &open{pass: pass, ft: ft, body: body, stmt: n, call: call, owner: v, expr: types.ExprString(l)}
+			// A parameter, receiver or outer variable outlives the function: its owner closes it.
+			if o.isLocal(v) {
+				opens = append(opens, o)
+			}
 		}
 	}
-	if o == nil || err == nil {
+	if err == nil {
 		return nil
 	}
-	o.err, o.cleanup, o.gates = err, cleanup, gates
-	return o
+	for _, o := range opens {
+		o.err, o.gates = err, gates
+		o.findHolders(cleanup)
+	}
+	return opens
 }
 
-// borrows reports a call whose result the function does not own: a view of the caller's bytes,
-// or a resource that the test closes.
-func borrows(pass *analysis.Pass, call *ast.CallExpr) bool {
-	return strings.HasSuffix(calleeName(call), "OnBytes") || slices.ContainsFunc(call.Args, func(a ast.Expr) bool {
-		t := pass.TypesInfo.TypeOf(a)
-		if t == nil {
-			return false
-		}
-		obj, _, _ := types.LookupFieldOrMethod(t, true, nil, "Cleanup")
+func closedByTest(pass *analysis.Pass, call *ast.CallExpr) bool {
+	return slices.ContainsFunc(call.Args, func(a ast.Expr) bool {
+		obj, _, _ := types.LookupFieldOrMethod(pass.TypesInfo.TypeOf(a), true, nil, "Cleanup")
 		_, ok := obj.(*types.Func)
 		return ok
 	})
-}
-
-func calleeName(c *ast.CallExpr) string {
-	f := ast.Unparen(c.Fun)
-	switch x := f.(type) {
-	case *ast.IndexExpr:
-		f = x.X
-	case *ast.IndexListExpr:
-		f = x.X
-	}
-	switch f := f.(type) {
-	case *ast.Ident:
-		return f.Name
-	case *ast.SelectorExpr:
-		return f.Sel.Name
-	}
-	return ""
-}
-
-func closable(t types.Type) bool {
-	if t == nil || types.TypeString(t, nil) == "reflect.Value" {
-		return false
-	}
-	for _, name := range []string{"Close", "Rollback", "Stop"} {
-		obj, _, _ := types.LookupFieldOrMethod(t, true, nil, name)
-		f, ok := obj.(*types.Func)
-		if ok && f.Signature().Params().Len() == 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // rootVar is x of x, x.f and x.f[i].
@@ -211,80 +192,126 @@ func rootVar(pass *analysis.Pass, e ast.Expr) *types.Var {
 			e = x.X
 		case *ast.IndexExpr:
 			e = x.X
-		case *ast.ParenExpr:
-			e = x.X
-		case *ast.StarExpr:
-			e = x.X
-		case *ast.UnaryExpr:
-			e = x.X
-		case *ast.CallExpr:
-			e = x.Fun
 		default:
 			return nil
 		}
 	}
 }
 
-func mentions(pass *analysis.Pass, n ast.Node, vs map[*types.Var]bool) bool {
+func (o *open) findHolders(cleanup *types.Var) {
+	o.holders = map[*types.Var]bool{o.owner: true}
+	if cleanup != nil {
+		o.holders[cleanup] = true
+	}
+	for grown := true; grown; {
+		grown = false
+		ast.Inspect(o.body, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok || as.Pos() < o.stmt.Pos() || as == o.stmt {
+				return true
+			}
+			for i, l := range as.Lhs {
+				v := rootVar(o.pass, l)
+				_, field := l.(*ast.SelectorExpr)
+				holds := o.isLocal(v) && (closable(v.Type()) || field && o.isNamedResult(v))
+				if holds && !o.holders[v] && o.mentions(as.Rhs[min(i, len(as.Rhs)-1)], o.holders) {
+					o.holders[v] = true
+					grown = true
+				}
+			}
+			return true
+		})
+	}
+}
+
+func (o *open) isLocal(v *types.Var) bool {
+	return v != nil && v.Pos() >= o.ft.Results.Pos() && v.Pos() < o.body.End()
+}
+
+func (o *open) isNamedResult(v *types.Var) bool { return o.isLocal(v) && v.Pos() < o.ft.Results.End() }
+
+func (o *open) mentions(n ast.Node, vs map[*types.Var]bool) bool {
+	return contains(n, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		v, ok := o.pass.TypesInfo.ObjectOf(id).(*types.Var)
+		return ok && vs[v]
+	})
+}
+
+func contains(n ast.Node, match func(ast.Node) bool) bool {
 	found := false
 	ast.Inspect(n, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok {
-			if v, ok := pass.TypesInfo.ObjectOf(id).(*types.Var); ok && vs[v] {
-				found = true
-			}
-		}
+		found = found || n != nil && match(n)
 		return !found
 	})
 	return found
 }
 
 type state struct {
-	b *cfg.Block
 	// errOfOpen: err still holds the result of the open call
 	errOfOpen bool
+	// guard is the variable that a deferred close checks, when it is not the named error result:
+	// the close runs only for a return of this variable
+	guard *types.Var
 }
 
 // leak returns the first error return that o reaches while still open.
-func leak(pass *analysis.Pass, o *open, start *cfg.Block, from int, body *ast.BlockStmt) *ast.ReturnStmt {
-	holders := holdersOf(pass, o, body)
-	if deferredBefore(pass, o, holders, body) {
+func (o *open) leak(start *cfg.Block, from int) *ast.ReturnStmt {
+	st := state{errOfOpen: true}
+	closed := contains(o.body, func(n ast.Node) bool {
+		d, ok := n.(*ast.DeferStmt)
+		if !ok || d.Pos() > o.stmt.Pos() || !contains(d, o.closes) {
+			return false
+		}
+		st.guard = o.guardOf(d)
+		return st.guard == nil
+	})
+	if closed {
 		return nil
 	}
-	seen := map[state]bool{}
-	var walk func(b *cfg.Block, from int, errOfOpen bool) *ast.ReturnStmt
-	walk = func(b *cfg.Block, from int, errOfOpen bool) *ast.ReturnStmt {
+	type visit struct {
+		b *cfg.Block
+		state
+	}
+	seen := map[visit]bool{}
+	var walk func(b *cfg.Block, from int, st state) *ast.ReturnStmt
+	walk = func(b *cfg.Block, from int, st state) *ast.ReturnStmt {
 		for _, n := range b.Nodes[from:] {
 			if n == o.stmt {
 				return nil
 			}
-			if r, ok := n.(*ast.ReturnStmt); ok {
-				if len(r.Results) == 0 || mentions(pass, r, holders) {
-					return nil
+			if d, ok := n.(*ast.DeferStmt); ok {
+				if guard := o.guardOf(d); guard != nil {
+					st.guard = guard
+					continue
 				}
-				last := ast.Unparen(r.Results[len(r.Results)-1])
-				if id, ok := last.(*ast.Ident); ok && id.Name == "nil" {
-					return nil
-				}
-				return r
 			}
-			if handsOver(pass, n, o, holders, body) {
+			if o.handsOver(n) {
 				return nil
 			}
-			if cond, ok := n.(ast.Expr); ok && mentions(pass, cond, o.gates) {
+			switch n := n.(type) {
+			case *ast.ReturnStmt:
+				if o.returnsOpen(n, st.guard) {
+					return n
+				}
 				return nil
-			}
-			if as, ok := n.(*ast.AssignStmt); ok {
-				for _, l := range as.Lhs {
-					if id, ok := l.(*ast.Ident); ok && pass.TypesInfo.ObjectOf(id) == o.err {
-						errOfOpen = false
-					}
+			case ast.Expr:
+				if o.mentions(n, o.gates) {
+					return nil
+				}
+			case *ast.AssignStmt:
+				if slices.ContainsFunc(n.Lhs, func(l ast.Expr) bool { return rootVar(o.pass, l) == o.err }) {
+					st.errOfOpen = false
 				}
 			}
 		}
 		succs := b.Succs
 		if len(succs) == 2 && len(b.Nodes) > 0 {
 			if cond, ok := b.Nodes[len(b.Nodes)-1].(ast.Expr); ok {
-				if value, known := valueWhenOpen(pass, cond, o, errOfOpen); known && value {
+				if value, known := o.valueWhenOpen(cond, st.errOfOpen); known && value {
 					succs = succs[:1]
 				} else if known {
 					succs = succs[1:]
@@ -292,42 +319,72 @@ func leak(pass *analysis.Pass, o *open, start *cfg.Block, from int, body *ast.Bl
 			}
 		}
 		for _, s := range succs {
-			st := state{s, errOfOpen}
-			if seen[st] {
+			if seen[visit{s, st}] {
 				continue
 			}
-			seen[st] = true
-			if r := walk(s, 0, errOfOpen); r != nil {
+			seen[visit{s, st}] = true
+			if r := walk(s, 0, st); r != nil {
 				return r
 			}
 		}
 		return nil
 	}
-	return walk(start, from, true)
+	return walk(start, from, st)
+}
+
+// returnsOpen reports whether r returns an error and neither gives a holder to the caller nor runs the close that guard protects.
+func (o *open) returnsOpen(r *ast.ReturnStmt, guard *types.Var) bool {
+	if len(r.Results) == 0 {
+		return false
+	}
+	last := r.Results[len(r.Results)-1]
+	if isNil(last) || guard != nil && o.mentions(last, map[*types.Var]bool{guard: true}) {
+		return false
+	}
+	values := r.Results[:max(1, len(r.Results)-1)]
+	return !slices.ContainsFunc(values, func(e ast.Expr) bool { return o.mentions(e, o.holders) })
+}
+
+// guardOf returns err of defer func() { if err != nil { x.Close() } }(), unless err is the named result: every return sets that one.
+func (o *open) guardOf(d *ast.DeferStmt) (guard *types.Var) {
+	contains(d, func(n ast.Node) bool {
+		s, ok := n.(*ast.IfStmt)
+		if !ok || !contains(s.Body, o.closes) {
+			return false
+		}
+		c, ok := ast.Unparen(s.Cond).(*ast.BinaryExpr)
+		if ok && c.Op == token.NEQ && isNil(c.Y) && isError(o.pass.TypesInfo.TypeOf(c.X)) {
+			if v := rootVar(o.pass, c.X); !o.isNamedResult(v) {
+				guard = v
+			}
+		}
+		return true
+	})
+	return guard
 }
 
 // valueWhenOpen evaluates cond for an open resource: the owner is not nil, and err is nil while errOfOpen holds.
 // known is false when that does not decide cond.
-func valueWhenOpen(pass *analysis.Pass, cond ast.Expr, o *open, errOfOpen bool) (value, known bool) {
-	isErr := func(e ast.Expr) bool { return errOfOpen && rootVar(pass, e) == o.err }
+func (o *open) valueWhenOpen(cond ast.Expr, errOfOpen bool) (value, known bool) {
+	isErr := func(e ast.Expr) bool { return errOfOpen && rootVar(o.pass, e) == o.err }
 	switch c := ast.Unparen(cond).(type) {
 	case *ast.UnaryExpr:
 		if c.Op == token.NOT {
-			value, known = valueWhenOpen(pass, c.X, o, errOfOpen)
+			value, known = o.valueWhenOpen(c.X, errOfOpen)
 			return !value, known
 		}
 	case *ast.BinaryExpr:
 		switch c.Op {
 		case token.LAND, token.LOR:
-			x, xKnown := valueWhenOpen(pass, c.X, o, errOfOpen)
-			y, yKnown := valueWhenOpen(pass, c.Y, o, errOfOpen)
+			x, xKnown := o.valueWhenOpen(c.X, errOfOpen)
+			y, yKnown := o.valueWhenOpen(c.Y, errOfOpen)
 			decisive := c.Op == token.LOR
 			if xKnown && x == decisive || yKnown && y == decisive {
 				return decisive, true
 			}
 			return !decisive, xKnown && yKnown
 		case token.EQL, token.NEQ:
-			if rootVar(pass, c.X) == o.owner && isNil(c.Y) {
+			if types.ExprString(c.X) == o.expr && isNil(c.Y) {
 				return c.Op == token.NEQ, true
 			}
 			if isErr(c.X) {
@@ -346,113 +403,55 @@ func isNil(e ast.Expr) bool {
 	return ok && id.Name == "nil"
 }
 
-// holdersOf is the owner and every local variable built from it, such as s in s := &S{db: db}.
-func holdersOf(pass *analysis.Pass, o *open, body *ast.BlockStmt) map[*types.Var]bool {
-	holders := map[*types.Var]bool{o.owner: true}
-	if o.cleanup != nil {
-		holders[o.cleanup] = true
-	}
-	for grown := true; grown; {
-		grown = false
-		ast.Inspect(body, func(n ast.Node) bool {
-			as, ok := n.(*ast.AssignStmt)
-			if !ok || as.Pos() < o.stmt.Pos() || as == o.stmt {
-				return true
-			}
-			for i, l := range as.Lhs {
-				v := rootVar(pass, l)
-				if !isLocal(v, body) || holders[v] || !closable(v.Type()) {
-					continue
-				}
-				r := as.Rhs[min(i, len(as.Rhs)-1)]
-				if mentions(pass, r, holders) {
-					holders[v] = true
-					grown = true
-				}
-			}
-			return true
-		})
-	}
-	return holders
-}
-
-// deferredBefore reports whether a defer registered before the open call closes a holder:
-// defer func() { if err != nil { x.Close() } }()
-func deferredBefore(pass *analysis.Pass, o *open, holders map[*types.Var]bool, body *ast.BlockStmt) bool {
-	found := false
-	ast.Inspect(body, func(n ast.Node) bool {
-		if d, ok := n.(*ast.DeferStmt); ok && d.Pos() < o.stmt.Pos() {
-			ast.Inspect(d, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				found = found || ok && closes(pass, call, o, holders)
-				return !found
-			})
-		}
-		return !found
-	})
-	return found
-}
-
 // handsOver reports whether n closes a holder, or gives it an owner that outlives the function.
-func handsOver(pass *analysis.Pass, n ast.Node, o *open, holders map[*types.Var]bool, body *ast.BlockStmt) bool {
-	found := false
-	ast.Inspect(n, func(n ast.Node) bool {
+func (o *open) handsOver(n ast.Node) bool {
+	return contains(n, func(n ast.Node) bool {
 		switch n := n.(type) {
-		case *ast.DeferStmt:
-			found = found || mentions(pass, n, holders)
-		case *ast.GoStmt:
-			found = found || mentions(pass, n, holders)
-		case *ast.FuncLit:
-			found = found || mentions(pass, n, holders)
-			return false
+		case *ast.GoStmt, *ast.SendStmt, *ast.FuncLit:
+			return o.mentions(n, o.holders)
+		case *ast.SelectorExpr:
+			// the close passed as a value: context.AfterFunc(ctx, db.Close)
+			return releases.MatchString(n.Sel.Name) && o.mentions(n.X, o.holders)
 		case *ast.CallExpr:
-			if closes(pass, n, o, holders) {
-				found = true
-			}
-			if id, ok := n.Fun.(*ast.Ident); ok {
-				if v, ok := pass.TypesInfo.ObjectOf(id).(*types.Var); ok && holders[v] {
-					found = true
-				}
-			}
-			if id, ok := n.Fun.(*ast.Ident); ok && id.Name == "append" && mentions(pass, n, holders) {
-				found = true
-			}
-		case *ast.SendStmt:
-			found = found || mentions(pass, n.Value, holders)
+			return o.closes(n) || calleeName(o.pass, n) == "append" && o.mentions(n, o.holders)
 		case *ast.AssignStmt:
 			for i, l := range n.Lhs {
 				_, element := l.(*ast.IndexExpr)
-				if (element || !isLocal(rootVar(pass, l), body)) && !isBlank(l) && mentions(pass, n.Rhs[min(i, len(n.Rhs)-1)], holders) {
-					found = true
+				if (element || !o.isLocal(rootVar(o.pass, l))) && o.mentions(n.Rhs[min(i, len(n.Rhs)-1)], o.holders) {
+					return true
 				}
 			}
 		}
-		return !found
+		return false
 	})
-	return found
 }
 
-// closes reports whether call closes a holder, or what the open call took: agg.Close() after db := New(agg).
-func closes(pass *analysis.Pass, call *ast.CallExpr, o *open, holders map[*types.Var]bool) bool {
-	if !releases.MatchString(calleeName(call)) {
-		return false
-	}
-	if mentions(pass, call, holders) {
-		return true
-	}
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+// closes reports whether n is a call that closes a holder, or what the open call took: agg.Close() after db := New(agg).
+func (o *open) closes(n ast.Node) bool {
+	call, ok := n.(*ast.CallExpr)
 	if !ok {
 		return false
 	}
-	closed := rootVar(pass, sel.X)
-	return closed != nil && closable(closed.Type()) && mentions(pass, o.call, map[*types.Var]bool{closed: true})
+	if id, ok := call.Fun.(*ast.Ident); ok && o.holders[rootVar(o.pass, id)] {
+		return true
+	}
+	if !releases.MatchString(calleeName(o.pass, call)) {
+		return false
+	}
+	if o.mentions(call, o.holders) {
+		return true
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	closed := rootVar(o.pass, sel.X)
+	return closed != nil && closable(closed.Type()) && o.mentions(o.call, map[*types.Var]bool{closed: true})
 }
 
-func isLocal(v *types.Var, body *ast.BlockStmt) bool {
-	return v != nil && v.Pos() >= body.Pos() && v.Pos() < body.End()
-}
-
-func isBlank(e ast.Expr) bool {
-	id, ok := e.(*ast.Ident)
-	return ok && id.Name == "_"
+func calleeName(pass *analysis.Pass, call *ast.CallExpr) string {
+	if f := typeutil.Callee(pass.TypesInfo, call); f != nil {
+		return f.Name()
+	}
+	return ""
 }
