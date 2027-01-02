@@ -245,17 +245,11 @@ func TestOverflowKeepsTxnsBeforeLocal(t *testing.T) {
 					sender := common.Address{txn.sender}
 					slot := newTestTxnSlot(txn.nonce, 0, 1, txn.feeCap, 21_000)
 					slot.IDHash[0] = byte(i + 1)
-					var reasons []txpoolcfg.DiscardReason
 					if txn.local {
-						var slots TxnSlots
-						slots.Append(slot, sender[:], true)
-						var err error
-						reasons, err = p.AddLocalTxns(ctx, slots)
-						require.NoError(t, err)
+						require.Equal(t, txn.want, addLocalFrame(t, ctx, p, sender, slot), "transaction %d", i)
 					} else {
-						reasons = submitRemoteTxns(t, p, sender, slot)
+						require.Equal(t, []txpoolcfg.DiscardReason{txn.want}, submitRemoteTxns(t, p, sender, slot), "transaction %d", i)
 					}
-					require.Equal(t, []txpoolcfg.DiscardReason{txn.want}, reasons, "transaction %d", i)
 				}
 
 				var kept []int
