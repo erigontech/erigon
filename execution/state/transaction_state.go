@@ -1471,7 +1471,8 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 	return readAccount, source, version, nil
 }
 
-// OriginExist reports whether the account existed before the block.
+// OriginExist reports whether the account exists in the base state: the state at a tx boundary,
+// before the block or after lower txs.
 func (ts *TransactionState) OriginExist(addr accounts.Address) (bool, error) {
 	acc, err := ts.committedAccount(addr)
 	return acc != nil, err
@@ -2357,6 +2358,8 @@ func (ts *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet,
 	}
 	ts.withholdCreatedEmptyAccounts(chainRules, writes)
 	ts.encodeExistingEmptyRemovals(chainRules, writes, realSelfDestruct, replaced)
+	// The emptiness checks above can be the tx's first read of an account.
+	ts.PublishOrigins()
 	return writes, ts.StateReadError()
 }
 

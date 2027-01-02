@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -152,6 +153,30 @@ func TestFinalizedWritesHandsOverAccountOrigin(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, acc.Nonce, got.Nonce)
 	require.Equal(t, acc.Balance, got.Balance)
+}
+
+// The EIP-161 emptiness check in FinalizedWrites can be the first read of an account in the tx, when
+// the tx only wrote its storage. The origin that read records must reach the versionMap too: the
+// read is recorded at originIndex, and validation resolves that version only from the origin layer.
+func TestFinalizedWritesPublishesOriginOfTheEmptinessCheck(t *testing.T) {
+	addr := accounts.InternAddress([20]byte{0xA0, 0xb8})
+	key := accounts.InternKey([32]byte{0x04})
+	acc := accounts.NewAccount()
+	acc.Nonce = 1
+
+	ts := NewWithVersionMap(&storageReader{addr: addr, account: &acc}, NewVersionMap(nil))
+	ts.WithTxContext(100, 0)
+
+	require.NoError(t, ts.SetState(addr, key, *uint256.NewInt(1)))
+	_, err := ts.FinalizedWrites(&chain.Rules{IsSpuriousDragon: true})
+	require.NoError(t, err)
+
+	tr, read := ts.reads.GetAddress(addr)
+	require.True(t, read)
+	require.Equal(t, originIndex, tr.Version.TxIndex)
+	_, res, ok := ts.blockState.ReadAddress(addr, 0)
+	require.True(t, ok, "the origin the read names must be published")
+	require.Equal(t, originIndex, res.DepIdx())
 }
 
 // A run that is never finalized collects no origins, and still reads the
