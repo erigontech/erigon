@@ -2658,26 +2658,12 @@ func TestForwardPublishedBlockToBuilderRetriesAfterFailure(t *testing.T) {
 		builderClient := builder_mock.NewMockBuilderClient(ctrl)
 		firstStarted := make(chan struct{})
 		releaseFirst := make(chan struct{})
-		thirdDone := make(chan struct{})
-		gomock.InOrder(
-			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
-				func(context.Context, string, *cltypes.SignedBeaconBlock) error {
-					close(firstStarted)
-					<-releaseFirst
-					return errors.New("temporary failure")
-				},
-			),
-			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
-				func(context.Context, string, *cltypes.SignedBeaconBlock) error {
-					return errors.New("still unavailable")
-				},
-			),
-			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
-				func(context.Context, string, *cltypes.SignedBeaconBlock) error {
-					close(thirdDone)
-					return nil
-				},
-			),
+		builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
+			func(context.Context, string, *cltypes.SignedBeaconBlock) error {
+				close(firstStarted)
+				<-releaseFirst
+				return errors.New("temporary failure")
+			},
 		)
 		handler.builderClient = builderClient
 
@@ -2686,6 +2672,18 @@ func TestForwardPublishedBlockToBuilderRetriesAfterFailure(t *testing.T) {
 		for range 32 {
 			handler.forwardPublishedBlockToBuilder(builderURL, block)
 		}
+		synctest.Wait()
+
+		thirdDone := make(chan struct{})
+		gomock.InOrder(
+			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).Return(errors.New("still unavailable")),
+			builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
+				func(context.Context, string, *cltypes.SignedBeaconBlock) error {
+					close(thirdDone)
+					return nil
+				},
+			),
+		)
 		close(releaseFirst)
 		requireClosedWithin(t, thirdDone, 2*time.Second, "submission was not retained through repeated failure")
 	})
@@ -2707,6 +2705,10 @@ func (c *publicBuilderSubmitter) SubmitSignedBeaconBlockPublic(ctx context.Conte
 }
 
 func TestForwardPublishedBlockUnboundFailuresConsumeRouteBudget(t *testing.T) {
+	synctest.Test(t, checkUnboundRouteBudget)
+}
+
+func checkUnboundRouteBudget(t *testing.T) {
 	handler, block := newBuilderHandoff(clparams.GloasVersion)
 	handler.builderRoutes = newBuilderRouteStore(1, time.Minute, time.Now)
 	handler.beaconChainCfg.SecondsPerSlot = 1
