@@ -60,6 +60,8 @@ To clear the retention setting, use `--caplin-blobs` instead of `--caplin`. Chec
 * You cannot combine any `--caplin.prune.*` flag with `--caplin.blocks-archive`, `--caplin.states-archive`, `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.columns-keep-slots` or `--caplin.blobs-immediate-backfill`. You can still use `--caplin.blobs-no-pruning`. With `--caplin.use-engine-api`, Caplin ignores the prune flags. In this mode, `--caplin.columns-keep-slots` and `--caplin.blobs-immediate-backfill` still work and have no replacement.
 * A nonzero `--caplin.columns-keep-slots` can shorten the column serving window for this run. Erigon refuses a count below a stored `--caplin.prune.sidecars` distance.
 
+Caplin prunes blob snapshots only with a stored retention setting or a positive start slot. It checks files entirely below the blob retention floor, oldest first, and always keeps the newest file. With a stored setting such as `minimal` or a sidecar distance, it stops at the first filename missing from the chain's preverified list. A positive start slot set with `--caplin.prune.sidecars=from:<slot>` or `--caplin.blobs-archive-from-slot` bypasses this list check. With `--caplin.prune.sidecars=keep-all` or `--caplin.blobs-no-pruning`, Caplin keeps every blob snapshot file.
+
 The older retention flags still work and print a warning. Erigon will remove them in the next release.
 
 Check the startup warning before you replace deprecated flags. The table shows each flag on its own. Repeat the other `--caplin.prune.*` flags needed to keep your current history.

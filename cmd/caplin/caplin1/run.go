@@ -17,6 +17,7 @@
 package caplin1
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -87,6 +88,8 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/ethconfig"
 	p2pnat "github.com/erigontech/erigon/p2p/nat"
 )
@@ -385,9 +388,12 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 	return nil
 }
 
-func openCaplinSnapshots(beaconConfig *clparams.BeaconChainConfig, dirs datadir.Dirs, hasDownloader bool, logger log.Logger) *freezeblocks.CaplinSnapshots {
+func openCaplinSnapshots(beaconConfig *clparams.BeaconChainConfig, network clparams.NetworkType, dirs datadir.Dirs, hasDownloader bool, logger log.Logger) *freezeblocks.CaplinSnapshots {
 	freezeCfg := ethconfig.Defaults.Snapshot
-	freezeCfg.ChainName = beaconConfig.ConfigName
+	freezeCfg.ChainName = cmp.Or(chainspec.NetworkNameByID[uint64(network)], beaconConfig.ConfigName)
+	if network == clparams.CustomNetwork && freezeCfg.ChainName != "" {
+		freezeCfg.ChainName = networkname.Dev
+	}
 	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
 	if err := csn.RemoveOwnTmpFiles(); err != nil {
 		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
@@ -505,6 +511,7 @@ func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	// init the current beacon config for global access
 	clparams.InitGlobalStaticConfig(beaconConfig)
 
+	snapshotNetwork := config.NetworkId
 	if config.NetworkId == clparams.CustomNetwork {
 		config.NetworkId = clparams.NetworkType(beaconConfig.DepositNetworkID)
 	}
@@ -690,7 +697,7 @@ func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return fmt.Errorf("forget blob history: %w", err)
 	}
 
-	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
+	csn := openCaplinSnapshots(beaconConfig, snapshotNetwork, dirs, snDownloader != nil, logger)
 	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)

@@ -671,7 +671,7 @@ func (s *CaplinSnapshots) FrozenBlobs() uint64 {
 // FrozenBlobs and the backfill boundary it sets do not move. It waits while superseded segments
 // are still on disk: retiring the visible copy of a range would surface the hidden one and cut
 // visibility at the next gap.
-func (s *CaplinSnapshots) RetireBlobsBelow(floor uint64, onDelete func([]string) error) (bool, error) {
+func (s *CaplinSnapshots) RetireBlobsBelow(floor uint64, publishedOnly bool, onDelete func([]string) error) (bool, error) {
 	if floor == 0 {
 		return false, nil
 	}
@@ -681,11 +681,50 @@ func (s *CaplinSnapshots) RetireBlobsBelow(floor uint64, onDelete func([]string)
 		return true
 	})
 	view := s.View()
-	visible := len(view.BlobSidecars())
-	view.Close()
-	if dirty != visible {
-		s.logger.Debug("Skipping blob retirement while dirty and visible segment counts differ", "dirty", dirty, "visible", visible)
+	defer view.Close()
+	blobs := view.BlobSidecars()
+	if dirty != len(blobs) {
+		s.logger.Debug("Skipping blob retirement while dirty and visible segment counts differ", "dirty", dirty, "visible", len(blobs))
 		return false, nil
 	}
-	return s.RetireFilesBelow(snaptype.BlobSidecars, min(floor+1, s.FrozenBlobs()), onDelete)
+	blockTo := min(floor+1, s.FrozenBlobs())
+	var published snapcfg.PreverifiedItems
+	if publishedOnly {
+		cfg, _ := snapcfg.KnownCfg(s.Cfg().ChainName)
+		published = cfg.Preverified.Items
+	}
+	candidates := make(map[string]bool)
+	var end uint64
+	for _, seg := range blobs {
+		if seg.To() >= blockTo {
+			break
+		}
+		name := seg.Src().FileName()
+		if publishedOnly && !published.Contains(name) {
+			s.logger.Debug("Keeping snapshots from the first unpublished segment", "from", seg.From(), "type", snaptype.BlobSidecars.Name())
+			blockTo = seg.From() + 1
+			break
+		}
+		candidates[name] = true
+		end = seg.To()
+	}
+	if len(candidates) == 0 {
+		return false, nil
+	}
+	entries, err := dir.ReadDir(s.Dir())
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || filepath.Ext(name) != ".seg" || candidates[name] {
+			continue
+		}
+		f, _, ok := snaptype.ParseFileName("", name)
+		if ok && f.Type != nil && f.Type.Enum() == snaptype.CaplinEnums.BlobSidecars && f.To <= end {
+			s.logger.Debug("Skipping blob retirement because a segment is missing from the pinned view", "file", name)
+			return false, nil
+		}
+	}
+	return view.base.RetireFilesBelow(snaptype.BlobSidecars, blockTo, onDelete)
 }

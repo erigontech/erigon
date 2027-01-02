@@ -1947,6 +1947,11 @@ func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, on
 
 	v := s.View()
 	defer v.Close()
+	return v.RetireFilesBelow(typ, blockTo, onDelete)
+}
+
+func (v *View) RetireFilesBelow(typ snaptype.Type, blockTo uint64, onDelete func([]string) error) (bool, error) {
+	s := v.s
 	segs := v.Segments(typ)
 
 	wouldRetireEveryFile := len(segs) > 0 && blockTo > segs[len(segs)-1].To()

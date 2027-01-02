@@ -50,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
@@ -992,16 +993,18 @@ func TestRemoveBlobIndexAndTorrents(t *testing.T) {
 func TestRetireBlobsBelowDropsSegmentsUnderTheFloor(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 	for _, tc := range []struct {
-		name        string
-		floor       uint64
-		wantRetired int
-		wantFirst   uint64
+		name          string
+		floor         uint64
+		publishedOnly bool
+		wantRetired   int
+		wantFirst     uint64
 	}{
 		{name: "zero floor keeps everything", floor: 0, wantRetired: 0, wantFirst: 0},
 		{name: "floor inside the first segment keeps it", floor: limit - 1, wantRetired: 0, wantFirst: 0},
 		{name: "floor at a segment end retires it", floor: limit, wantRetired: 1, wantFirst: limit},
 		{name: "floor inside the second segment", floor: limit + 1, wantRetired: 1, wantFirst: limit},
 		{name: "floor past the tip keeps the newest segment", floor: 10 * limit, wantRetired: 2, wantFirst: 2 * limit},
+		{name: "unpublished segments stay with the seeder", floor: 2 * limit, publishedOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
@@ -1013,7 +1016,7 @@ func TestRetireBlobsBelowDropsSegmentsUnderTheFloor(t *testing.T) {
 			require.NoError(t, sn.OpenFolder())
 
 			var deleted []string
-			_, err := sn.RetireBlobsBelow(tc.floor, func(paths []string) error {
+			_, err := sn.RetireBlobsBelow(tc.floor, tc.publishedOnly, func(paths []string) error {
 				deleted = append(deleted, paths...)
 				return nil
 			})
@@ -1037,6 +1040,99 @@ func TestRetireBlobsBelowDropsSegmentsUnderTheFloor(t *testing.T) {
 	}
 }
 
+func TestRetireBlobsBelowKeepsSegmentsOpenedAfterTheListCheck(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	writeEmptyBlobSidecarsSegment(t, dirs, limit, 2*limit)
+	writeEmptyBlobSidecarsSegment(t, dirs, 2*limit, 3*limit)
+	logger := log.New()
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "unknown"}, &clparams.MainnetBeaconConfig, dirs, logger)
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+
+	logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if r.Msg == "Keeping snapshots from the first unpublished segment" {
+			writeEmptyBlobSidecarsSegment(t, dirs, 0, limit)
+			require.NoError(t, sn.OpenFolder())
+			view := sn.View()
+			defer view.Close()
+			require.Len(t, view.BlobSidecars(), 3)
+		}
+		return false
+	}, log.DiscardHandler()))
+
+	retired, err := sn.RetireBlobsBelow(2*limit, true, nil)
+	require.NoError(t, err)
+	require.FileExists(t, snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, limit).Path)
+	require.False(t, retired)
+}
+
+func TestRetireBlobsBelowKeepsSegmentsAfterASkippedFile(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	const slot = uint64(2*limit + 7)
+	encoded, err := blobSidecar(slot, 3).EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		replacement []byte
+	}{
+		{name: "corrupt file", replacement: []byte("corrupt")},
+		{name: "zero byte file", replacement: []byte{}},
+	} {
+		for _, publishedOnly := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s published %t", tc.name, publishedOnly), func(t *testing.T) {
+				dirs := datadir.New(t.TempDir())
+				writeEmptyBlobSidecarsSegment(t, dirs, 0, limit)
+				writeEmptyBlobSidecarsSegment(t, dirs, limit, 2*limit)
+				writeCaplinSegment(t, dirs, snaptype.BlobSidecars, 2*limit, 3*limit, true, func(s uint64) []byte {
+					if s == slot {
+						return encoded
+					}
+					return nil
+				})
+				a := snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, limit)
+				b := snaptype.BlobSidecars.FileInfo(dirs.Snap, limit, 2*limit)
+				c := snaptype.BlobSidecars.FileInfo(dirs.Snap, 2*limit, 3*limit)
+				validA, err := os.ReadFile(a.Path)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(a.Path, tc.replacement, 0o644))
+
+				previous := append([]byte{}, snapcfg.GetToml("mainnet")...)
+				original, _ := snapcfg.KnownCfg("mainnet")
+				t.Cleanup(func() { require.NoError(t, snapcfg.SetToml("mainnet", previous, original.Local)) })
+				require.NoError(t, snapcfg.SetToml("mainnet", []byte(fmt.Sprintf("%q = \"aa\"\n", b.Name())), false))
+
+				sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+				t.Cleanup(sn.Close)
+				require.NoError(t, sn.OpenFolderOptimistically())
+				view := sn.View()
+				require.Len(t, view.BlobSidecars(), 2)
+				require.Equal(t, b.Name(), view.BlobSidecars()[0].Src().FileName())
+				require.Equal(t, c.Name(), view.BlobSidecars()[1].Src().FileName())
+				view.Close()
+
+				deleteCalls := 0
+				retired, err := sn.RetireBlobsBelow(2*limit, publishedOnly, func([]string) error {
+					deleteCalls++
+					return nil
+				})
+				require.NoError(t, err)
+				require.FileExists(t, b.Path)
+				require.False(t, retired)
+				require.Zero(t, deleteCalls)
+
+				require.NoError(t, os.WriteFile(a.Path, validA, 0o644))
+				require.NoError(t, sn.OpenFolderOptimistically())
+				sidecars, err := sn.ReadBlobSidecars(slot)
+				require.NoError(t, err)
+				require.Len(t, sidecars, 1)
+				require.Equal(t, slot, sidecars[0].SignedBlockHeader.Header.Slot)
+				require.Equal(t, uint64(3*limit), sn.FrozenBlobs())
+			})
+		}
+	}
+}
+
 func TestRetireBlobsBelowWaitsForOverlapCleanup(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 	dirs := datadir.New(t.TempDir())
@@ -1048,7 +1144,7 @@ func TestRetireBlobsBelowWaitsForOverlapCleanup(t *testing.T) {
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())
 
-	retired, err := sn.RetireBlobsBelow(10*limit, func([]string) error {
+	retired, err := sn.RetireBlobsBelow(10*limit, false, func([]string) error {
 		t.Fatal("no file may be handed to the seeder while superseded segments remain")
 		return nil
 	})

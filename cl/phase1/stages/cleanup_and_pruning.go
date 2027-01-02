@@ -127,9 +127,9 @@ func (cfg *Cfg) pruneSidecars(ctx context.Context, logger log.Logger, currentSlo
 	run("failed to prune blob sidecars", func() error {
 		return pruneBlobSidecars(ctx, logger, cfg, blobFloor)
 	})
-	if cfg.caplinConfig.Retention.Sidecars.Slot > 0 {
+	if boundedArchive := cfg.caplinConfig.Retention.Sidecars.Slot > 0; cfg.caplinConfig.StoredRetention != nil || boundedArchive {
 		run("failed to retire blob snapshots", func() error {
-			return cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor)
+			return cfg.antiquary.RetireBlobSnapshotsBelow(blobFloor, !boundedArchive)
 		})
 	}
 	run("failed to prune data column sidecars", func() error {
