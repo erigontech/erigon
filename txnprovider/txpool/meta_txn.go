@@ -53,6 +53,7 @@ type metaTxn struct {
 	cumulativeBalanceDistance uint64 // how far their cumulativeRequiredBalance are from the state's balance for the sender
 	minTip                    uint64
 	followsRemote             bool // a lower-nonce txn of the same sender is remote
+	precedesLocal             bool
 	bestIndex                 int
 	worstIndex                int
 	timestamp                 uint64 // when it was added to pool
@@ -148,6 +149,12 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
 	}
 	if than.minFeeCap.Cmp(&pendingBaseFee) >= 0 {
 		thanSubPool |= EnoughFeeCapBlock
+	}
+	if mt.precedesLocal {
+		subPool |= IsLocal
+	}
+	if than.precedesLocal {
+		thanSubPool |= IsLocal
 	}
 	if subPool != thanSubPool {
 		return subPool < thanSubPool

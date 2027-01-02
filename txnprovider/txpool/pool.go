@@ -3179,6 +3179,16 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 		p.discardLocked(mt, toDelReasons[i])
 	}
 
+	precedesLocal := false
+	p.all.descendBelow(senderID, nil, func(mt *metaTxn) bool {
+		if mt.precedesLocal != precedesLocal {
+			mt.precedesLocal = precedesLocal
+			p.updateInSubPool(mt)
+		}
+		precedesLocal = precedesLocal || mt.subPool&IsLocal != 0
+		return true
+	})
+
 	p.logger.Trace("[txpool] onSenderStateChange", "sender", senderID, "count", p.all.count(senderID), "pending", p.pending.Len(), "baseFee", p.baseFee.Len(), "queued", p.queued.Len())
 }
 
