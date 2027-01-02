@@ -309,11 +309,7 @@ func leak(pass *analysis.Pass, o *open, start *cfg.Block, from int, body *ast.Bl
 // valueWhenOpen evaluates cond for an open resource: the owner is not nil, and err is nil while errOfOpen holds.
 // known is false when that does not decide cond.
 func valueWhenOpen(pass *analysis.Pass, cond ast.Expr, o *open, errOfOpen bool) (value, known bool) {
-	isVar := func(e ast.Expr, v *types.Var) bool {
-		id, ok := ast.Unparen(e).(*ast.Ident)
-		return ok && pass.TypesInfo.ObjectOf(id) == v
-	}
-	isErr := func(e ast.Expr) bool { return errOfOpen && isVar(e, o.err) }
+	isErr := func(e ast.Expr) bool { return errOfOpen && rootVar(pass, e) == o.err }
 	switch c := ast.Unparen(cond).(type) {
 	case *ast.UnaryExpr:
 		if c.Op == token.NOT {
@@ -331,7 +327,7 @@ func valueWhenOpen(pass *analysis.Pass, cond ast.Expr, o *open, errOfOpen bool) 
 			}
 			return !decisive, xKnown && yKnown
 		case token.EQL, token.NEQ:
-			if isVar(c.X, o.owner) && isNil(c.Y) {
+			if rootVar(pass, c.X) == o.owner && isNil(c.Y) {
 				return c.Op == token.NEQ, true
 			}
 			if isErr(c.X) {
@@ -386,7 +382,11 @@ func deferredBefore(pass *analysis.Pass, o *open, holders map[*types.Var]bool, b
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
 		if d, ok := n.(*ast.DeferStmt); ok && d.Pos() < o.stmt.Pos() {
-			found = found || mentions(pass, d, holders)
+			ast.Inspect(d, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				found = found || ok && closes(pass, call, o, holders)
+				return !found
+			})
 		}
 		return !found
 	})
@@ -406,7 +406,7 @@ func handsOver(pass *analysis.Pass, n ast.Node, o *open, holders map[*types.Var]
 			found = found || mentions(pass, n, holders)
 			return false
 		case *ast.CallExpr:
-			if releases.MatchString(calleeName(n)) && (mentions(pass, n, holders) || closesInput(pass, n, o)) {
+			if closes(pass, n, o, holders) {
 				found = true
 			}
 			if id, ok := n.Fun.(*ast.Ident); ok {
@@ -432,9 +432,15 @@ func handsOver(pass *analysis.Pass, n ast.Node, o *open, holders map[*types.Var]
 	return found
 }
 
-// closesInput reports whether n closes the receiver or an argument of the open call: agg.Close() after db := New(agg).
-func closesInput(pass *analysis.Pass, n *ast.CallExpr, o *open) bool {
-	sel, ok := ast.Unparen(n.Fun).(*ast.SelectorExpr)
+// closes reports whether call closes a holder, or what the open call took: agg.Close() after db := New(agg).
+func closes(pass *analysis.Pass, call *ast.CallExpr, o *open, holders map[*types.Var]bool) bool {
+	if !releases.MatchString(calleeName(call)) {
+		return false
+	}
+	if mentions(pass, call, holders) {
+		return true
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
 	if !ok {
 		return false
 	}

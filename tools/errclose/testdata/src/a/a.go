@@ -264,3 +264,41 @@ func OpensInOneState(n int) (*DB, error) {
 		return nil, errBusy
 	}
 }
+
+func ClosesWrappedInDefer() (_ *Service, err error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			db.Close()
+		}
+	}()
+	s, err := wrapDB(db)
+	if err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func ClosesOptionalField(open bool) (*Service, error) {
+	s := &Service{}
+	var err error
+	if open {
+		s.db, err = OpenDB()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if s.extra, err = OpenDB(); err != nil {
+		if s.db != nil {
+			s.db.Close()
+		}
+		return nil, err
+	}
+	return s, nil
+}
