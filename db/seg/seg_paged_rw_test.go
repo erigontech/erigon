@@ -148,18 +148,118 @@ func newStuckPagedWriter(t *testing.T, ctx context.Context, writeErr error, page
 }
 
 func TestPagedWriterAddReturnsWriteError(t *testing.T) {
+	for range 50 {
+		synctest.Test(t, func(t *testing.T) {
+			errWrite := errors.New("no space left on device")
+			w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 1)
+			close(parent.release)
+			synctest.Wait()
+
+			require.NoError(t, w.Add([]byte("k"), []byte("v")))
+			require.ErrorIs(t, w.Add([]byte("k"), []byte("v")), errWrite)
+		})
+	}
+}
+
+// failWriteDuringSend makes the parent write fail while Add evaluates its send,
+// then hides the cancellation from the select, so the send always wins.
+type failWriteDuringSend struct {
+	context.Context
+	release chan struct{}
+}
+
+func (c failWriteDuringSend) Done() <-chan struct{} {
+	close(c.release)
+	<-c.Context.Done()
+	return nil
+}
+
+func TestPagedWriterAddReturnsWriteErrorDuringSend(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		errWrite := errors.New("no space left on device")
 		w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 1)
-		close(parent.release)
 		synctest.Wait()
 
-		var err error
-		for i := 0; err == nil && i < 100; i++ {
-			err = w.Add([]byte("k"), []byte("v"))
-		}
-		require.ErrorIs(t, err, errWrite)
+		require.NoError(t, w.Add([]byte("k"), []byte("v")))
+		w.egCtx = failWriteDuringSend{w.egCtx, parent.release}
+		require.ErrorIs(t, w.Add([]byte("k"), []byte("v")), errWrite)
 	})
+}
+
+func TestPagedWriterCancelWaitsForWrite(t *testing.T) {
+	add := func(w *PagedWriter) error { return w.Add([]byte("k"), []byte("v")) }
+	for _, tc := range []struct {
+		name        string
+		partialPage bool
+		call        func(*PagedWriter) error
+	}{
+		{"add", true, add},
+		{"flush partial page", true, (*PagedWriter).Flush},
+		{"flush empty page", false, (*PagedWriter).Flush},
+	} {
+		for _, cancelBefore := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/cancel before=%t", tc.name, cancelBefore), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancelCause(t.Context())
+					defer cancel(nil)
+					w, parent := newStuckPagedWriter(t, ctx, nil, 1)
+					synctest.Wait()
+					for range (cap(w.workCh) + w.numWorkers + cap(w.resultCh)) * w.pageSize {
+						require.NoError(t, add(w))
+					}
+					if tc.partialPage {
+						require.NoError(t, add(w))
+					}
+					synctest.Wait()
+
+					errStop := errors.New("stop compression")
+					if cancelBefore {
+						cancel(errStop)
+						synctest.Wait()
+					}
+					done := make(chan error, 1)
+					go func() { done <- tc.call(w) }()
+					synctest.Wait()
+					cancel(errStop)
+					synctest.Wait()
+					assert.Empty(t, done, "returned while a write to the parent is running")
+
+					close(parent.release)
+					require.ErrorIs(t, <-done, errStop)
+
+					require.ErrorIs(t, errors.Join(add(w), add(w)), errStop)
+					require.ErrorIs(t, w.Flush(), errStop)
+					w.Close()
+					require.True(t, parent.closed)
+				})
+			})
+		}
+	}
+}
+
+func TestPagedWriterFlushFailsAfterCancelledAdd(t *testing.T) {
+	for range 1000 {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			w := NewPagedWriter(ctx, &multyBytesWriter{pageSize: 2}, true, 2)
+			go cancel()
+			var err error
+			for err == nil {
+				err = w.Add([]byte("k"), []byte("v"))
+			}
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorIs(t, w.Flush(), context.Canceled)
+		})
+	}
+}
+
+func TestPagedWriterAddFailsAfterFlush(t *testing.T) {
+	w := NewPagedWriter(t.Context(), &multyBytesWriter{pageSize: 2}, true, 2)
+	defer w.Close()
+	require.NoError(t, w.Flush())
+	require.NoError(t, w.Add([]byte("k"), []byte("v")))
+	require.ErrorIs(t, w.Add([]byte("k"), []byte("v")), context.Canceled)
+	require.ErrorIs(t, w.Flush(), context.Canceled)
 }
 
 func TestPagedWriterReturnsWriteErrorAfterWorkersEnd(t *testing.T) {
