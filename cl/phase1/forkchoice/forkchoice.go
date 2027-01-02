@@ -1277,8 +1277,7 @@ func (f *ForkChoiceStore) nodeInvalid(root common.Hash, slot uint64) bool {
 		return true
 	}
 	// The parent block can be pruned, so its header does not lead to its verdict anymore.
-	parentHash := block.Block.Body.ExecutionPayload.ParentHash
-	return parentHash != (common.Hash{}) && f.executionHashMarkedInvalid(parentHash)
+	return f.executionHashMarkedInvalid(block.Block.Body.ExecutionPayload.ParentHash)
 }
 
 func (f *ForkChoiceStore) Synced() bool {
