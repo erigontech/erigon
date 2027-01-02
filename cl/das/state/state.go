@@ -26,6 +26,9 @@ type PeerDasState struct {
 	// earliestAvailableSlot is the floor of stored columns; GetEarliestAvailableSlot also
 	// applies custodyRaiseSlot.
 	earliestAvailableSlot atomic.Uint64
+	// prunedFloor is the floor set by pruning only. It gates local reads, unlike the
+	// advertised earliestAvailableSlot, which is also initialized at startup.
+	prunedFloor atomic.Uint64
 	// custodyRaiseSlot is the first slot custodied with the current custody columns; older
 	// slots lack the columns of the groups that the last raise added.
 	custodyRaiseSlot atomic.Uint64
@@ -50,6 +53,21 @@ func (s *PeerDasState) GetEarliestAvailableSlot() uint64 {
 
 func (s *PeerDasState) SetEarliestAvailableSlot(slot uint64) {
 	s.earliestAvailableSlot.Store(slot)
+}
+
+func (s *PeerDasState) GetLocalReadFloor() uint64 {
+	return max(s.prunedFloor.Load(), s.custodyRaiseSlot.Load())
+}
+
+func (s *PeerDasState) SetLocalReadFloor(slot uint64) {
+	s.prunedFloor.Store(slot)
+}
+
+// AdvancePruneFloor stops offering expired slots before a bucket disappears.
+// The single pruning worker reconciles both values after the exact scan.
+func (s *PeerDasState) AdvancePruneFloor(slot uint64) {
+	s.prunedFloor.Store(max(slot, s.prunedFloor.Load()))
+	s.earliestAvailableSlot.Store(max(slot, s.earliestAvailableSlot.Load()))
 }
 
 func (s *PeerDasState) GetRealCgc() uint64 {

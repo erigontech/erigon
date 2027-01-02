@@ -18,6 +18,7 @@ package machine_test
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/big"
 	"testing"
@@ -142,6 +143,8 @@ func (blockSignatureProcessor) ProcessPayloadAttestation(abstract.BeaconState, *
 
 func (blockSignatureProcessor) FullValidate() bool { return false }
 
+func (blockSignatureProcessor) CheckSignatures(check func() error) error { return check() }
+
 func (validatingBlockSignatureProcessor) FullValidate() bool { return true }
 
 func (payloadAttestationSlotProcessor) ProcessPayloadAttestation(s abstract.BeaconState, attestation *cltypes.PayloadAttestation) error {
@@ -160,6 +163,17 @@ func TestProcessBlockBatchRejectsInvalidPayloadAttestationSignature(t *testing.T
 	err := machine.ProcessBlock(blockSignatureProcessor{}, s, block)
 	require.EqualError(t, err, "block signature validation failed")
 	require.NotErrorIs(t, err, machine.ErrInvalidExecutionPayloadBid)
+}
+
+func TestProcessBlockBatchSkipsSignaturesWithoutFullValidation(t *testing.T) {
+	s, _, block := blockSignatureFixture(t, 4)
+	block.Body.PayloadAttestations.Get(0).Signature = common.Bytes96(bls.InfiniteSignature)
+	require.NoError(t, machine.ProcessBlockWithSignatureValidation(blockSignatureProcessor{}, s, block, false))
+
+	s, _, block = blockSignatureFixture(t, 4)
+	block.Body.PayloadAttestations.Get(0).Signature = common.Bytes96(bls.InfiniteSignature)
+	err := machine.ProcessBlockWithSignatureValidation(blockSignatureProcessor{}, s, block, true)
+	require.Error(t, err)
 }
 
 func TestProcessBlockBatchRejectsInvalidExecutionPayloadBidSignature(t *testing.T) {
@@ -315,7 +329,9 @@ func TestProcessBlockPreservesGloasBatchErrorAfterValidBid(t *testing.T) {
 	block.Body.PayloadAttestations = newPayloadAttestationList(s)
 	proposer, err := s.ValidatorForValidatorIndex(0)
 	require.NoError(t, err)
-	clear(proposer.PublicKeyBytes())
+	invalidProposer := proposer.Clone()
+	invalidProposer.SetPublicKey([48]byte{})
+	s.SetValidatorAtIndex(0, invalidProposer)
 
 	err = machine.ProcessBlock(validatingBlockSignatureProcessor{}, s, block)
 	require.ErrorIs(t, err, bls.ErrDeserializePublicKey)
@@ -446,9 +462,11 @@ func setComplementaryValidatorKeys(t testing.TB, s *state.CachingBeaconState) []
 	require.NoError(t, err)
 	keys := []*bls.PrivateKey{first, second}
 	for i, key := range keys {
-		validator, err := s.ValidatorForValidatorIndex(i)
+		view, err := s.ValidatorForValidatorIndex(i)
 		require.NoError(t, err)
-		copy(validator.PublicKeyBytes(), bls.CompressPublicKey(key.PublicKey()))
+		validator := view.Clone()
+		validator.SetPublicKey([48]byte(bls.CompressPublicKey(key.PublicKey())))
+		s.SetValidatorAtIndex(i, validator)
 	}
 	return keys
 }
@@ -484,6 +502,9 @@ func signPayloadAttestation(t testing.TB, s *state.CachingBeaconState, attestati
 		signatures[i] = key.Sign(signingRoot[:]).Bytes()
 	}
 	aggregate, err := bls.AggregateSignatures(signatures)
+	if errors.Is(err, bls.ErrInfiniteAggregate) {
+		aggregate, err = bls.InfiniteSignature[:], nil
+	}
 	require.NoError(t, err)
 	copy(attestation.Signature[:], aggregate)
 }

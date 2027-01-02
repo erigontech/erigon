@@ -18,11 +18,13 @@ package forkchoice
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/utils/threading"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -39,16 +41,22 @@ func (f *ForkChoiceStore) OnAttestation(
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.onAttestationLocked(attestation, fromBlock, nil, common.Hash{})
+	return f.onAttestationLocked(attestation, fromBlock, nil)
 }
 
-// onAttestationLocked reads the committees from blockState, the post-state of the block at blockRoot, when it
-// has the target's shuffling.
+// blockAttestationSource supplies prepared indices from an importing block's post-state.
+type blockAttestationSource struct {
+	state            *state.CachingBeaconState
+	root             common.Hash
+	attestingIndices preparedAttestingIndices
+}
+
+// onAttestationLocked validates the attestation and updates latest messages. It takes indices from source when the
+// attestation is from the block and source's post-state has the target's shuffling.
 func (f *ForkChoiceStore) onAttestationLocked(
 	attestation *solid.Attestation,
 	fromBlock bool,
-	blockState *state.CachingBeaconState,
-	blockRoot common.Hash,
+	source *blockAttestationSource,
 ) error {
 	f.headHash = common.Hash{} // reset current head hash to force recomputation on next GetHead
 	f.headPayloadStatus = cltypes.PayloadStatusPending
@@ -72,9 +80,9 @@ func (f *ForkChoiceStore) onAttestationLocked(
 	target := data.Target
 
 	useCheckpointState := f.syncedDataManager.Syncing()
-	if blockState != nil && f.HeadStateHasTargetShuffling(blockState, blockRoot, target) {
+	if source != nil && fromBlock && f.HeadStateHasTargetShuffling(source.state, source.root, target) {
 		useCheckpointState = false
-		attestationIndicies, err = f.verifyAttestationWithState(blockState, attestation, fromBlock)
+		attestationIndicies, err = source.attestingIndices.indices, source.attestingIndices.err
 	} else if !useCheckpointState {
 		if err := f.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 			if !f.HeadStateHasTargetShuffling(headState, headRoot, target) {
@@ -112,6 +120,9 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 		return false
 	}
 	dependentSlot := computeShufflingDependentSlot(target.Epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+	// The anchor is the oldest block in the graph and all others descend from it, so they share every dependent block
+	// before it.
+	dependentSlot = max(dependentSlot, f.forkGraph.AnchorSlot())
 	targetDependentRoot := f.Ancestor(target.Root, dependentSlot).Root
 	if targetDependentRoot == (common.Hash{}) {
 		return false
@@ -119,17 +130,41 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 	return targetDependentRoot == f.Ancestor(headRoot, dependentSlot).Root
 }
 
+// ErrTargetCheckpointUnavailable marks a target checkpoint this store refuses to serve right now:
+// past the stall horizon, absent from the fork graph, off the finalized chain, or over the build limit.
+// Endpoints answer it with 503; every other target-state error is a failed build and stays a 500.
+var ErrTargetCheckpointUnavailable = errors.New("target checkpoint is unavailable")
+
+func targetCheckpointUnavailable(reason string) error {
+	return fmt.Errorf("%w: %s", ErrTargetCheckpointUnavailable, reason)
+}
+
+// TargetCommitteeView returns the committee at a committee index for a slot and the committees per
+// slot. It serves one resolved target checkpoint state and never touches the store, so one view
+// covers a whole committee walk while the store may evict its cache.
+type TargetCommitteeView func(slot, committeeIndex uint64) ([]uint32, uint64)
+
+// ResolveTargetCommittees resolves target once and returns the committees it holds.
+// claimBuild is called only by the caller that starts an uncached build, and a false result refuses the build.
+func (f *ForkChoiceStore) ResolveTargetCommittees(target solid.Checkpoint, claimBuild func() bool) (TargetCommitteeView, error) {
+	targetState, err := f.targetCheckpointState(target, claimBuild)
+	if err != nil {
+		return nil, err
+	}
+	if targetState == nil {
+		return nil, errors.New("target state does not exist")
+	}
+	return targetState.beaconCommittee, nil
+}
+
 // TargetBeaconCommittee returns a committee from the target checkpoint state.
 // claimBuild is called only by the caller that starts an uncached build, and a false result refuses the build.
-func (f *ForkChoiceStore) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error) {
-	targetState, err := f.targetCheckpointState(target, slot, claimBuild)
+func (f *ForkChoiceStore) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
+	view, err := f.ResolveTargetCommittees(target, claimBuild)
 	if err != nil {
 		return nil, 0, err
 	}
-	if targetState == nil {
-		return nil, 0, errors.New("target state does not exist")
-	}
-	committee, committeesPerSlot := targetState.beaconCommittee(slot, committeeIndex)
+	committee, committeesPerSlot := view(slot, committeeIndex)
 	return committee, committeesPerSlot, nil
 }
 
@@ -139,9 +174,37 @@ type targetStateBuild struct {
 	err   error
 }
 
-func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, slot uint64, claimBuild func() bool) (*checkpointState, error) {
+// CachedTargetCommittees returns the committees of target, or nil if they need a build first. It fails for a target that
+// this store never builds, but does not check the build limit.
+func (f *ForkChoiceStore) CachedTargetCommittees(target solid.Checkpoint) (TargetCommitteeView, error) {
+	cached, err := f.cachedTargetCheckpointState(target)
+	if cached == nil {
+		return nil, err
+	}
+	return cached.beaconCommittee, nil
+}
+
+func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {
+	header, ok := f.forkGraph.GetHeader(target.Root)
+	if !ok {
+		return nil, targetCheckpointUnavailable("target checkpoint block does not exist")
+	}
+	if target.Epoch > StallHorizonEpoch(header.Slot/f.beaconCfg.SlotsPerEpoch) {
+		return nil, targetCheckpointUnavailable("target checkpoint block is too old")
+	}
+	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
+		f.Ancestor(target.Root, f.computeStartSlotAtEpoch(finalized.Epoch)).Root != finalized.Root {
+		return nil, targetCheckpointUnavailable("target checkpoint does not descend from finalized checkpoint")
+	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
+	}
+	return nil, nil
+}
+
+func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+	if cached, err := f.cachedTargetCheckpointState(target); cached != nil || err != nil {
+		return cached, err
 	}
 	f.targetStateBuildsMu.Lock()
 	if build, ok := f.targetStateBuilds[target]; ok {
@@ -155,11 +218,11 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, slot ui
 	}
 	if len(f.targetStateBuilds) >= maxConcurrentTargetCommitteeBuilds {
 		f.targetStateBuildsMu.Unlock()
-		return nil, errors.New("too many target committee builds")
+		return nil, targetCheckpointUnavailable("too many target committee builds")
 	}
 	if claimBuild != nil && !claimBuild() {
 		f.targetStateBuildsMu.Unlock()
-		return nil, errors.New("target state build already claimed")
+		return nil, targetCheckpointUnavailable("target state build already claimed")
 	}
 	if f.targetStateBuilds == nil {
 		f.targetStateBuilds = make(map[solid.Checkpoint]*targetStateBuild)
@@ -174,23 +237,11 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, slot ui
 		f.targetStateBuildsMu.Unlock()
 		close(build.done)
 	}()
-	build.state, build.err = f.buildTargetCheckpointState(target, slot)
+	// Finality can advance during the claim.
+	if _, build.err = f.cachedTargetCheckpointState(target); build.err == nil {
+		build.state, build.err = f.getCheckpointState(target)
+	}
 	return build.state, build.err
-}
-
-func (f *ForkChoiceStore) buildTargetCheckpointState(target solid.Checkpoint, slot uint64) (*checkpointState, error) {
-	header, ok := f.forkGraph.GetHeader(target.Root)
-	if !ok {
-		return nil, errors.New("target checkpoint block does not exist")
-	}
-	if header.Slot+maxTargetCheckpointBlockAge*f.beaconCfg.SlotsPerEpoch < slot {
-		return nil, errors.New("target checkpoint block is too old")
-	}
-	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
-		f.Ancestor(target.Root, finalized.Epoch*f.beaconCfg.SlotsPerEpoch).Root != finalized.Root {
-		return nil, errors.New("target checkpoint does not descend from finalized checkpoint")
-	}
-	return f.getCheckpointState(target)
 }
 
 func (f *ForkChoiceStore) ProcessAttestingIndicies(
@@ -199,6 +250,9 @@ func (f *ForkChoiceStore) ProcessAttestingIndicies(
 ) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.fastConfirmation != nil && attestation.Data.Slot < f.Slot() && f.validateTargetEpochAgainstCurrentTime(attestation) != nil {
+		return
+	}
 	f.updateLatestMessages(attestation, attestionIndicies)
 }
 
@@ -274,13 +328,11 @@ func (f *ForkChoiceStore) getLatestMessage(validatorIndex uint64) (LatestMessage
 }
 
 func (f *ForkChoiceStore) isUnequivocating(validatorIndex uint64) bool {
-	// f.equivocatingIndicies is a bitlist
-	index := validatorIndex / 8
-	if index >= uint64(len(f.equivocatingIndicies)) {
-		return false
-	}
-	subIndex := validatorIndex % 8
-	return f.equivocatingIndicies[index]&(1<<subIndex) != 0
+	return isBitSet(f.equivocatingIndicies, validatorIndex)
+}
+
+func isBitSet(bitset []byte, i uint64) bool {
+	return i/8 < uint64(len(bitset)) && bitset[i/8]&(1<<(i%8)) != 0
 }
 
 func (f *ForkChoiceStore) setUnequivocating(validatorIndex uint64) {
@@ -305,74 +357,117 @@ func (f *ForkChoiceStore) setUnequivocating(validatorIndex uint64) {
 	}
 	subIndex := int(validatorIndex) % 8
 	f.equivocatingIndicies[index] |= 1 << uint(subIndex)
+	f.hasEquivocator = true
 	f.gloasWeightTree.update(validatorIndex)
 	f.voteTally.update(f, validatorIndex)
 }
 
-func (f *ForkChoiceStore) updateLatestMessages(
-	attestation *solid.Attestation,
-	indicies []uint64,
-) {
-	if f.trackGloasWeights() {
+func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, indices []uint64) {
+	data := attestation.Data
+	message := LatestMessage{Epoch: data.Target.Epoch, Slot: data.Slot, Root: data.BeaconBlockRoot, PayloadPresent: data.CommitteeIndex == 1}
+	if data.Slot >= f.slotStartsRunThrough {
+		f.queueVotes(message, indices)
+		return
+	}
+	gloas := f.prepareVoteUpdate(f.slotStartsRunThrough)
+	// The filter only pays off when ParallelChunks can split the work.
+	var newer []bool
+	if len(indices) >= 2*threading.MinItemsPerChunk {
+		newer = f.findNewerVotes(message, indices, gloas)
+	}
+	for i, index := range indices {
+		if len(newer) == 0 || newer[i] {
+			f.applyLatestMessage(index, message, gloas)
+		}
+	}
+}
+
+// findNewerVotes reports, for each index, whether message would replace its latest vote. Most votes of a block
+// are already known from gossip, so this read-only filter runs in parallel. The caller must hold f.mu.
+func (f *ForkChoiceStore) findNewerVotes(message LatestMessage, indices []uint64, gloas bool) []bool {
+	newer := make([]bool, len(indices))
+	f.latestMessages.mu.RLock()
+	defer f.latestMessages.mu.RUnlock()
+	threading.ParallelChunks(len(indices), func(from, to int) {
+		for i := from; i < to; i++ {
+			if f.isUnequivocating(indices[i]) {
+				continue
+			}
+			previous, has := f.latestMessages.getRLocked(int(indices[i]))
+			newer[i] = isNewerVote(message, previous, has, gloas)
+		}
+	})
+	return newer
+}
+
+func isNewerVote(message, previous LatestMessage, has, gloas bool) bool {
+	if !has {
+		return true
+	}
+	if gloas {
+		return message.Slot > previous.Slot
+	}
+	return message.Epoch > previous.Epoch
+}
+
+func (f *ForkChoiceStore) queueVotes(message LatestMessage, indices []uint64) {
+	if f.pendingVotes == nil {
+		f.pendingVotes = make(map[uint64]map[uint64]LatestMessage)
+	}
+	pending := f.pendingVotes[message.Slot]
+	if pending == nil {
+		pending, f.drainedVotes = f.drainedVotes, nil
+		if pending == nil {
+			pending = make(map[uint64]LatestMessage)
+		}
+		f.pendingVotes[message.Slot] = pending
+	}
+	for _, index := range indices {
+		if _, exists := pending[index]; !exists {
+			pending[index] = message
+		}
+	}
+}
+
+func (f *ForkChoiceStore) applyPendingVotes(currentSlot uint64) {
+	slot := currentSlot - 1
+	pending, ok := f.pendingVotes[slot]
+	if !ok {
+		return
+	}
+	gloas := f.prepareVoteUpdate(currentSlot)
+	for index, message := range pending {
+		f.applyLatestMessage(index, message, gloas)
+	}
+	delete(f.pendingVotes, slot)
+	clear(pending)
+	f.drainedVotes = pending
+}
+
+func (f *ForkChoiceStore) prepareVoteUpdate(slot uint64) bool {
+	gloas := f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(slot)) >= clparams.GloasVersion
+	if gloas {
 		f.voteTally = voteTally{}
-		f.updateLatestMessagesGloas(attestation, indicies)
+	}
+	return gloas
+}
+
+func (f *ForkChoiceStore) applyLatestMessage(index uint64, message LatestMessage, gloas bool) {
+	if f.isUnequivocating(index) {
+		return
+	}
+	previous, has := f.getLatestMessage(index)
+	if !isNewerVote(message, previous, has, gloas) {
+		return
+	}
+	if gloas {
+		message.Epoch = 0
 	} else {
-		f.updateLatestMessagesPreGloas(attestation, indicies)
+		message.PayloadPresent = false
 	}
-}
-
-func (f *ForkChoiceStore) updateLatestMessagesPreGloas(
-	attestation *solid.Attestation,
-	indicies []uint64,
-) {
-	slot := attestation.Data.Slot
-	beaconBlockRoot := attestation.Data.BeaconBlockRoot
-	target := attestation.Data.Target
-
-	for _, index := range indicies {
-		if f.isUnequivocating(index) {
-			continue
-		}
-		validatorMessage, has := f.getLatestMessage(index)
-		if !has || target.Epoch > validatorMessage.Epoch {
-			f.setLatestMessage(index, LatestMessage{
-				Epoch: target.Epoch,
-				Root:  beaconBlockRoot,
-				Slot:  slot, // Set slot for GLOAS compatibility at fork boundary
-			})
-		}
-	}
-}
-
-// updateLatestMessagesGloas updates latest messages using slot-based comparison
-// and tracks payload_present from the attestation index.
-// [New in Gloas:EIP7732]
-func (f *ForkChoiceStore) updateLatestMessagesGloas(
-	attestation *solid.Attestation,
-	indicies []uint64,
-) {
-	slot := attestation.Data.Slot
-	beaconBlockRoot := attestation.Data.BeaconBlockRoot
-	payloadPresent := attestation.Data.CommitteeIndex == 1
-	updated := false
-
-	for _, index := range indicies {
-		if f.isUnequivocating(index) {
-			continue
-		}
-		validatorMessage, has := f.getLatestMessage(index)
-		if !has || slot > validatorMessage.Slot {
-			f.setLatestMessage(index, LatestMessage{
-				Slot:           slot,
-				Root:           beaconBlockRoot,
-				PayloadPresent: payloadPresent,
-			})
-			updated = true
-		}
-	}
-	if updated {
-		f.headHash = common.Hash{}
-		f.headPayloadStatus = cltypes.PayloadStatusPending
+	f.setLatestMessage(index, message)
+	if gloas || f.fastConfirmation != nil {
+		f.invalidateCachedHead()
 	}
 }
 

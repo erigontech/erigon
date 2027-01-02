@@ -52,6 +52,8 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 )
 
 func CheckCommitmentRoot(ctx context.Context, db kv.TemporalRoDB, br dbservices.FullBlockReader, failFast bool, logger log.Logger) error {
@@ -74,6 +76,9 @@ func CheckCommitmentRoot(ctx context.Context, db kv.TemporalRoDB, br dbservices.
 		}
 	}
 	logger.Info("[integrity] CommitmentRoot files discovered", "total", len(allFiles), "kvFiles", len(files), "onlyCheckLastFile", onlyCheckLastFile, "onlyRecomputeLastFile", onlyRecomputeLastFile)
+	if err := aggTx.AssertFilesGap(); err != nil {
+		return fmt.Errorf("%w: CommitmentRoot: %w", ErrIntegrity, err)
+	}
 	if len(files) == 0 {
 		logger.Warn("[integrity] CommitmentRoot: no commitment .kv files found, nothing to check")
 		return nil
@@ -147,7 +152,7 @@ func checkCommitmentRootViaFileData(ctx context.Context, tx kv.TemporalTx, br db
 	startTxNum := f.StartRootNum()
 	endTxNum := f.EndRootNum()
 	maxTxNum := endTxNum - 1
-	v, ok, start, end, err := tx.Debug().GetLatestFromFiles(kv.CommitmentDomain, commitmentdb.KeyCommitmentState, maxTxNum)
+	stateKey, v, ok, start, end, err := latestCommitmentStateFromFiles(tx, maxTxNum)
 	if err != nil {
 		return info, err
 	}
@@ -160,7 +165,7 @@ func checkCommitmentRootViaFileData(ctx context.Context, tx kv.TemporalTx, br db
 	if end != endTxNum {
 		return info, fmt.Errorf("%w: commitment root not found with same endTxNum: %d != %d", ErrIntegrity, end, endTxNum)
 	}
-	rootHashBytes, blockNum, txNum, err := commitment.HexTrieExtractStateRoot(v)
+	rootHashBytes, blockNum, txNum, err := extractCommitmentStateRoot(stateKey, v)
 	if err != nil {
 		return info, fmt.Errorf("%w: commitment root could not be extracted: %w", ErrIntegrity, err)
 	}
@@ -210,9 +215,32 @@ func checkCommitmentRootViaFileData(ctx context.Context, tx kv.TemporalTx, br db
 	return info, nil
 }
 
-func checkCommitmentRootViaSd(ctx context.Context, tx kv.TemporalTx, f state.VisibleFile, info commitmentRootInfo, logger log.Logger) (*execctx.SharedDomains, error) {
+func latestCommitmentStateFromFiles(tx kv.TemporalTx, maxTxNum uint64) (stateKey, value []byte, found bool, startTxNum, endTxNum uint64, err error) {
+	for _, key := range commitment.CommitmentStateKeys {
+		value, found, startTxNum, endTxNum, err = tx.Debug().GetLatestFromFiles(kv.CommitmentDomain, key, maxTxNum)
+		if err != nil || found {
+			return key, value, found, startTxNum, endTxNum, err
+		}
+	}
+	return nil, nil, false, 0, 0, nil
+}
+
+func extractCommitmentStateRoot(stateKey, value []byte) ([]byte, uint64, uint64, error) {
+	if bytes.Equal(stateKey, commitment.KeyCommitmentV3State) {
+		blockNum, txNum, root, err := commitment.DecodeCommitmentV3State(value)
+		return root, blockNum, txNum, err
+	}
+	return v2.HexTrieExtractStateRoot(value)
+}
+
+func checkCommitmentRootViaSd(ctx context.Context, tx kv.TemporalTx, f state.VisibleFile, info commitmentRootInfo, logger log.Logger) (_ *execctx.SharedDomains, err error) {
 	maxTxNum := f.EndRootNum() - 1
 	sd, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithSequentialCommitment())
+	defer func() {
+		if err != nil && sd != nil {
+			sd.Close()
+		}
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -277,6 +305,9 @@ func checkCommitmentRootViaRecompute(ctx context.Context, tx kv.TemporalTx, sd *
 }
 
 func CheckCommitmentKvi(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, cache *IntegrityCache, failFast bool, logger log.Logger) error {
+	if err := skipCommitmentV3Records("CommitmentKvi"); err != nil {
+		return err
+	}
 	tx, err := db.BeginTemporalRo(ctx)
 	if err != nil {
 		return err
@@ -286,6 +317,9 @@ func CheckCommitmentKvi(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, 
 }
 
 func CheckCommitmentKvDeref(ctx context.Context, db kv.TemporalRoDB, cache *IntegrityCache, failFast bool, logger log.Logger) error {
+	if err := skipCommitmentV3Records("CommitmentKvDeref"); err != nil {
+		return err
+	}
 	start := time.Now()
 	tx, err := db.BeginTemporalRo(ctx)
 	if err != nil {
@@ -415,8 +449,8 @@ func checkDerefBranch(
 	fileName string,
 	trace bool,
 	logger log.Logger,
-) (dc derefCounts, newBranchData commitment.BranchData, retErr error) {
-	branchData := commitment.BranchData(branchValue)
+) (dc derefCounts, newBranchData branch.BranchData, retErr error) {
+	branchData := branch.BranchData(branchValue)
 	var integrityErr error
 
 	newBranchData, _ = branchData.ReplacePlainKeys(newBranchValueBuf[:0], func(key []byte, isStorage bool) ([]byte, error) {
@@ -510,7 +544,7 @@ func checkDerefBranch(
 		}
 		return plainKey, nil
 	})
-	if err := newBranchData.Validate(branchKey); err != nil {
+	if err := v2.ValidateBranchData(newBranchData, branchKey); err != nil {
 		err = fmt.Errorf("branch data validation failure for branch key %x in %s: %w", branchKey, fileName, err)
 		logger.Warn(err.Error())
 		integrityErr = fmt.Errorf("%w: %w", ErrIntegrity, err)
@@ -570,7 +604,7 @@ func computeCommitmentFileScan(file state.VisibleFile) commitmentFileScan {
 			continue
 		}
 		counts.branchKeys++
-		plainAccounts, plainStorages, shortened, err := commitment.BranchData(v).CountPlainKeys()
+		plainAccounts, plainStorages, shortened, err := branch.BranchData(v).CountPlainKeys()
 		if err != nil || shortened > 0 {
 			return commitmentFileScan{referenced: true}
 		}
@@ -827,6 +861,9 @@ func deriveDecompForOtherDomain(baseFile string, oldDomain, newDomain kv.Domain)
 }
 
 func CheckCommitmentHistVal(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, br dbservices.FullBlockReader, failFast bool, logger log.Logger) error {
+	if err := skipCommitmentV3Records("CommitmentHistVal"); err != nil {
+		return err
+	}
 	start := time.Now()
 	tx, err := db.BeginTemporalRo(ctx)
 	if err != nil {
@@ -971,7 +1008,7 @@ func checkCommitmentHistValBucket(ctx context.Context, tx kv.TemporalTx, br dbse
 			return 0, err
 		}
 		if bytes.Equal(k, commitmentdb.KeyCommitmentState) {
-			rootHashBytes, blockNum, txNum, err := commitment.HexTrieExtractStateRoot(v)
+			rootHashBytes, blockNum, txNum, err := v2.HexTrieExtractStateRoot(v)
 			if err != nil {
 				return 0, fmt.Errorf("issue extracting state root value in %s for [%d,%d) tx nums: %w", fileName, bucketStart, bucketEnd, err)
 			}
@@ -1005,8 +1042,8 @@ func checkCommitmentHistValBucket(ctx context.Context, tx kv.TemporalTx, br dbse
 				integrityErr = fmt.Errorf("%w: %w", ErrIntegrity, err)
 			}
 		} else {
-			branchData := commitment.BranchData(v)
-			err = branchData.Validate(k)
+			branchData := branch.BranchData(v)
+			err = v2.ValidateBranchData(branchData, k)
 			if err != nil {
 				err = fmt.Errorf("branch data validation failure for branch key %x in %s: %w", k, fileName, err)
 				if failFast {
@@ -1248,6 +1285,9 @@ func CheckCommitmentHistAtBlkRange(ctx context.Context, sc SamplerCfg, db kv.Tem
 }
 
 func CheckStateVerify(ctx context.Context, db kv.TemporalRoDB, failFast bool, fromStep uint64, logger log.Logger) error {
+	if err := skipCommitmentV3Records("StateVerify"); err != nil {
+		return err
+	}
 	start := time.Now()
 	tx, err := db.BeginTemporalRo(ctx)
 	if err != nil {
@@ -1392,7 +1432,7 @@ func checkStateCorrespondenceBase(ctx context.Context, file state.VisibleFile, f
 		}
 		branchKeys++
 
-		branchData := commitment.BranchData(branchValue)
+		branchData := branch.BranchData(branchValue)
 
 		if branchData.IsTombstone() {
 			continue // tombstones kept across merges, not corruption
@@ -1606,7 +1646,7 @@ func checkStateCorrespondenceReverse(ctx context.Context, file state.VisibleFile
 		}
 		branchKeys++
 
-		branchData := commitment.BranchData(branchValue)
+		branchData := branch.BranchData(branchValue)
 		if branchData.IsTombstone() {
 			continue
 		}
@@ -1693,9 +1733,9 @@ func checkStateCorrespondenceReverse(ctx context.Context, file state.VisibleFile
 
 	// Phase 2: Reverse check — merge-join domain .kv with ETL-sorted commitment refs.
 	// Collect previous file paths for no-op write detection.
-	var prevCommitmentPaths []string
-	for _, pf := range prevFiles {
-		prevCommitmentPaths = append(prevCommitmentPaths, pf.Fullpath())
+	prevCommitmentPaths := make([]string, len(prevFiles))
+	for i, pf := range prevFiles {
+		prevCommitmentPaths[i] = pf.Fullpath()
 	}
 	// Sort newest-first so we check the most recent previous file first.
 	slices.SortFunc(prevCommitmentPaths, func(a, b string) int {
@@ -1984,7 +2024,7 @@ func extractCommitmentRefsToCollectors(ctx context.Context, file state.VisibleFi
 			continue
 		}
 
-		branchData := commitment.BranchData(branchValue)
+		branchData := branch.BranchData(branchValue)
 		if !branchData.IsComplete() {
 			continue
 		}
@@ -2174,7 +2214,7 @@ func checkHashVerification(ctx context.Context, file state.VisibleFile, failFast
 				continue
 			}
 
-			branchData := commitment.BranchData(branchValue)
+			branchData := branch.BranchData(branchValue)
 			if !branchData.IsComplete() {
 				continue
 			}
@@ -2235,7 +2275,7 @@ func verifyHashItem(
 		valMapPool.Put(storageValues)
 	}()
 
-	branchData := commitment.BranchData(item.branchValue)
+	branchData := branch.BranchData(item.branchValue)
 	resolvedBranchData, err := branchData.ReplacePlainKeys(nil, func(key []byte, isStorage bool) ([]byte, error) {
 		if isStorage {
 			plainKey := key
@@ -2301,7 +2341,7 @@ func verifyHashItem(
 		return nil
 	}
 
-	err = commitment.VerifyBranchHashes(item.branchKey, resolvedBranchData, accountValues, storageValues)
+	err = v2.VerifyBranchHashes(item.branchKey, resolvedBranchData, accountValues, storageValues)
 	if err != nil {
 		hashMismatches.Add(1)
 		if failFast {
@@ -2369,7 +2409,9 @@ func touchHistoricalKeys(sd *execctx.SharedDomains, tx kv.TemporalTx, d kv.Domai
 			if visitor != nil {
 				visitor([]byte(k))
 			}
-			sd.GetCommitmentCtx().TouchKey(d, k, nil)
+			if err := sd.GetCommitmentCtx().TouchKeyFromState(tx, []byte(k)); err != nil {
+				return 0, err
+			}
 		}
 		return uint64(len(offsets)), nil
 	}
@@ -2379,6 +2421,8 @@ func touchHistoricalKeys(sd *execctx.SharedDomains, tx kv.TemporalTx, d kv.Domai
 	}
 	defer it.Close()
 	var touches uint64
+	var prev []byte
+	v3 := sd.GetCommitmentCtx().Trie().Variant() == commitment.VariantCommitmentV3
 	for it.HasNext() {
 		k, _, err := it.Next()
 		if err != nil {
@@ -2387,8 +2431,24 @@ func touchHistoricalKeys(sd *execctx.SharedDomains, tx kv.TemporalTx, d kv.Domai
 		if visitor != nil {
 			visitor(k)
 		}
-		sd.GetCommitmentCtx().TouchKey(d, string(k), nil)
+		if v3 {
+			if bytes.Equal(k, prev) {
+				touches++
+				continue
+			}
+			prev = append(prev[:0], k...)
+		}
+		if err := sd.GetCommitmentCtx().TouchKeyFromState(tx, k); err != nil {
+			return 0, err
+		}
 		touches++
 	}
 	return touches, nil
+}
+
+func skipCommitmentV3Records(check string) error {
+	if !statecfg.Schema.GetDomainCfg(kv.CommitmentDomain).CommitmentV3Records {
+		return nil
+	}
+	return fmt.Errorf("%w: %s checks legacy commitment files, not v3 records", ErrSkipped, check)
 }

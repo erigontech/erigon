@@ -20,13 +20,16 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"runtime"
+	"fmt"
+	"io"
 	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -99,79 +102,6 @@ func TestGetLatestForwardsBranchCache(t *testing.T) {
 	require.True(t, tx.opts.BranchCache())
 }
 
-func TestKvServer_renew(t *testing.T) {
-	//goland:noinspection GoBoolExpressions
-	if runtime.GOOS == "windows" {
-		t.Skip("fix me on win please")
-	}
-
-	dirs := datadir.New(t.TempDir())
-	require, ctx, db := require.New(t), t.Context(), temporaltest.NewTestDB(t, dirs)
-	require.NoError(db.Update(ctx, func(tx kv.RwTx) error {
-		wc, err := tx.RwCursorDupSort(kv.TblAccountVals)
-		require.NoError(err)
-		defer wc.Close()
-		require.NoError(wc.Append([]byte{1}, []byte{1}))
-		require.NoError(wc.Append([]byte{1}, []byte{2}))
-		require.NoError(wc.Append([]byte{2}, []byte{1}))
-		require.NoError(wc.Append([]byte{3}, []byte{1}))
-		return nil
-	}))
-
-	s := NewKvServer(ctx, db, nil, nil, log.New())
-	g, ctx := errgroup.WithContext(ctx)
-	testCase := func() error {
-		id, err := s.begin(ctx)
-		if err != nil {
-			return err
-		}
-		var c, c2 kv.Cursor
-		if err := s.with(id, func(tx kv.TemporalTx) error {
-			c, err = tx.Cursor(kv.TblAccountVals)
-			return err
-		}); err != nil {
-			return err
-		}
-		k, v, err := c.First()
-		require.NoError(err)
-		require.Equal([]byte{1}, k)
-		require.Equal([]byte{1}, v)
-
-		if err := s.renew(ctx, id); err != nil {
-			return err
-		}
-
-		if err := s.with(id, func(tx kv.TemporalTx) error {
-			c, err = tx.Cursor(kv.TblAccountVals) //nolint:gocritic
-			if err != nil {
-				return err
-			}
-			c2, err = tx.Cursor(kv.TblAccountVals)
-			return err
-		}); err != nil {
-			return err
-		}
-		defer c.Close()
-		defer c2.Close()
-
-		k, v, err = c.Next()
-		require.NoError(err)
-		require.Equal([]byte{1}, k)
-		require.Equal([]byte{1}, v)
-		k, v, err = c2.Next()
-		require.NoError(err)
-		require.Equal([]byte{1}, k)
-		require.Equal([]byte{1}, v)
-
-		s.rollback(id)
-		return nil
-	}
-	for range 10 {
-		g.Go(testCase)
-	}
-	require.NoError(g.Wait())
-}
-
 func TestKVServerSnapshotsReturnsSnapshots(t *testing.T) {
 	ctx := t.Context()
 	ctrl := gomock.NewController(t)
@@ -234,6 +164,7 @@ func TestKvServerRangeAsOfPagination(t *testing.T) {
 			return err
 		}
 		defer d.Close()
+		d.SetDisableInlineTouchKey(true)
 		for i := byte(1); i <= 5; i++ {
 			if err := d.DomainPut(kv.AccountsDomain, tx, []byte{i}, []byte{i}, 1, nil); err != nil {
 				return err
@@ -416,4 +347,302 @@ func TestRangeCopiesPairsAndClosesIterator(t *testing.T) {
 	_, err = s.Range(t.Context(), &remoteproto.RangeReq{TxId: 1, Limit: -1})
 	require.ErrorIs(t, err, errNext)
 	require.True(t, it.closed)
+}
+
+// slotLimitedDB has one read-tx slot, handed to waiting readers in arrival order.
+// A reader signals on waiting only once it is queued, so a test that waits for the
+// signal knows the slot cannot be taken ahead of that reader.
+type slotLimitedDB struct {
+	kv.TemporalRoDB
+	mu      sync.Mutex
+	held    bool
+	queue   []chan struct{}
+	waiting chan struct{}
+}
+
+func (db *slotLimitedDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	db.mu.Lock()
+	if !db.held {
+		db.held = true
+		db.mu.Unlock()
+		return &slotTx{db: db}, nil
+	}
+	turn := make(chan struct{})
+	db.queue = append(db.queue, turn)
+	db.mu.Unlock()
+	db.waiting <- struct{}{}
+
+	select {
+	case <-turn:
+		return &slotTx{db: db}, nil
+	case <-ctx.Done():
+		db.mu.Lock()
+		i := slices.Index(db.queue, turn)
+		if i >= 0 {
+			db.queue = slices.Delete(db.queue, i, i+1)
+		}
+		db.mu.Unlock()
+		if i < 0 { // the slot was handed over while ctx was being cancelled
+			db.release()
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func (db *slotLimitedDB) release() {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if len(db.queue) == 0 {
+		db.held = false
+		return
+	}
+	close(db.queue[0])
+	db.queue = db.queue[1:]
+}
+
+func (db *slotLimitedDB) waitQueued(t *testing.T) {
+	t.Helper()
+	select {
+	case <-db.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reader queued for the read-tx slot")
+	}
+}
+
+type slotTx struct {
+	kv.TemporalTx
+	db   *slotLimitedDB
+	once sync.Once
+}
+
+func (tx *slotTx) Rollback() { tx.once.Do(tx.db.release) }
+
+func TestKvServerRollbackUnblocksBeginWaitingForReadTxSlot(t *testing.T) {
+	db := &slotLimitedDB{waiting: make(chan struct{}, 2)}
+	s := NewKvServer(t.Context(), db, nil, nil, log.New())
+	holder, err := s.begin(t.Context())
+	require.NoError(t, err)
+
+	waitCtx, cancelWait := context.WithCancel(t.Context())
+	defer cancelWait()
+	waiterDone := make(chan error, 1)
+	go func() {
+		id, err := s.begin(waitCtx)
+		if err == nil {
+			s.rollback(id)
+		}
+		waiterDone <- err
+	}()
+	db.waitQueued(t)
+
+	rollbackDone := make(chan struct{})
+	go func() {
+		s.rollback(holder)
+		close(rollbackDone)
+	}()
+
+	select {
+	case err := <-waiterDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		cancelWait()
+		<-rollbackDone
+		t.Fatal("begin waiting for a read-tx slot was not unblocked by a concurrent rollback")
+	}
+	<-rollbackDone
+}
+
+type scriptedTxStream struct {
+	remoteproto.KV_TxServer
+	ctx     context.Context
+	recv    []func() *remoteproto.Cursor
+	replies []*remoteproto.Pair
+}
+
+func (s *scriptedTxStream) Context() context.Context { return s.ctx }
+
+func (s *scriptedTxStream) Send(p *remoteproto.Pair) error {
+	s.replies = append(s.replies, p)
+	return nil
+}
+
+func (s *scriptedTxStream) Recv() (*remoteproto.Cursor, error) {
+	if len(s.recv) == 0 {
+		return nil, io.EOF
+	}
+	next := s.recv[0]
+	s.recv = s.recv[1:]
+	return next(), nil
+}
+
+// TestTxKeepsOneView checks that a transaction reads the view it was opened on however long it lives.
+func TestTxKeepsOneView(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	write := func(rows ...string) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			require.NoError(t, tx.ClearTable(kv.DatabaseInfo))
+			for _, row := range rows {
+				require.NoError(t, tx.Put(kv.DatabaseInfo, []byte(row[:1]), []byte(row[1:])))
+			}
+			return nil
+		}))
+	}
+	write("a1", "b2", "c3")
+	synctest.Test(t, func(t *testing.T) {
+		s := NewKvServer(t.Context(), db, nil, nil, log.New())
+		stream := &scriptedTxStream{ctx: t.Context()}
+		readRange := func(txID uint64) (keys, values [][]byte) {
+			reply, err := s.Range(t.Context(), &remoteproto.RangeReq{TxId: txID, Table: kv.DatabaseInfo, OrderAscend: true, Limit: -1})
+			require.NoError(t, err)
+			return reply.Keys, reply.Values
+		}
+		op := func(op remoteproto.Op, key string) func() *remoteproto.Cursor {
+			return func() *remoteproto.Cursor {
+				return &remoteproto.Cursor{Op: op, Cursor: 1, BucketName: kv.DatabaseInfo, K: []byte(key)}
+			}
+		}
+		stream.recv = []func() *remoteproto.Cursor{
+			op(remoteproto.Op_OPEN, ""),
+			op(remoteproto.Op_SEEK, "a"),
+			func() *remoteproto.Cursor {
+				write("a9", "d4")
+				time.Sleep(time.Hour)
+				return op(remoteproto.Op_NEXT, "")()
+			},
+			func() *remoteproto.Cursor {
+				opened := stream.replies[0]
+				require.NoError(t, s.with(opened.TxId, func(tx kv.TemporalTx) error {
+					require.Equal(t, tx.ViewID(), opened.ViewId)
+					return nil
+				}))
+				keys, values := readRange(opened.TxId)
+				require.Equal(t, [][]byte{{'a'}, {'b'}, {'c'}}, keys)
+				require.Equal(t, [][]byte{{'1'}, {'2'}, {'3'}}, values)
+				return op(remoteproto.Op_SEEK_EXACT, "a")()
+			},
+		}
+		require.NoError(t, s.Tx(stream))
+		require.Len(t, stream.replies, 5)
+		require.Equal(t, "b2", string(stream.replies[3].K)+string(stream.replies[3].V))
+		require.Equal(t, "a1", string(stream.replies[4].K)+string(stream.replies[4].V))
+
+		id, err := s.begin(t.Context())
+		require.NoError(t, err)
+		defer s.rollback(id)
+		keys, _ := readRange(id)
+		require.Equal(t, [][]byte{{'a'}, {'d'}}, keys)
+	})
+}
+
+func TestTxCursorOps(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, row := range []string{"a1", "a2", "a3", "b4", "b5", "c6"} {
+			require.NoError(t, tx.Put(kv.TblAccountHistoryVals, []byte(row[:1]), []byte(row[1:])))
+		}
+		return nil
+	}))
+	stream := &scriptedTxStream{ctx: t.Context()}
+	want := []string{""} // the first reply has no row
+	send := func(op remoteproto.Op, k, v, reply string) {
+		stream.recv = append(stream.recv, func() *remoteproto.Cursor {
+			return &remoteproto.Cursor{Op: op, Cursor: 1, BucketName: kv.TblAccountHistoryVals, K: []byte(k), V: []byte(v)}
+		})
+		want = append(want, reply)
+	}
+	send(remoteproto.Op_OPEN_DUP_SORT, "", "", "")
+	send(remoteproto.Op_FIRST, "", "", "a1")
+	send(remoteproto.Op_NEXT_DUP, "", "", "a2")
+	send(remoteproto.Op_CURRENT, "", "", "a2")
+	send(remoteproto.Op_LAST_DUP, "", "", "3")
+	send(remoteproto.Op_FIRST_DUP, "", "", "1")
+	send(remoteproto.Op_NEXT_NO_DUP, "", "", "b4")
+	send(remoteproto.Op_NEXT, "", "", "b5")
+	send(remoteproto.Op_PREV_DUP, "", "", "b4")
+	send(remoteproto.Op_PREV, "", "", "a3")
+	send(remoteproto.Op_LAST, "", "", "c6")
+	send(remoteproto.Op_PREV_NO_DUP, "", "", "b5")
+	send(remoteproto.Op_SEEK_BOTH, "a", "2", "2")
+	send(remoteproto.Op_SEEK_BOTH_EXACT, "b", "5", "b5")
+	send(remoteproto.Op_SEEK_EXACT, "c", "", "c6")
+	send(remoteproto.Op_SEEK, "b", "", "b4")
+	require.NoError(t, NewKvServer(t.Context(), db, nil, nil, log.New()).Tx(stream))
+	got := make([]string, len(stream.replies))
+	for i, reply := range stream.replies {
+		got[i] = string(reply.K) + string(reply.V)
+	}
+	require.Equal(t, want, got)
+}
+
+// lockCheckDB opens transactions whose cursors call check on every use.
+type lockCheckDB struct {
+	kv.TemporalRoDB
+	check func()
+}
+
+type lockCheckTx struct {
+	kv.TemporalTx
+	check func()
+}
+
+type lockCheckCursor struct {
+	kv.Cursor
+	check func()
+}
+
+func (db lockCheckDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // the server rolls it back
+	return lockCheckTx{tx, db.check}, err
+}
+
+func (tx lockCheckTx) Cursor(table string) (kv.Cursor, error) {
+	c, err := tx.TemporalTx.Cursor(table) //nolint:gocritic // the stream closes it
+	return lockCheckCursor{c, tx.check}, err
+}
+
+func (c lockCheckCursor) First() ([]byte, []byte, error) {
+	c.check()
+	return c.Cursor.First()
+}
+
+func (c lockCheckCursor) Close() {
+	c.check()
+	c.Cursor.Close()
+}
+
+// TestTxCursorCallsHoldTxLock checks that the cursor calls of a stream run under the lock of their transaction, which
+// unary requests on the same transaction take.
+func TestTxCursorCallsHoldTxLock(t *testing.T) {
+	var s *KvServer
+	calls := 0
+	s = NewKvServer(t.Context(), lockCheckDB{temporaltest.NewTestDB(t, datadir.New(t.TempDir())), func() {
+		calls++
+		tx, ok := s.lookupTx(1)
+		if !ok || tx.TryLock() {
+			if ok {
+				tx.Unlock()
+			}
+			t.Error("cursor call without the transaction lock")
+		}
+	}}, nil, nil, log.New())
+	stream := &scriptedTxStream{ctx: t.Context()}
+	for _, op := range []remoteproto.Op{remoteproto.Op_OPEN, remoteproto.Op_FIRST, remoteproto.Op_CLOSE} {
+		stream.recv = append(stream.recv, func() *remoteproto.Cursor {
+			return &remoteproto.Cursor{Op: op, Cursor: 1, BucketName: kv.DatabaseInfo}
+		})
+	}
+	require.NoError(t, s.Tx(stream))
+	require.Equal(t, 2, calls)
+}
+
+// TestWithAfterRollback checks a request that found its transaction before a rollback, and gets the lock after it.
+func TestWithAfterRollback(t *testing.T) {
+	s := NewKvServer(t.Context(), temporaltest.NewTestDB(t, datadir.New(t.TempDir())), nil, nil, log.New())
+	id, err := s.begin(t.Context())
+	require.NoError(t, err)
+	tx, _ := s.lookupTx(id)
+	s.rollback(id)
+	s.txs[id] = tx // as the request sees it
+	_, err = s.Range(t.Context(), &remoteproto.RangeReq{TxId: id, Table: kv.DatabaseInfo, OrderAscend: true, Limit: -1})
+	require.ErrorContains(t, err, fmt.Sprintf("txn %d already rollback", id))
 }

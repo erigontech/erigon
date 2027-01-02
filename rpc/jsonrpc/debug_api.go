@@ -21,28 +21,41 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"runtime"
 	"runtime/debug"
+
+	"github.com/holiman/uint256"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/node/gointerfaces"
+	"github.com/erigontech/erigon/node/gointerfaces/grpcutil"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
+	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
+	"github.com/erigontech/erigon/rpc/transactions"
+	"github.com/erigontech/erigon/txnprovider/txpool"
 )
 
 // AccountRangeMaxResults is the maximum number of results to be returned
@@ -55,21 +68,24 @@ const AccountRangeMaxResultsWithStorage = 256
 
 // PrivateDebugAPI Exposed RPC endpoints for debugging use
 type PrivateDebugAPI interface {
-	StorageRangeAt(ctx context.Context, blockHash common.Hash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error)
+	StorageRangeAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error)
 	TraceTransaction(ctx context.Context, hash common.Hash, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	TraceBlockByHash(ctx context.Context, hash common.Hash, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	TraceBlockByNumber(ctx context.Context, number rpc.BlockNumber, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
+	TraceBlock(ctx context.Context, encodedBlock hexutil.Bytes, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	AccountRange(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, start any, maxResults int, nocode, nostorage bool, incompletes *bool) (state.IteratorDump, error)
 	GetModifiedAccountsByNumber(ctx context.Context, startNum rpc.BlockNumber, endNum *rpc.BlockNumber) ([]common.Address, error)
 	GetModifiedAccountsByHash(ctx context.Context, startHash common.Hash, endHash *common.Hash) ([]common.Address, error)
-	TraceCall(ctx context.Context, args ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
+	TraceCall(ctx context.Context, args ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, config *DebugTraceCallConfig, stream *jsonstream.Stream) error
 	AccountAt(ctx context.Context, blockHash common.Hash, txIndex uint64, account common.Address) (*AccountResult, error)
+	AccountInfoAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex rpc.DecimalOrHex, address common.Address) (*AccountInfo, error)
 	GetRawHeader(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error)
 	GetRawBlock(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error)
 	GetRawBlockAccessList(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error)
 	GetRawReceipts(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) ([]hexutil.Bytes, error)
 	GetBadBlocks(ctx context.Context) ([]map[string]any, error)
 	GetRawTransaction(ctx context.Context, hash common.Hash) (hexutil.Bytes, error)
+	GetRawTransactions(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) ([]hexutil.Bytes, error)
 	ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode *string) (*ExecutionWitnessResult, error)
 	ExecutionWitnesses(ctx context.Context, opts *WitnessSubscriptionOpts) (*rpc.Subscription, error)
 	SetHead(ctx context.Context, number hexutil.Uint64) error
@@ -78,6 +94,7 @@ type PrivateDebugAPI interface {
 	SetMemoryLimit(limit int64) int64
 	GcStats() *debug.GCStats
 	MemStats() *runtime.MemStats
+	IntermediateRoots(ctx context.Context, hash common.Hash, config *tracersConfig.TraceConfig) ([]common.Hash, error)
 }
 
 // PrivateDebugAPIImpl is implementation of the PrivateDebugAPI interface based on remote Db access
@@ -90,6 +107,7 @@ type DebugAPIImpl struct {
 	// witnessCache serves recent legacy-mode debug_executionWitness results from
 	// memory, keyed by block hash; nil disables it (only the embedded node wires one).
 	witnessCache *witnessResultCache
+	txPool       txpoolproto.TxpoolClient
 }
 
 // NewPrivateDebugAPI returns PrivateDebugAPIImpl instance
@@ -150,21 +168,54 @@ func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64) err
 }
 
 // StorageRangeAt implements debug_storageRangeAt. Returns information about a range of storage locations (if any) for the given address.
-func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockHash common.Hash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error) {
+func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (_ StorageRangeResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
+	if err := rejectPendingState(blockNrOrHash); err != nil {
+		return StorageRangeResult{}, err
+	}
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return StorageRangeResult{}, err
 	}
 	defer tx.Rollback()
 
+	return readWithStableTxView(ctx, tx, func() (StorageRangeResult, error) {
+		return api.storageRangeAt(ctx, tx, blockNrOrHash, txIndex, contractAddress, keyStart, maxResult)
+	})
+}
+
+// Remote cursor operations can renew the database view even on Close.
+// ViewID is always checked; history generation is also checked when the backend
+// provides it, because file retirement need not change MDBX's ViewID.
+// The callback must be safe to repeat and must close its cursors before returning.
+// Results and errors from reads that cross either change are discarded.
+func readWithStableTxView[T any](ctx context.Context, tx kv.TemporalTx, read func() (T, error)) (T, error) {
+	for range 3 {
+		if err := ctx.Err(); err != nil {
+			var zero T
+			return zero, err
+		}
+		view := currentTxView(tx)
+		result, err := read()
+		if currentTxView(tx) == view {
+			return result, err
+		}
+	}
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	return zero, errors.New("database view changed repeatedly during read; retry the request")
+}
+
+func (api *DebugAPIImpl) storageRangeAt(ctx context.Context, tx kv.TemporalTx, blockNrOrHash rpc.BlockNumberOrHash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error) {
 	if maxResult < 0 {
 		maxResult = 0
 	}
 
-	blockNrOrHash := rpc.BlockNumberOrHashWithHash(blockHash, true)
 	blockNumber, err := api.resolveCommittedBlockNumber(ctx, tx, blockNrOrHash)
 	if err != nil {
-		if errors.As(err, &rpc.BlockNotFoundErr{}) {
+		if blockNrOrHash.BlockHash != nil && errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return StorageRangeResult{}, nil
 		}
 		return StorageRangeResult{}, err
@@ -172,11 +223,8 @@ func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockHash common.Ha
 	if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
 		return StorageRangeResult{}, err
 	}
-	minTxNum, err := api.checkTxIndexInBlock(ctx, tx, blockNumber, int(min(txIndex, math.MaxInt)))
+	minTxNum, _, err := checkTxIndexInBlock(ctx, api.BaseAPI, tx, blockNumber, txIndex)
 	if err != nil {
-		if _, ok := errors.AsType[*rpc.InvalidParamsError](err); ok {
-			err = &rpc.InvalidParamsError{Message: fmt.Sprintf("transaction index %d out of range for block %d", txIndex, blockNumber)}
-		}
 		return StorageRangeResult{}, err
 	}
 
@@ -203,7 +251,8 @@ func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockHash common.Ha
 // (flat storage), so to match Geth's behaviour we would need to compute keccak256 for every account
 // in order to find the one matching `start` — which is too expensive for production use.
 // As a result, Erigon treats `start` as a raw address (20 bytes) or address prefix (1–19 bytes).
-func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, start any, maxResults int, excludeCode, excludeStorage bool, optional_incompletes *bool) (state.IteratorDump, error) {
+func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, start any, maxResults int, excludeCode, excludeStorage bool, optional_incompletes *bool) (_ state.IteratorDump, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	var startBytes []byte
 
 	switch v := start.(type) {
@@ -219,11 +268,15 @@ func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.Blo
 
 	case []any:
 		for _, val := range v {
-			if b, ok := val.(float64); ok {
-				startBytes = append(startBytes, byte(b))
-			} else {
+			b, ok := val.(float64)
+			if !ok {
 				return state.IteratorDump{}, fmt.Errorf("invalid byte value in array: %T", val)
 			}
+			// byte(b) would wrap 339 to 0x53 and truncate 83.5 to 0x53
+			if float64(byte(b)) != b {
+				return state.IteratorDump{}, fmt.Errorf("invalid byte value in array: %v", b)
+			}
+			startBytes = append(startBytes, byte(b))
 		}
 	default:
 		return state.IteratorDump{}, fmt.Errorf("invalid type for start parameter: %T", v)
@@ -252,11 +305,8 @@ func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.Blo
 			blockNrOrHash = rpc.BlockNumberOrHashWithNumber(rpc.LatestExecutedBlockNumber)
 		}
 	}
-	blockNumber, _, _, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	blockNumber, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
-		return state.IteratorDump{}, err
-	}
-	if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
 		return state.IteratorDump{}, err
 	}
 
@@ -304,7 +354,8 @@ func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.Blo
 //     (equivalent to comparing state root of N-1 vs N)
 //   - two params (S, E]:  returns accounts modified in blocks S+1 … E
 //     (equivalent to comparing state root of S vs E)
-func (api *DebugAPIImpl) GetModifiedAccountsByNumber(ctx context.Context, startNumber rpc.BlockNumber, endNumber *rpc.BlockNumber) ([]common.Address, error) {
+func (api *DebugAPIImpl) GetModifiedAccountsByNumber(ctx context.Context, startNumber rpc.BlockNumber, endNumber *rpc.BlockNumber) (_ []common.Address, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -511,7 +562,8 @@ func getModifiedAccounts(tx kv.TemporalTx, startTxNum, endTxNum uint64) ([]commo
 // GetModifiedAccountsByHash implements debug_getModifiedAccountsByHash.
 // Same Geth semantics as GetModifiedAccountsByNumber: single hash = block N,
 // two hashes = accounts modified in (startHash, endHash].
-func (api *DebugAPIImpl) GetModifiedAccountsByHash(ctx context.Context, startHash common.Hash, endHash *common.Hash) ([]common.Address, error) {
+func (api *DebugAPIImpl) GetModifiedAccountsByHash(ctx context.Context, startHash common.Hash, endHash *common.Hash) (_ []common.Address, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -578,52 +630,46 @@ func (api *DebugAPIImpl) GetModifiedAccountsByHash(ctx context.Context, startHas
 	return getModifiedAccounts(tx, startTxNum, endTxNum+1)
 }
 
-func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, txIndex uint64, address common.Address) (*AccountResult, error) {
+func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, txIndex uint64, address common.Address) (_ *AccountResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	// Committed view: the canonical-hash check and the GetAsOf reads below all
-	// go through this plain tx.
-	blockNumber, err := api._blockReader.HeaderNumber(ctx, tx, blockHash)
+	return readWithStableTxView(ctx, tx, func() (*AccountResult, error) {
+		return api.accountAt(ctx, tx, blockHash, txIndex, address)
+	})
+}
+
+func (api *DebugAPIImpl) accountAt(ctx context.Context, tx kv.TemporalTx, blockHash common.Hash, txIndex uint64, address common.Address) (*AccountResult, error) {
+	// The requested hash and the indexed state must belong to the same canonical view.
+	blockNumber, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, blockHash, tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}
-	if blockNumber == nil {
+	if !known {
 		return nil, nil // not error, see https://github.com/erigontech/erigon/issues/1645
 	}
-	canonicalHash, ok, err := api._blockReader.CanonicalHash(ctx, tx, *blockNumber)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("canonical hash not found %d", *blockNumber)
-	}
-	isCanonical := canonicalHash == blockHash
-	if !isCanonical {
+	if !canonical {
 		return nil, errors.New("block hash is not canonical")
 	}
-	if err := rpchelper.CheckBlockExecuted(tx, *blockNumber); err != nil {
+	if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
 		return nil, err
 	}
-	minTxNum, err := api.checkTxIndexInBlock(ctx, tx, *blockNumber, int(min(txIndex, math.MaxInt)))
-	if err != nil {
-		if _, ok := errors.AsType[*rpc.InvalidParamsError](err); ok {
-			err = &rpc.InvalidParamsError{Message: fmt.Sprintf("transaction index %d out of range for block %d", txIndex, *blockNumber)}
-		}
-		return nil, err
-	}
-
-	err = api.BaseAPI.checkPruneTransactionHistoryAtIndex(ctx, tx, *blockNumber, txIndex)
+	minTxNum, _, err := checkTxIndexInBlock(ctx, api.BaseAPI, tx, blockNumber, txIndex)
 	if err != nil {
 		return nil, err
 	}
 
-	ttx := tx
+	err = api.BaseAPI.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNumber, txIndex)
+	if err != nil {
+		return nil, err
+	}
+
 	asOfTxNum := minTxNum + txIndex + 1
-	v, ok, err := ttx.GetAsOf(kv.AccountsDomain, address[:], asOfTxNum)
+	v, ok, err := tx.GetAsOf(kv.AccountsDomain, address[:], asOfTxNum)
 	if err != nil {
 		return nil, err
 	}
@@ -640,11 +686,12 @@ func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, t
 	result.Nonce = hexutil.Uint64(a.Nonce)
 	result.CodeHash = a.CodeHash.Value()
 
-	code, _, err := ttx.GetAsOf(kv.CodeDomain, address[:], asOfTxNum)
+	code, _, err := tx.GetAsOf(kv.CodeDomain, address[:], asOfTxNum)
 	if err != nil {
 		return nil, err
 	}
-	result.Code = code
+	// The code may reference transaction-scoped mmap memory, so detach before rollback.
+	result.Code = bytes.Clone(code)
 	return result, nil
 }
 
@@ -655,9 +702,48 @@ type AccountResult struct {
 	CodeHash common.Hash    `json:"codeHash"`
 }
 
+// AccountInfoAt returns the account after the indexed transaction. AccountAt reads its pre-state.
+func (api *DebugAPIImpl) AccountInfoAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex rpc.DecimalOrHex, address common.Address) (_ *AccountInfo, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
+	if err := requireBlockSelector(blockNrOrHash); err != nil {
+		return nil, err
+	}
+	if err := rejectPendingState(blockNrOrHash); err != nil {
+		return nil, err
+	}
+	tx, err := api.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	return readWithStableTxView(ctx, tx, func() (*AccountInfo, error) {
+		blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api.viewReader())
+		if err != nil {
+			return nil, err
+		}
+		minTxNum, maxTxNum, ok, err := api.readBlockTxNumBounds(ctx, tx, blockNum)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: transaction bounds are unavailable for block %d", state.ErrPruned, blockNum)
+		}
+		// The bounds are the initial and final system transactions. Only user transactions have an index.
+		if uint64(txIndex) >= maxTxNum-minTxNum-1 {
+			return nil, &rpc.InvalidParamsError{Message: fmt.Sprintf("transaction index %d out of range for block %d", txIndex, blockNum)}
+		}
+		nextIndex := uint64(txIndex) + 1
+		if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNum, nextIndex); err != nil {
+			return nil, err
+		}
+		return readAccountInfo(state.NewHistoryReaderV3(tx, minTxNum+1+nextIndex), address)
+	})
+}
+
 // GetRawHeader implements debug_getRawHeader and returns an RLP-encoded header for a block number or hash.
 func (api *DebugAPIImpl) GetRawHeader(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		if api.pendingBlock() != nil {
 			return nil, nil
 		}
@@ -685,8 +771,9 @@ func (api *DebugAPIImpl) GetRawHeader(ctx context.Context, blockNrOrHash rpc.Blo
 }
 
 // Implements debug_getRawBlock - Returns an RLP-encoded block
-func (api *DebugAPIImpl) GetRawBlock(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+func (api *DebugAPIImpl) GetRawBlock(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (_ hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
+	if blockNrOrHash.IsPending() {
 		if api.pendingBlock() != nil {
 			return nil, nil
 		}
@@ -720,8 +807,9 @@ func (api *DebugAPIImpl) GetRawBlock(ctx context.Context, blockNrOrHash rpc.Bloc
 }
 
 // GetRawReceipts implements debug_getRawReceipts - retrieves and returns an array of EIP-2718 binary-encoded receipts of a single block
-func (api *DebugAPIImpl) GetRawReceipts(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) ([]hexutil.Bytes, error) {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+func (api *DebugAPIImpl) GetRawReceipts(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (_ []hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
+	if blockNrOrHash.IsPending() {
 		if api.pendingBlock() != nil {
 			return nil, nil
 		}
@@ -784,6 +872,10 @@ func (api *DebugAPIImpl) GetBadBlocks(ctx context.Context) ([]map[string]any, er
 
 	results := make([]map[string]any, 0, len(blocks))
 	for _, block := range blocks {
+		response, err := api.marshalBlock(ctx, tx, block, true, false)
+		if err != nil {
+			return nil, err
+		}
 		var blockRlp string
 		if rlpBytes, err := rlp.EncodeToBytes(block); err != nil {
 			blockRlp = err.Error() // hack
@@ -793,7 +885,7 @@ func (api *DebugAPIImpl) GetBadBlocks(ctx context.Context) ([]map[string]any, er
 
 		results = append(results, map[string]any{
 			"hash":  block.Hash(),
-			"block": ethapi.RPCMarshalBlock(block, true, true),
+			"block": response,
 			"rlp":   blockRlp,
 		})
 	}
@@ -802,7 +894,8 @@ func (api *DebugAPIImpl) GetBadBlocks(ctx context.Context) ([]map[string]any, er
 }
 
 // GetRawTransaction implements debug_getRawTransaction - Returns an array of EIP-2718 binary-encoded transactions
-func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.Hash) (hexutil.Bytes, error) {
+func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.Hash) (_ hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
@@ -814,7 +907,7 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 	}
 
 	if !ok {
-		return nil, nil
+		return poolRawTransaction(ctx, api.txPool, txnHash)
 	}
 
 	err = api.BaseAPI.checkPruneBlocks(ctx, tx, blockNum)
@@ -840,10 +933,75 @@ func (api *DebugAPIImpl) GetRawTransaction(ctx context.Context, txnHash common.H
 	return buf.Bytes(), err
 }
 
+// GetRawTransactions implements debug_getRawTransactions - returns the EIP-2718 binary-encoded transactions of a block
+func (api *DebugAPIImpl) GetRawTransactions(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (_ []hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
+	if blockNrOrHash.IsPending() {
+		if api.pendingBlock() != nil {
+			return nil, nil
+		}
+	}
+	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	n, h, _, err := rpchelper.GetBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	if err != nil {
+		if errors.As(err, &rpc.BlockNotFoundErr{}) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	err = api.BaseAPI.checkPruneBlocks(ctx, tx, n)
+	if err != nil {
+		return nil, err
+	}
+
+	block, err := api.blockWithSenders(ctx, tx, h, n)
+	if err != nil {
+		return nil, err
+	}
+	if block == nil {
+		return nil, nil
+	}
+	txs := block.Transactions()
+	result := make([]hexutil.Bytes, len(txs))
+	var buf bytes.Buffer
+	for i, txn := range txs {
+		buf.Reset()
+		if err := txn.MarshalBinary(&buf); err != nil {
+			return nil, err
+		}
+		result[i] = bytes.Clone(buf.Bytes())
+	}
+	return result, nil
+}
+
+// poolRawTransaction returns the encoded pool transaction with this hash, or nil
+// when it is not in the pool. A disabled or unreachable pool holds no transactions.
+func poolRawTransaction(ctx context.Context, txPool txpoolproto.TxpoolClient, txnHash common.Hash) (hexutil.Bytes, error) {
+	if txPool == nil {
+		return nil, nil
+	}
+	reply, err := txPool.Transactions(ctx, &txpoolproto.TransactionsRequest{Hashes: []*typesproto.H256{gointerfaces.ConvertHashToH256(txnHash)}})
+	if err != nil {
+		if grpcutil.ErrIs(err, txpool.ErrPoolDisabled) || status.Code(err) == codes.Unavailable {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(reply.RlpTxs) == 0 || len(reply.RlpTxs[0]) == 0 {
+		return nil, nil
+	}
+	return reply.RlpTxs[0], nil
+}
+
 // MemStats returns detailed runtime memory statistics.
 func (api *DebugAPIImpl) MemStats() *runtime.MemStats {
 	s := new(runtime.MemStats)
-	runtime.ReadMemStats(s)
+	runtime.ReadMemStats(s) //nolint:forbidigo // The debug RPC returns the full runtime snapshot.
 	return s
 }
 
@@ -881,4 +1039,211 @@ func (api *DebugAPIImpl) SetGCPercent(v int) int {
 func (api *DebugAPIImpl) SetMemoryLimit(limit int64) int64 {
 	log.Info("Setting memory limit", "size", common.StorageSize(limit))
 	return debug.SetMemoryLimit(limit)
+}
+
+// IntermediateRoots implements debug_intermediateRoots: the state root after each transaction of a
+// canonical block. Every root includes the block's initial system call. The trace config is
+// accepted for compatibility and ignored.
+func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash, _ *tracersConfig.TraceConfig) (_ []common.Hash, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
+	tx, err := api.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	view := currentTxView(tx)
+
+	blockNum, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithHash(hash, true), tx, api.viewReader())
+	if err != nil {
+		return nil, err
+	}
+	if blockNum == 0 {
+		return nil, errors.New("genesis is not traceable")
+	}
+	commitmentHistory, err := api.commitmentHistoryEnabled(tx)
+	if err != nil {
+		return nil, err
+	}
+	if !commitmentHistory {
+		return nil, fmt.Errorf("%w: debug_intermediateRoots requires commitment history, which this node does not keep: sync the node with --prune.include-commitment-history", state.ErrPruned)
+	}
+	if err := api.checkPruneBlocks(ctx, tx, blockNum); err != nil {
+		return nil, err
+	}
+	if err := api.checkPruneHistory(ctx, tx, blockNum); err != nil {
+		return nil, err
+	}
+	minTxNum, maxTxNum, ok, err := api.readBlockTxNumBounds(ctx, tx, blockNum)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: transaction bounds are unavailable for block %d", state.ErrPruned, blockNum)
+	}
+	commitmentStart, err := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
+	if err != nil {
+		return nil, err
+	}
+	if minTxNum < commitmentStart {
+		return nil, fmt.Errorf("%w: commitment history starts at txNum %d, block %d starts at %d", state.ErrPruned, commitmentStart, blockNum, minTxNum)
+	}
+
+	block, err := api.blockWithSenders(ctx, tx, hash, blockNum)
+	if err != nil {
+		return nil, err
+	}
+	if block == nil {
+		return nil, fmt.Errorf("block %d not found", blockNum)
+	}
+	if txCount := maxTxNum - minTxNum - 1; txCount != uint64(len(block.Transactions())) {
+		return nil, fmt.Errorf("block %d has %d transactions, its txNum bounds hold %d", blockNum, len(block.Transactions()), txCount)
+	}
+	if len(block.Transactions()) == 0 {
+		if err := api.requireCanonicalInView(ctx, tx, view, blockNum, hash); err != nil {
+			return nil, err
+		}
+		return []common.Hash{}, nil
+	}
+	chainConfig, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	engine := api.engine()
+	header := block.HeaderNoCopy()
+	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api.viewReader(), nil, api._txNumReader, tx, -1)
+	if err != nil {
+		return nil, err
+	}
+	defer ts.Close()
+	// Each phase runs in its own state over the block's shared store, where FinalizeCallTxTo publishes its writes.
+	bs := ts.BlockState()
+
+	domains, err := newSnapshotCommitmentDomains(ctx, tx, log.Root())
+	if err != nil {
+		return nil, err
+	}
+	defer domains.Close()
+	// History keeps the block-start trie until the block's last txNum, so each root folds only
+	// the keys its transaction wrote into the branches the previous folds wrote in memory.
+	sdCtx := domains.GetCommitmentContext()
+	sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, minTxNum))
+	latestTxNum, seekBlockNum, err := domains.SeekCommitment(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if seekBlockNum != blockNum-1 {
+		return nil, fmt.Errorf("%w: commitment trie for block %d is at block %d", state.ErrPruned, blockNum-1, seekBlockNum)
+	}
+	if err := api.requireCanonicalInView(ctx, tx, view, blockNum, hash); err != nil {
+		return nil, err
+	}
+
+	ctx, storeEVM, stopEVMTimeout := setupEVMTimeout(ctx, api.evmCallTimeout)
+	defer stopEVMTimeout()
+	// The timeout also stops a fold, which then fails with the context's error: report it as a timed-out replay.
+	defer func() {
+		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
+		}
+	}()
+	// The copy rebuilds its epochs within the timeout.
+	fullEngine, ok := api.engineForReplay(ctx, tx, chainConfig).(rules.Engine)
+	if !ok {
+		return nil, errors.New("engine does not support full rules.Engine interface")
+	}
+	// The block is replayed only to learn which keys each transaction wrote; their values are
+	// read from history. The first root also folds the block's initial system call.
+	written := writtenKeys{keys: map[string]struct{}{}}
+	if err := func() error {
+		start := state.AcquireExec(reader, bs, blockNum, -1)
+		defer state.ReleasePooled(start)
+		if err := protocol.InitializeBlockExecution(fullEngine, consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root()), header, chainConfig, start, log.Root(), nil); err != nil {
+			return err
+		}
+		return ethapi.FinalizeCallTxTo(start, chainRules, &written)
+	}(); err != nil {
+		return nil, err
+	}
+	roots := make([]common.Hash, 0, len(block.Transactions()))
+	for i, txn := range block.Transactions() {
+		msg, err := txn.AsMessage(*signer, header.BaseFee, chainRules)
+		if err != nil {
+			return nil, err
+		}
+		if err := func() error {
+			cur := state.AcquireExec(reader, bs, blockNum, i)
+			defer state.ReleasePooled(cur)
+			evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), cur, chainConfig, vm.Config{})
+			storeEVM(evm)
+			gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
+			if _, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine); err != nil {
+				return err
+			}
+			if evm.Cancelled() {
+				return ctx.Err()
+			}
+			return ethapi.FinalizeCallTxTo(cur, chainRules, &written)
+		}(); err != nil {
+			return nil, err
+		}
+		txNum := minTxNum + 1 + uint64(i)
+		sdCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, domains, minTxNum, txNum+1))
+		for _, addr := range written.created {
+			// The executor clears the old storage of a created contract; fold those slots as well. Deleting an
+			// account deletes its storage, so an address without an account before the transaction has none.
+			acc, _, err := tx.GetAsOf(kv.AccountsDomain, addr[:], txNum)
+			if err == nil && len(acc) > 0 {
+				err = visitStorageSlotsAsOf(ctx, tx, addr[:], txNum, func(k []byte) bool {
+					written.keys[string(k)] = struct{}{}
+					return true
+				})
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		for k := range written.keys {
+			if err := sdCtx.TouchKeyFromState(tx, []byte(k)); err != nil {
+				return nil, err
+			}
+		}
+		clear(written.keys)
+		written.created = written.created[:0]
+		root, err := domains.ComputeCommitment(ctx, tx, false, blockNum, latestTxNum, "intermediateRoots", nil)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, common.BytesToHash(root))
+	}
+	return roots, nil
+}
+
+// writtenKeys records the account and storage keys a replayed transaction writes, and the contracts it creates, whose
+// old storage the executor clears. Every written account ends in UpdateAccountData or DeleteAccount, so code adds no
+// key, and the trie drops a deleted account's storage with it.
+type writtenKeys struct {
+	state.NoopWriter
+	keys    map[string]struct{}
+	created []common.Address
+}
+
+func (w *writtenKeys) UpdateAccountData(address accounts.Address, _, _ *accounts.Account) error {
+	addr := address.Value()
+	w.keys[string(addr[:])] = struct{}{}
+	return nil
+}
+
+func (w *writtenKeys) DeleteAccount(address accounts.Address, _ *accounts.Account) error {
+	return w.UpdateAccountData(address, nil, nil)
+}
+
+func (w *writtenKeys) WriteAccountStorage(address accounts.Address, _ uint64, key accounts.StorageKey, _, _ uint256.Int) error {
+	addr, slot := address.Value(), key.Value()
+	w.keys[string(addr[:])+string(slot[:])] = struct{}{}
+	return nil
+}
+
+func (w *writtenKeys) CreateContract(address accounts.Address) error {
+	w.created = append(w.created, address.Value())
+	return nil
 }

@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"bufio"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -27,8 +28,6 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
-	"sync"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
@@ -37,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
@@ -44,15 +44,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-var stringsBuilderPool = &sync.Pool{
-	New: func() any {
-		return new(strings.Builder)
-	},
-}
-
 type validatorStatus int
-
-var validatorJsonTemplate = "{\"index\":\"%d\",\"status\":\"%s\",\"balance\":\"%d\",\"validator\":{\"pubkey\":\"0x%x\",\"withdrawal_credentials\":\"0x%x\",\"effective_balance\":\"%d\",\"slashed\":%t,\"activation_eligibility_epoch\":\"%d\",\"activation_epoch\":\"%d\",\"exit_epoch\":\"%d\",\"withdrawable_epoch\":\"%d\"}}"
 
 const (
 	validatorPendingInitialized validatorStatus = 1  //"pending_initialized"
@@ -103,7 +95,7 @@ func validatorStatusFromString(s string) (validatorStatus, error) {
 	}
 }
 
-func validatorStatusFromValidator(v solid.Validator, currentEpoch uint64, balance uint64) validatorStatus {
+func validatorStatusFromValidator(v solid.ValidatorView, currentEpoch uint64, balance uint64) validatorStatus {
 	activationEpoch := v.ActivationEpoch()
 	// pending section
 	if activationEpoch > currentEpoch {
@@ -225,9 +217,9 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidators(w http.ResponseWriter, r *ht
 		return
 	}
 
-	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
+	blockRoot, empty, err := a.blockRootOrEmptySlot(tx, blockId)
 	if err != nil {
-		beaconhttp.NewEndpointError(httpStatus, err).WriteTo(w)
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 
@@ -243,7 +235,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidators(w http.ResponseWriter, r *ht
 		return
 	}
 
-	a.writeValidatorsResponse(w, tx, blockId, blockRoot, validatorIds, queryFilters)
+	a.writeValidatorsResponse(ctx, w, tx, blockId, blockRoot, empty, validatorIds, queryFilters)
 }
 
 type validatorsRequest struct {
@@ -267,26 +259,28 @@ func (a *ApiHandler) PostEthV1BeaconStatesValidators(w http.ResponseWriter, r *h
 		return
 	}
 
-	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
+	blockRoot, empty, err := a.blockRootOrEmptySlot(tx, blockId)
 	if err != nil {
-		beaconhttp.NewEndpointError(httpStatus, err).WriteTo(w)
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 
 	var req validatorsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSONBody(w, r, maxValidatorListRequestSize, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 
-	a.writeValidatorsResponse(w, tx, blockId, blockRoot, req.Ids, req.Statuses)
+	a.writeValidatorsResponse(ctx, w, tx, blockId, blockRoot, empty, req.Ids, req.Statuses)
 }
 
 func (a *ApiHandler) writeValidatorsResponse(
+	ctx context.Context,
 	w http.ResponseWriter,
 	tx kv.Tx,
 	blockId *beaconhttp.SegmentID,
 	blockRoot common.Hash,
+	empty *emptySlot,
 	validatorIds,
 	queryFilters []string,
 ) {
@@ -325,6 +319,15 @@ func (a *ApiHandler) writeValidatorsResponse(
 		responseValidatorEntries(w, entries, statusFilters, epoch, false, optimistic)
 		return
 	}
+	if empty != nil {
+		st, err := a.emptySlotState(ctx, tx, empty)
+		if err != nil {
+			beaconhttp.WrapEndpointError(err).WriteTo(w)
+			return
+		}
+		responseValidators(w, filterIndicies, statusFilters, state.Epoch(st), st.Balances(), st.Validators(), empty.slot <= a.forkchoiceStore.FinalizedSlot(), a.forkchoiceStore.IsRootOptimistic(empty.parentRoot))
+		return
+	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
 	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
 	if err != nil {
@@ -344,9 +347,13 @@ func (a *ApiHandler) writeValidatorsResponse(
 	getter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
 
 	if *slot < a.forkchoiceStore.LowestAvailableSlot() {
+		if err := requireCanonicalState(tx, *slot, blockRoot); err != nil {
+			beaconhttp.WrapEndpointError(err).WriteTo(w)
+			return
+		}
 		validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, getter, *slot)
 		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			beaconhttp.WrapEndpointError(historicalValidatorsError(err)).WriteTo(w)
 			return
 		} else if validatorSet == nil {
 			beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found for slot %v", *slot)).WriteTo(w)
@@ -360,7 +367,7 @@ func (a *ApiHandler) writeValidatorsResponse(
 		responseValidators(w, filterIndicies, statusFilters, stateEpoch, balances, validatorSet, true, isOptimistic)
 		return
 	}
-	balances, err := a.forkchoiceStore.GetBalances(blockRoot)
+	balances, validators, err := a.balancesAndValidators(blockRoot)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 		return
@@ -369,16 +376,30 @@ func (a *ApiHandler) writeValidatorsResponse(
 		beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("balances not found")).WriteTo(w)
 		return
 	}
-	validators, err := a.forkchoiceStore.GetValidatorSet(blockRoot)
-	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
 	if validators == nil {
 		beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validators not found")).WriteTo(w)
 		return
 	}
 	responseValidators(w, filterIndicies, statusFilters, stateEpoch, balances, validators, *slot <= a.forkchoiceStore.FinalizedSlot(), isOptimistic)
+}
+
+func (a *ApiHandler) stateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error) {
+	st, err := a.forkchoiceStore.GetStateAtBlockRoot(blockRoot)
+	if err != nil {
+		return nil, err
+	}
+	if st == nil {
+		return nil, fork_graph.ErrStateNotFound
+	}
+	return st, nil
+}
+
+func (a *ApiHandler) balancesAndValidators(blockRoot common.Hash) (solid.Uint64ListSSZ, *solid.ValidatorSet, error) {
+	st, err := a.stateAtBlockRoot(blockRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	return st.Balances(), st.Validators(), nil
 }
 
 func parseQueryValidatorIndex(syncedData synced_data.SyncedData, id string) (uint64, error) {
@@ -434,9 +455,9 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *htt
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
-	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
+	blockRoot, empty, err := a.blockRootOrEmptySlot(tx, blockId)
 	if err != nil {
-		return nil, beaconhttp.NewEndpointError(httpStatus, err)
+		return nil, err
 	}
 
 	validatorId, err := beaconhttp.StringFromRequest(r, "validator_id")
@@ -468,6 +489,13 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *htt
 
 		return resp, err
 	}
+	if empty != nil {
+		st, err := a.emptySlotState(ctx, tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		return responseValidator(validatorIndex, state.Epoch(st), st.Balances(), st.Validators(), empty.slot <= a.forkchoiceStore.FinalizedSlot(), a.forkchoiceStore.IsRootOptimistic(empty.parentRoot))
+	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
 	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
 	if err != nil {
@@ -480,9 +508,12 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *htt
 	stateEpoch := *slot / a.beaconChainCfg.SlotsPerEpoch
 
 	if *slot < a.forkchoiceStore.LowestAvailableSlot() {
+		if err := requireCanonicalState(tx, *slot, blockRoot); err != nil {
+			return nil, err
+		}
 		validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, getter, *slot)
 		if err != nil {
-			return nil, err
+			return nil, historicalValidatorsError(err)
 		}
 		if validatorSet == nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validators not found"))
@@ -497,16 +528,12 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *htt
 		return responseValidator(validatorIndex, stateEpoch, balances, validatorSet, true, isOptimistic)
 	}
 
-	balances, err := a.forkchoiceStore.GetBalances(blockRoot)
+	balances, validators, err := a.balancesAndValidators(blockRoot)
 	if err != nil {
 		return nil, err
 	}
 	if balances == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("balances not found"))
-	}
-	validators, err := a.forkchoiceStore.GetValidatorSet(blockRoot)
-	if err != nil {
-		return nil, err
 	}
 	if validators == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validators not found"))
@@ -521,9 +548,8 @@ func (a *ApiHandler) PostEthV1BeaconValidatorsBalances(w http.ResponseWriter, r 
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
-	validatorIds := []string{}
-	// read from request body
-	if err := json.NewDecoder(r.Body).Decode(&validatorIds); err != nil {
+	validatorIds, err := readOptionalValidatorIDs(w, r)
+	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
@@ -552,9 +578,9 @@ func (a *ApiHandler) getValidatorBalances(ctx context.Context, blockId *beaconht
 	}
 	defer tx.Rollback()
 
-	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
+	blockRoot, empty, err := a.blockRootOrEmptySlot(tx, blockId)
 	if err != nil {
-		return nil, beaconhttp.NewEndpointError(httpStatus, err)
+		return nil, err
 	}
 
 	filterIndicies, err := parseQueryValidatorIndicies(a.syncedData, validatorIds)
@@ -572,6 +598,13 @@ func (a *ApiHandler) getValidatorBalances(ctx context.Context, blockId *beaconht
 		}
 		return response, nil
 	}
+	if empty != nil {
+		st, err := a.emptySlotState(ctx, tx, empty)
+		if err != nil {
+			return nil, err
+		}
+		return responseValidatorsBalances(filterIndicies, st.Balances(), empty.slot <= a.forkchoiceStore.FinalizedSlot(), a.forkchoiceStore.IsRootOptimistic(empty.parentRoot)), nil
+	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
 	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
 	if err != nil {
@@ -588,6 +621,9 @@ func (a *ApiHandler) getValidatorBalances(ctx context.Context, blockId *beaconht
 	getter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
 
 	if *slot < a.forkchoiceStore.LowestAvailableSlot() {
+		if err := requireCanonicalState(tx, *slot, blockRoot); err != nil {
+			return nil, err
+		}
 		balances, err := a.stateReader.ReadValidatorsBalances(tx, getter, *slot)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -607,15 +643,9 @@ func (a *ApiHandler) getValidatorBalances(ctx context.Context, blockId *beaconht
 	return responseValidatorsBalances(filterIndicies, balances, *slot <= a.forkchoiceStore.FinalizedSlot(), isOptimistic), nil
 }
 
-type directString string
-
-func (d directString) MarshalJSON() ([]byte, error) {
-	return []byte(d), nil
-}
-
 type validatorEntry struct {
 	index     int
-	validator solid.Validator
+	validator solid.ValidatorView
 	balance   uint64
 }
 
@@ -623,7 +653,7 @@ type validatorEntry struct {
 func validatorEntries(filterIndicies []uint64, balances solid.Uint64ListSSZ, validators *solid.ValidatorSet) iter.Seq[validatorEntry] {
 	return func(yield func(validatorEntry) bool) {
 		if len(filterIndicies) == 0 {
-			validators.Range(func(i int, v solid.Validator, _ int) bool {
+			validators.Range(func(i int, v solid.ValidatorView, _ int) bool {
 				return yield(validatorEntry{i, v, balances.Get(i)})
 			})
 			return
@@ -642,25 +672,18 @@ func copyValidatorEntries(s *state.CachingBeaconState, filterIndicies []uint64) 
 	if len(filterIndicies) > 0 {
 		end, _ := slices.BinarySearch(filterIndicies, uint64(s.ValidatorLength()))
 		entries := make([]validatorEntry, end)
-		var records []byte
+		records := make([]byte, 0, end*solid.ValidatorSize)
 		for i, idx := range filterIndicies[:end] {
-			record := s.Validators().Get(int(idx))
-			if records == nil {
-				records = make([]byte, 0, end*len(record))
-			}
-			records = append(records, record...)
-			entries[i] = validatorEntry{int(idx), records[len(records)-len(record) : len(records) : len(records)], s.Balances().Get(int(idx))}
+			start := len(records)
+			records, _ = s.Validators().Get(int(idx)).EncodeSSZ(records)
+			entries[i] = validatorEntry{int(idx), solid.Validator(records[start:len(records):len(records)]).View(), s.Balances().Get(int(idx))}
 		}
 		return slices.Values(entries), nil
 	}
 	balances := solid.NewUint64ListSSZ(s.Balances().Cap())
-	if err := balances.DecodeSSZ(s.Balances().Bytes(), 0); err != nil {
-		return nil, err
-	}
+	s.Balances().CopyTo(balances)
 	validators := solid.NewValidatorSet(s.Validators().Cap())
-	if err := validators.DecodeSSZ(s.Validators().Bytes(), 0); err != nil {
-		return nil, err
-	}
+	s.Validators().CopyTo(validators)
 	return validatorEntries(nil, balances, validators), nil
 }
 
@@ -669,116 +692,74 @@ func responseValidators(w http.ResponseWriter, filterIndicies []uint64, filterSt
 }
 
 func responseValidatorEntries(w http.ResponseWriter, entries iter.Seq[validatorEntry], filterStatuses []validatorStatus, stateEpoch uint64, finalized bool, optimistic bool) {
-	// todo: refactor this function
-	b := stringsBuilderPool.Get().(*strings.Builder)
-	defer func() {
-		b.Reset()
-		stringsBuilderPool.Put(b)
-	}()
-
-	var isOptimistic string = "false"
-	if optimistic {
-		isOptimistic = "true"
-	}
-	if _, err := b.WriteString("{\"execution_optimistic\":" + isOptimistic + ",\"finalized\":" + strconv.FormatBool(finalized) + ",\"data\":"); err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
-	b.WriteString("[")
+	w.Header().Set("Content-Type", "application/json")
+	out := bufio.NewWriterSize(w, 64<<10)
+	buf := make([]byte, 0, 1024)
+	buf = append(buf, `{"execution_optimistic":`...)
+	buf = strconv.AppendBool(buf, optimistic)
+	buf = append(buf, `,"finalized":`...)
+	buf = strconv.AppendBool(buf, finalized)
+	buf = append(buf, `,"data":[`...)
+	// bufio.Writer errors are sticky: Flush returns the error of any earlier failed write.
+	_, _ = out.Write(buf)
 	first := true
-	var err error
-	appendValidator := func(i int, v solid.Validator, balance uint64) bool {
-		// "{\"index\":\"%d\",\"status\":\"%s\",\"balance\":\"%d\",\"validator\":{\"pubkey\":\"0x%x\",\"withdrawal_credentials\":\"0x%x\",\"effective_balance\":\"%d\",\"slashed\":%t,\"activation_eligibility_epoch\":\"%d\",\"activation_epoch\":\"%d\",\"exit_epoch\":\"%d\",\"withdrawable_epoch\":\"%d\"}}"
-		status := validatorStatusFromValidator(v, stateEpoch, balance)
-		if shouldStatusBeFiltered(status, filterStatuses) {
-			return true
-		}
-		if !first {
-			if _, err = b.WriteString(","); err != nil {
-				return false
-			}
-		}
-		first = false
-		// if _, err = b.WriteString(fmt.Sprintf(validatorJsonTemplate, i, status.String(), balances.Get(i), v.PublicKey(), v.WithdrawalCredentials(), v.EffectiveBalance(), v.Slashed(), v.ActivationEligibilityEpoch(), v.ActivationEpoch(), v.ExitEpoch(), v.WithdrawableEpoch())); err != nil {
-		// 	return false
-		// }
-		if _, err = b.WriteString("{\"index\":\"" + strconv.FormatUint(uint64(i), 10) +
-			"\",\"status\":\"" + status.String() +
-			"\",\"balance\":\"" + strconv.FormatUint(balance, 10) +
-			"\",\"validator\":{\"pubkey\":\"" + common.Bytes48(v.PublicKey()).Hex() +
-			"\",\"withdrawal_credentials\":\"" + v.WithdrawalCredentials().Hex() +
-			"\",\"effective_balance\":\"" + strconv.FormatUint(v.EffectiveBalance(), 10) +
-			"\",\"slashed\":" + strconv.FormatBool(v.Slashed()) +
-			",\"activation_eligibility_epoch\":\"" + strconv.FormatUint(v.ActivationEligibilityEpoch(), 10) +
-			"\",\"activation_epoch\":\"" + strconv.FormatUint(v.ActivationEpoch(), 10) +
-			"\",\"exit_epoch\":\"" + strconv.FormatUint(v.ExitEpoch(), 10) +
-			"\",\"withdrawable_epoch\":\"" + strconv.FormatUint(v.WithdrawableEpoch(), 10) + "\"}}"); err != nil {
-			return false
-		}
-
-		return true
-	}
 	for e := range entries {
-		if !appendValidator(e.index, e.validator, e.balance) {
+		status := validatorStatusFromValidator(e.validator, stateEpoch, e.balance)
+		if shouldStatusBeFiltered(status, filterStatuses) {
+			continue
+		}
+		buf = appendValidatorJSON(buf[:0], e, status, !first)
+		first = false
+		if _, err := out.Write(buf); err != nil {
 			break
 		}
 	}
-	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
-	_, err = b.WriteString("]}\n")
-
-	w.Header().Set("Content-Type", "application/json")
-	if _, err := w.Write([]byte(b.String())); err != nil {
+	_, _ = out.WriteString("]}\n")
+	if err := out.Flush(); err != nil {
 		log.Error("failed to write response", "err", err)
 	}
 }
 
+func appendValidatorJSON(dst []byte, e validatorEntry, status validatorStatus, comma bool) []byte {
+	if comma {
+		dst = append(dst, ',')
+	}
+	dst = append(dst, `{"index":"`...)
+	dst = strconv.AppendUint(dst, uint64(e.index), 10)
+	dst = append(dst, `","status":"`...)
+	dst = append(dst, status.String()...)
+	dst = append(dst, `","balance":"`...)
+	dst = strconv.AppendUint(dst, e.balance, 10)
+	dst = append(dst, `","validator":`...)
+	dst = e.validator.AppendJSON(dst)
+	return append(dst, '}')
+}
+
 func responseValidator(idx uint64, stateEpoch uint64, balances solid.Uint64ListSSZ, validators *solid.ValidatorSet, finalized bool, optimistic bool) (*beaconhttp.BeaconResponse, error) {
-	var b strings.Builder
-	var err error
 	if idx >= uint64(validators.Length()) {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validator not found"))
 	}
 
 	v := validators.Get(int(idx))
-	status := validatorStatusFromValidator(v, stateEpoch, balances.Get(int(idx)))
-
-	if _, err = b.WriteString(fmt.Sprintf(validatorJsonTemplate, idx, status.String(), balances.Get(int(idx)), v.PublicKey(), v.WithdrawalCredentials(), v.EffectiveBalance(), v.Slashed(), v.ActivationEligibilityEpoch(), v.ActivationEpoch(), v.ExitEpoch(), v.WithdrawableEpoch())); err != nil {
-		return nil, err
-	}
-
-	_, err = b.WriteString("\n")
-
-	return newBeaconResponse(directString(b.String())).WithFinalized(finalized).WithOptimistic(optimistic), err
+	balance := balances.Get(int(idx))
+	status := validatorStatusFromValidator(v, stateEpoch, balance)
+	buf := appendValidatorJSON(make([]byte, 0, 576), validatorEntry{index: int(idx), validator: v, balance: balance}, status, false)
+	return newBeaconResponse(json.RawMessage(buf)).WithFinalized(finalized).WithOptimistic(optimistic), nil
 }
 
 func responseValidatorsBalances(filterIndicies []uint64, balances solid.Uint64ListSSZ, finalized, optimistic bool) *beaconhttp.BeaconResponse {
-	type BalanceResponse struct {
-		Index   string `json:"index"`
-		Balance string `json:"balance"`
-	}
-
-	balancesResponse := make([]BalanceResponse, 0)
-	appendBalance := func(i int, v uint64) {
-		balancesResponse = append(balancesResponse, BalanceResponse{
-			Index:   strconv.FormatUint(uint64(i), 10),
-			Balance: strconv.FormatUint(v, 10),
-		})
-	}
+	var data validatorBalances
 	if len(filterIndicies) == 0 {
-		balances.Range(func(i int, v uint64, _ int) bool {
-			appendBalance(i, v)
-			return true
-		})
+		data.dense = balances.Bytes()
 	} else {
-		for _, idx := range sortedIndicesBelow(filterIndicies, balances.Length()) {
-			appendBalance(int(idx), balances.Get(int(idx)))
+		indices := sortedIndicesBelow(filterIndicies, balances.Length())
+		data.pairs = make([]validatorBalance, len(indices))
+		for i, idx := range indices {
+			data.pairs[i] = validatorBalance{index: idx, balance: balances.Get(int(idx))}
 		}
 	}
 
-	return newBeaconResponse(balancesResponse).
+	return newBeaconResponse(&data).
 		WithFinalized(finalized).
 		WithOptimistic(optimistic)
 }
@@ -876,11 +857,30 @@ func (a *ApiHandler) GetEthV2ValidatorAggregateAttestation(w http.ResponseWriter
 		log.Debug("attestation slot does not match", "attestation_data_root", attDataRoot, "slot_inquire", slot)
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("attestation slot mismatch"))
 	}
+	if err := a.refuseOptimisticBlock(att.Data.BeaconBlockRoot); err != nil {
+		return nil, err
+	}
 
 	return newBeaconResponse(att).WithVersion(version), nil
 }
 
 func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
+	return a.validatorIdentities(r, nil)
+}
+
+func (a *ApiHandler) PostEthV1ValidatorIdentities(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
+	ids, err := readOptionalValidatorIDs(w, r)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	return a.validatorIdentities(r, ids)
+}
+
+func (a *ApiHandler) validatorIdentities(r *http.Request, ids []string) (*beaconhttp.BeaconResponse, error) {
+	filter, err := parseValidatorIdentityFilter(ids)
+	if err != nil {
+		return nil, err
+	}
 	blockId, err := beaconhttp.StateIdFromRequest(r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
@@ -891,6 +891,11 @@ func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
 	defer tx.Rollback()
+	if st, empty, err := a.stateAtEmptySlot(ctx, tx, blockId); err != nil {
+		return nil, err
+	} else if st != nil {
+		return a.emptySlotResponse(newValidatorIdentities(st.Validators(), filter), empty), nil
+	}
 	blockRoot, httpStatus, err := a.blockRootFromStateId(tx, blockId)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
@@ -903,7 +908,7 @@ func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.
 	if blockId.Head() {
 		// If we are looking at the head, we can just read the validators from the head state
 		if err := a.viewHeadStateWithIdentity(func(s *state.CachingBeaconState, root common.Hash, _ uint64) error {
-			validatorIdentities = newValidatorIdentities(s.Validators())
+			validatorIdentities = newValidatorIdentities(s.Validators(), filter)
 			isOptimistic = a.forkchoiceStore.IsRootOptimistic(root)
 			return nil
 		}); err != nil {
@@ -922,10 +927,13 @@ func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("state not found"))
 		}
 		if *slot < a.forkchoiceStore.LowestAvailableSlot() {
+			if err := requireCanonicalState(tx, *slot, blockRoot); err != nil {
+				return nil, err
+			}
 			// If the slot is less than the lowest available slot, we need to read the validators from the historical state
 			validators, err = a.stateReader.ReadValidatorsForHistoricalState(tx, getter, *slot)
 			if err != nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+				return nil, historicalValidatorsError(err)
 			}
 		} else {
 			validators, err = a.forkchoiceStore.GetValidatorSet(blockRoot)
@@ -935,7 +943,7 @@ func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.
 		}
 		isFinalized = *slot <= a.forkchoiceStore.FinalizedSlot()
 		isOptimistic = a.forkchoiceStore.IsRootOptimistic(blockRoot)
-		validatorIdentities = newValidatorIdentities(validators)
+		validatorIdentities = newValidatorIdentities(validators, filter)
 	}
 	if validatorIdentities == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validators not found"))
@@ -946,17 +954,66 @@ func (a *ApiHandler) GetEthV1ValidatorIdentities(w http.ResponseWriter, r *http.
 		WithFinalized(isFinalized), nil
 }
 
-func newValidatorIdentities(validators *solid.ValidatorSet) *solid.ListSSZ[*validatorIdentityResponse] {
+// validatorIdentityFilter holds the ids of a validator_identities request. Indices and
+// public keys are kept apart so that public keys are matched against the validator
+// set being served, not against the head state.
+type validatorIdentityFilter struct {
+	indices []uint64
+	pubkeys map[common.Bytes48]struct{}
+}
+
+func parseValidatorIdentityFilter(ids []string) (*validatorIdentityFilter, error) {
+	f := &validatorIdentityFilter{
+		indices: make([]uint64, 0, len(ids)),
+		pubkeys: make(map[common.Bytes48]struct{}),
+	}
+	for _, id := range ids {
+		if idx, err := strconv.ParseUint(id, 10, 64); err == nil {
+			f.indices = append(f.indices, idx)
+			continue
+		}
+		var b48 common.Bytes48
+		if err := b48.UnmarshalText([]byte(id)); err != nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid validator id %q: %w", id, err))
+		}
+		f.pubkeys[b48] = struct{}{}
+	}
+	slices.Sort(f.indices)
+	f.indices = slices.Compact(f.indices)
+	return f, nil
+}
+
+func newValidatorIdentities(validators *solid.ValidatorSet, filter *validatorIdentityFilter) *solid.ListSSZ[*validatorIdentityResponse] {
 	if validators == nil {
 		return nil
 	}
 	validatorIdentities := solid.NewStaticListSSZ[*validatorIdentityResponse](validators.Length(), (&validatorIdentityResponse{}).EncodingSizeSSZ())
-	validators.Range(func(i int, v solid.Validator, l int) bool {
+	appendIdentity := func(index uint64, v solid.ValidatorView) {
 		validatorIdentities.Append(&validatorIdentityResponse{
-			Index:           uint64(i),
+			Index:           index,
 			Pubkey:          v.PublicKey(),
 			ActivationEpoch: v.ActivationEpoch(),
 		})
+	}
+	indices := filter.indices
+	if len(indices) > 0 && len(filter.pubkeys) == 0 {
+		for _, idx := range indices {
+			if idx >= uint64(validators.Length()) {
+				break
+			}
+			appendIdentity(idx, validators.Get(int(idx)))
+		}
+		return validatorIdentities
+	}
+	validators.Range(func(i int, v solid.ValidatorView, _ int) bool {
+		if len(filter.pubkeys) > 0 {
+			if len(indices) > 0 && indices[0] == uint64(i) {
+				indices = indices[1:]
+			} else if _, ok := filter.pubkeys[v.PublicKey()]; !ok {
+				return true
+			}
+		}
+		appendIdentity(uint64(i), v)
 		return true
 	})
 	return validatorIdentities
@@ -996,4 +1053,11 @@ func (v *validatorIdentityResponse) Clone() clonable.Clonable {
 func (v *validatorIdentityResponse) HashSSZ() ([32]byte, error) {
 	// Don't care
 	return [32]byte{}, errors.New("not implemented")
+}
+
+func historicalValidatorsError(err error) error {
+	if errors.Is(err, state_accessors.ErrValidatorTableHistoryDisabled) {
+		return beaconhttp.NewEndpointError(http.StatusNotFound, err)
+	}
+	return beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 }

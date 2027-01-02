@@ -18,6 +18,7 @@ package dir
 
 import (
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -60,4 +61,31 @@ func Test_CreateTempWithExt(t *testing.T) {
 	base1 := filepath.Base(tmpfile.Name())
 	base2 := filepath.Base(ogfile)
 	require.True(t, strings.HasPrefix(base1, base2))
+}
+
+func TestShellQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		"/data/chaindata":       `'/data/chaindata'`,
+		"/data/my node":         `'/data/my node'`,
+		"/data/it's":            `'/data/it'\''s'`,
+		"/data/$HOME/`id`/$(x)": "'/data/$HOME/`id`/$(x)'",
+		"":                      `''`,
+	} {
+		require.Equal(t, want, ShellQuote(in), in)
+	}
+}
+
+func TestShellArg(t *testing.T) {
+	for in, want := range map[string]struct{ posix, windows string }{
+		"/data/chaindata": {`'/data/chaindata'`, `"/data/chaindata"`},
+		"/data/my node":   {`'/data/my node'`, `"/data/my node"`},
+		"/data/it's":      {`'/data/it'\''s'`, `"/data/it's"`},
+		"":                {`''`, `""`},
+	} {
+		expected := want.posix
+		if runtime.GOOS == "windows" {
+			expected = want.windows
+		}
+		require.Equal(t, expected, ShellArg(in), in)
+	}
 }

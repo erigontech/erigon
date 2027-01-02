@@ -24,9 +24,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -58,11 +58,51 @@ func execProgress(t *testing.T, m *execmoduletester.ExecModuleTester) uint64 {
 	return progress
 }
 
+func TestPurgeBadBlockPreservesUnexecutedCanonicalBlocks(t *testing.T) {
+	ctx := t.Context()
+	m, chain := execmoduletester.NewWithExecLag(t, 2, 0)
+	parent, head := chain.Blocks[1], chain.TopBlock
+	siblingHeader := head.Header()
+	siblingHeader.Time++
+	sibling := head.WithSeal(siblingHeader)
+	blocks := []*types.Block{parent, head, sibling}
+
+	// The pending blocks can be on disk and in the insertion overlay at the same time.
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteHeadBlockHash(tx, head.Hash())
+		for _, block := range blocks {
+			require.NoError(t, rawdb.WriteBlock(tx, block))
+		}
+		return nil
+	}))
+	for _, block := range blocks {
+		m.ExecModule.ScheduleBadBlockPurge(block.Hash(), block.NumberU64())
+	}
+	m.ExecModule.Drain()
+
+	bodies, err := m.ExecModule.GetBodiesByHashes(ctx, []common.Hash{parent.Hash(), head.Hash(), sibling.Hash()})
+	require.NoError(t, err)
+	require.Len(t, bodies, 3)
+	require.NotNil(t, bodies[0], "pending canonical parent")
+	require.NotNil(t, bodies[1], "pending canonical head")
+	require.Nil(t, bodies[2], "noncanonical sibling")
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		for _, block := range []*types.Block{parent, head} {
+			stored, err := m.BlockReader.BlockByNumber(ctx, tx, block.NumberU64())
+			require.NoError(t, err)
+			require.NotNil(t, stored)
+			require.Equal(t, block.Hash(), stored.Hash())
+		}
+		require.Nil(t, rawdb.ReadBlock(tx, sibling.Hash(), sibling.NumberU64()))
+		return nil
+	}))
+}
+
 func TestValidateChainAcceptsPayloadBeyondLoopBlockLimit(t *testing.T) {
 	m, payload := newExecLagTester(t, 12, execmoduletester.WithLoopBlockLimit(5))
 
 	for range 2 {
-		result, err := m.ValidateChain(t.Context(), payload.Header())
+		result, err := m.ValidateChain(t.Context(), payload)
 		require.NoError(t, err)
 		require.Equal(t, execmodule.ExecutionStatusMissingSegment, result.ValidationStatus)
 	}
@@ -77,19 +117,15 @@ func TestValidateChainAcceptsPayloadBeyondLoopBlockLimit(t *testing.T) {
 func TestValidateChainExecutesLagWithinLoopBlockLimit(t *testing.T) {
 	m, payload := newExecLagTester(t, 3, execmoduletester.WithLoopBlockLimit(5))
 
-	result, err := m.ValidateChain(t.Context(), payload.Header())
+	result, err := m.ValidateChain(t.Context(), payload)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.ValidationStatus)
 }
 
 func TestValidateChainAcceptsPayloadBeyondBatchSize(t *testing.T) {
-	prevParallel := dbg.Exec3Parallel
-	dbg.Exec3Parallel = true
-	t.Cleanup(func() { dbg.Exec3Parallel = prevParallel })
-
 	m, payload := newExecLagTester(t, 12, execmoduletester.WithBatchSize(1))
 
-	result, err := m.ValidateChain(t.Context(), payload.Header())
+	result, err := m.ValidateChain(t.Context(), payload)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusMissingSegment, result.ValidationStatus)
 	require.Equal(t, uint64(1), execProgress(t, m))
@@ -121,7 +157,7 @@ func TestValidateChainBeyondLoopBlockLimitDoesNotWarn(t *testing.T) {
 	log.Root().SetHandler(recorder)
 	t.Cleanup(func() { log.Root().SetHandler(prev) })
 
-	result, err := m.ValidateChain(t.Context(), payload.Header())
+	result, err := m.ValidateChain(t.Context(), payload)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusMissingSegment, result.ValidationStatus)
 	require.False(t, recorder.warned.Load())
@@ -131,7 +167,7 @@ func TestValidateChainAcceptsCanonicalUnexecutedBlock(t *testing.T) {
 	const lag = 12
 	m, chainPack := execmoduletester.NewWithExecLag(t, lag, 1, execmoduletester.WithLoopBlockLimit(5))
 
-	result, err := m.ValidateChain(t.Context(), chainPack.Blocks[lag].Header())
+	result, err := m.ValidateChain(t.Context(), chainPack.Blocks[lag])
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusMissingSegment, result.ValidationStatus)
 }
@@ -140,7 +176,7 @@ func TestValidateChainExecutesCanonicalUnexecutedBlockWithinLimit(t *testing.T) 
 	m, chainPack := execmoduletester.NewWithExecLag(t, 3, 1, execmoduletester.WithLoopBlockLimit(5))
 
 	block := chainPack.Blocks[3]
-	result, err := m.ValidateChain(t.Context(), block.Header())
+	result, err := m.ValidateChain(t.Context(), block)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.ValidationStatus)
 	require.True(t, m.ExecModule.IsValidated(block.Hash()), "the block must be executed, not answered from the canonical mapping")
@@ -154,7 +190,7 @@ func TestValidateChainDoesNotInvalidateUnexecutedCanonicalAncestorsOfBadTip(t *t
 	bad := tip.WithSeal(badHeader)
 	execmoduletester.InsertUnexecutedCanonical(t, m, []*types.Block{bad})
 
-	result, err := m.ValidateChain(t.Context(), bad.Header())
+	result, err := m.ValidateChain(t.Context(), bad)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusMissingSegment, result.ValidationStatus)
 	require.Equal(t, common.Hash{}, result.LatestValidHash)
@@ -168,7 +204,7 @@ func TestValidateChainRejectsBadHeaderWhileLagging(t *testing.T) {
 	bad := tip.WithSeal(badHeader)
 	execmoduletester.InsertUnexecutedCanonical(t, m, []*types.Block{bad})
 
-	result, err := m.ValidateChain(t.Context(), bad.Header())
+	result, err := m.ValidateChain(t.Context(), bad)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.ValidationStatus)
 	require.Equal(t, common.Hash{}, result.LatestValidHash)

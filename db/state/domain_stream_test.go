@@ -4,15 +4,20 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
-	"encoding/binary"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	btree2 "github.com/tidwall/btree"
 
-	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -145,12 +150,11 @@ func TestDomain_IteratePrefix_PrefersFilesOverDB(t *testing.T) {
 	}
 	t.Parallel()
 
-	logger := log.New()
 	ctx := t.Context()
 	require := require.New(t)
 
 	stepSize := uint64(16)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
 
 	// Write a key at step 0 (txNum=1) with V0, then at step 1 (txNum=17) with V1.
 	var key [8]byte
@@ -192,19 +196,11 @@ func TestDomain_IteratePrefix_PrefersFilesOverDB(t *testing.T) {
 	require.Greater(dt.files.EndTxNum(), uint64(0), "files should exist")
 	dt.Close()
 
-	// Delete step 1 dup from DB, leaving only the stale step 0 entry (V0).
-	// This simulates the state after a partial lexicographic prune where the
-	// latest dup was removed but a stale older dup remained.
+	// Leave only the stale step 0 entry (V0) in DB.
 	tx, err = db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-	c, err := tx.RwCursorDupSort(d.ValuesTable)
-	require.NoError(err)
-	defer c.Close()       //nolint:gocritic
-	var step1Dup [16]byte // [^step1 (8 bytes) | V1 (8 bytes)]
-	binary.BigEndian.PutUint64(step1Dup[:8], ^uint64(1))
-	copy(step1Dup[8:], v1[:])
-	require.NoError(c.DeleteExact(key[:], step1Dup[:]))
+	require.NoError(tx.Delete(d.ValuesTable, valsKey(nil, key[:], 1)))
 	require.NoError(tx.Commit())
 
 	// debugIteratePrefixLatest should return V1 (from files),
@@ -240,14 +236,12 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
-	t.Parallel()
 
-	logger := log.New()
 	ctx := context.Background()
 	require := require.New(t)
 
 	stepSize := uint64(16)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.AccountsDomain, stepSize)
 
 	// Write a key at step 0 (txNum=1) with V0, then at step 1 (txNum=17) with V1.
 	var key [8]byte
@@ -288,26 +282,16 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 	require.Greater(dt.files.EndTxNum(), uint64(0), "files should exist")
 	dt.Close()
 
-	// Delete step 1 dup from DB, leaving only the stale step 0 entry (V0).
-	// This simulates the state after a partial lexicographic prune where the
-	// latest dup was removed but a stale older dup remained.
+	// Leave only the stale step 0 entry (V0) in DB.
 	tx, err = db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-	c, err := tx.RwCursorDupSort(d.ValuesTable)
-	require.NoError(err)
-	defer c.Close()       //nolint:gocritic
-	var step1Dup [16]byte // [^step1 (8 bytes) | V1 (8 bytes)]
-	binary.BigEndian.PutUint64(step1Dup[:8], ^uint64(1))
-	copy(step1Dup[8:], v1[:])
-	require.NoError(c.DeleteExact(key[:], step1Dup[:]))
+	require.NoError(tx.Delete(d.ValuesTable, valsKey(nil, key[:], 1)))
 	require.NoError(tx.Commit())
 
 	// DebugRangeLatest (which uses DomainLatestIterFile) should return V1
 	// (from files), not V0 (from the stale DB entry at step 0).
-	roTx, err := db.BeginRo(ctx)
-	require.NoError(err)
-	defer roTx.Rollback()
+	roTx := beginRo(t, db)
 
 	dt = d.beginForTests()
 	defer dt.Close()
@@ -329,102 +313,259 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 		"file value (V1) must win over stale DB value (V0) when DB step is within file range")
 }
 
-// TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues is the LargeValues
-// counterpart to TestDomainLatestIterFile_PrefersFilesOverDB.  It uses
-// CodeDomain (LargeValues: true) so that both initCursorOnDB branches and both
-// advanceInFiles DB_CURSOR branches are exercised.
-//
-// For LargeValues domains the DB key layout is:
-//
-//	key = userKey || ^step (8 bytes)
-//	value = raw value
-//
-// (as opposed to DupSort domains where key = userKey, dup = ^step || value).
-func TestDomainLatestIterFile_PrefersFilesOverDB_LargeValues(t *testing.T) {
-	if testing.Short() {
-		t.Skip()
+func TestDomainBTreeCursorError(t *testing.T) {
+	db, d := testDbAndDomain(t)
+	require.NoError(t, db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
+		for step, keys := range []string{"a", "ab", "abc"} {
+			for _, k := range []byte(keys) {
+				require.NoError(t, tx.Put(d.ValuesTable, valsKey(nil, []byte{k}, kv.Step(step)), []byte{k}))
+			}
+		}
+		return nil
+	}))
+	buildBtIndexSteps(t, db, d, 4*d.stepSize)
+	tx := beginRo(t, db)
+	dt := d.beginForTests()
+	defer dt.Close()
+	require.Len(t, dt.files, 3)
+
+	full := dt.reusableReader(2)
+	dt.dataReaders[2] = dt.dataReader(dt.files[0].src.decompressor)
+	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
+	if it != nil {
+		it.Close()
 	}
+	assert.ErrorContains(t, err, "pair 1/3 key not found")
+
+	history := &testCursorDupSort{}
+	roTx := &testTx{cursor: &testCursor{}, dupCursor: history}
+	_, err = dt.RangeAsOf(t.Context(), roTx, nil, nil, dt.files.EndTxNum(), order.Asc, kv.Unlim)
+	require.ErrorContains(t, err, "pair 1/3 key not found")
+	require.Equal(t, 1, history.closed)
+
+	var ram btree2.MapIter[string, []dataWithTxNum]
+	err = dt.debugIteratePrefixLatest(nil, ram, func(k, v []byte) (bool, error) {
+		return true, nil
+	}, tx)
+	assert.ErrorContains(t, err, "pair 1/3 key not found")
+
+	dt.dataReaders[2] = dt.dataReader(dt.files[1].src.decompressor)
+	for _, limit := range []int{kv.Unlim, 1} {
+		it, err = dt.DebugRangeLatest(tx, nil, nil, limit)
+		require.NoError(t, err)
+		require.True(t, it.HasNext())
+		_, _, err = it.Next()
+		require.ErrorContains(t, err, "pair 2/3 key not found")
+		assert.True(t, it.HasNext())
+		k, v, retryErr := it.Next()
+		it.Close()
+		assert.ErrorIs(t, retryErr, err)
+		assert.Nil(t, k)
+		assert.Nil(t, v)
+	}
+
+	dt.dataReaders[2] = full
+	it, err = dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+	var keys []byte
+	for it.HasNext() {
+		k, _, err := it.Next()
+		require.NoError(t, err)
+		keys = append(keys, k...)
+	}
+	require.Equal(t, "abc", string(keys))
+}
+
+func TestWalkLatestInDB(t *testing.T) {
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, 10)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for _, row := range []struct {
+		step   kv.Step
+		key, v string
+	}{
+		{1, "b", "in files"},
+		{1, "e", "in files"},
+		{2, "a", "out of range"},
+		{2, "b", "old"},
+		{2, "c", "old"},
+		{2, "d", "only"},
+		{4, "b", "new"},
+		{4, "c", ""},
+		{4, "f", "out of range"},
+	} {
+		require.NoError(t, tx.Put(d.ValuesTable, valsKey(nil, []byte(row.key), row.step), []byte(row.v)))
+	}
+	dt := d.beginForTests()
+	defer dt.Close()
+	dt.files = visibleFiles{{endTxNum: 20}}
+	defer func() { dt.files = nil }()
+	at := &AggregatorRoTx{}
+	at.d[kv.CommitmentDomain] = dt
+
+	walk := func(limit int) (got []string) {
+		require.NoError(t, at.WalkLatestInDB(kv.CommitmentDomain, []byte("b"), []byte("f"), tx, func(k, v []byte) bool {
+			got = append(got, string(k)+"="+string(v))
+			return len(got) < limit
+		}))
+		return got
+	}
+	require.Equal(t, []string{"b=new", "c=", "d=only"}, walk(10))
+	require.Equal(t, []string{"b=new"}, walk(1))
+}
+
+func TestDomain_FileWalksReturnReadError(t *testing.T) {
 	t.Parallel()
 
-	logger := log.New()
-	ctx := context.Background()
+	ctx := t.Context()
 	require := require.New(t)
 
-	stepSize := uint64(16)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CodeDomain, stepSize, logger)
-
-	// Write a key at step 0 (txNum=1) with V0, then at step 1 (txNum=17) with V1.
-	var key [8]byte
-	key[0] = 0x01
-	key[7] = 0x01
-
-	var v0, v1 [8]byte
-	v0[7] = 0xAA
-	v1[7] = 0xBB
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, 16)
+	prefix := []byte{0x01, 0x02}
+	keys := [][]byte{{0x01, 0x02, 0x01}, {0x01, 0x02, 0x02}, {0x01, 0x02, 0x03}}
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-
 	dt := d.beginForTests()
 	writer := dt.NewWriter(db)
-
-	require.NoError(writer.PutWithPrev(key[:], v0[:], 1, nil))
+	for _, k := range keys {
+		require.NoError(writer.PutWithPrev(k, []byte{0xAA}, 1, nil))
+	}
 	require.NoError(writer.Flush(ctx, tx))
-
-	require.NoError(writer.PutWithPrev(key[:], v1[:], 17, v0[:]))
-	require.NoError(writer.Flush(ctx, tx))
-
 	writer.Close()
 	dt.Close()
+	collateAndMergeOnce(t, d, tx, kv.Step(0), true)
 	require.NoError(tx.Commit())
 
-	// Build files for steps 0 and 1 without pruning.
-	tx, err = db.BeginRw(ctx)
-	require.NoError(err)
-	defer tx.Rollback()
-	collateAndMergeOnce(t, d, tx, kv.Step(0), false)
-	collateAndMergeOnce(t, d, tx, kv.Step(1), false)
-	require.NoError(tx.Commit())
-
-	// Files now cover the key with latest value V1.
 	dt = d.beginForTests()
-	require.Greater(dt.files.EndTxNum(), uint64(0), "files should exist")
-	dt.Close()
+	defer dt.Close()
+	require.Len(dt.files, 1)
 
-	// Delete step 1 entry from DB, leaving only the stale step 0 entry (V0).
-	// For LargeValues the DB key is userKey || ^step (8 bytes).
-	tx, err = db.BeginRw(ctx)
+	// Copy the .kv file without the value of its last key.
+	src := dt.files[0].src.decompressor
+	r := d.dataReader(src)
+	r.Reset(0)
+	var lastKeyEnd, wordsLen uint64
+	for r.HasNext() {
+		_, lastKeyEnd = r.Next(nil)
+		wordsLen, _ = r.Skip()
+	}
+	raw := readFileBytesForTest(t, src.FilePath())
+	wordsStart := uint64(src.Size()) - wordsLen
+	truncatedPath := filepath.Join(t.TempDir(), src.FileName())
+	require.NoError(os.WriteFile(truncatedPath, raw[:wordsStart+lastKeyEnd], 0o600))
+	truncated, err := seg.NewDecompressor(truncatedPath)
 	require.NoError(err)
-	defer tx.Rollback()
-	var step1Key [16]byte // [userKey (8 bytes) || ^step1 (8 bytes)]
-	copy(step1Key[:8], key[:])
-	binary.BigEndian.PutUint64(step1Key[8:], ^uint64(1))
-	require.NoError(tx.Delete(d.ValuesTable, step1Key[:]))
-	require.NoError(tx.Commit())
+	defer truncated.Close()
+	dt.dataReaders = []*seg.Reader{d.dataReader(truncated)}
 
-	// DebugRangeLatest (which uses DomainLatestIterFile) should return V1
-	// (from files), not V0 (from the stale DB entry at step 0).
 	roTx, err := db.BeginRo(ctx)
 	require.NoError(err)
 	defer roTx.Rollback()
 
-	dt = d.beginForTests()
-	defer dt.Close()
+	var visited int
+	var ramIter btree2.MapIter[string, []dataWithTxNum]
+	err = dt.debugIteratePrefixLatest(prefix, ramIter, func(k, v []byte) (bool, error) {
+		visited++
+		return true, nil
+	}, roTx)
+	require.ErrorContains(err, "val not found")
+	require.Positive(visited, "the seek must succeed so the walk reaches the missing value")
 
-	iter2, err := dt.DebugRangeLatest(roTx, nil, nil, kv.Unlim)
+	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
 	require.NoError(err)
-	defer iter2.Close()
+	defer it.Close()
+	for err == nil && it.HasNext() {
+		_, _, err = it.Next()
+	}
+	require.ErrorContains(err, "val not found")
+}
 
-	var gotVal []byte
-	for iter2.HasNext() {
-		k, v, err := iter2.Next()
-		require.NoError(err)
-		if bytes.Equal(k, key[:]) {
-			gotVal = bytes.Clone(v)
+func TestDomain_IteratePrefix_MatchesModel(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(16)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, stepSize)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	rnd := rand.New(rand.NewPCG(1, 2))
+	model := map[string]string{}
+	randomRow := func() (k, v []byte) {
+		k = []byte{byte(1 + rnd.IntN(30)), 0, byte(rnd.IntN(20))}
+		if rnd.IntN(4) > 0 {
+			v = []byte{byte(1 + rnd.IntN(255)), byte(rnd.IntN(255))}
 		}
+		model[string(k)] = string(v)
+		return k, v
 	}
 
-	require.Equal(v1[:], gotVal,
-		"file value (V1) must win over stale DB value (V0) when DB step is within file range")
+	dt := d.beginForTests()
+	for _, step := range []uint64{0, 1, 2, 4, 7, 8} { // the DB has step gaps
+		w := dt.NewWriter(db)
+		for range 40 {
+			k, v := randomRow()
+			require.NoError(t, w.PutWithPrev(k, v, step*stepSize, nil))
+		}
+		require.NoError(t, w.Flush(t.Context(), tx))
+		w.Close()
+	}
+	dt.Close()
+	for step := range kv.Step(3) {
+		require.NoError(t, d.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+	}
+	var ram btree2.Map[string, []dataWithTxNum]
+	for range 40 {
+		k, v := randomRow()
+		ram.Set(string(k), []dataWithTxNum{{data: []byte("older")}, {data: v}})
+	}
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	require.Len(t, dt.files, 3)
+	want := map[string]map[string]string{}
+	for k, v := range model {
+		if want[k[:2]] == nil {
+			want[k[:2]] = map[string]string{}
+		}
+		want[k[:2]][k] = v
+	}
+	type row struct{ prefix, k, v []byte }
+	var rows []row
+	for addr := range byte(33) { // 0, 31 and 32 are outside of the written range
+		prefix := []byte{addr, 0}
+		tx := &cursorCountingTx{Tx: tx}
+		var keys [][]byte
+		require.NoError(t, dt.debugIteratePrefixLatest(prefix, ram.Iter(), func(k, v []byte) (bool, error) {
+			keys = append(keys, k)
+			rows = append(rows, row{prefix, k, v})
+			return true, nil
+		}, tx))
+		require.True(t, slices.IsSortedFunc(keys, bytes.Compare))
+		if len(want[string(prefix)]) == 0 {
+			require.Equal(t, 1, tx.cursors, "prefix %x: a step without rows must not open a cursor", prefix)
+		}
+	}
+	got := map[string]map[string]string{}
+	for _, r := range rows { // read after all walks: later seeks must not overwrite earlier rows
+		if got[string(r.prefix)] == nil {
+			got[string(r.prefix)] = map[string]string{}
+		}
+		require.NotContains(t, got[string(r.prefix)], string(r.k))
+		got[string(r.prefix)][string(r.k)] = string(r.v)
+	}
+	require.Equal(t, want, got)
+}
+
+type cursorCountingTx struct {
+	kv.Tx
+	cursors int
+}
+
+func (tx *cursorCountingTx) Cursor(table string) (kv.Cursor, error) {
+	tx.cursors++
+	return tx.Tx.Cursor(table)
 }

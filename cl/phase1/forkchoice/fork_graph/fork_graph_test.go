@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"strings"
@@ -41,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -579,6 +581,33 @@ func TestHasEnvelopeUsesValidatedEnvelopeCache(t *testing.T) {
 	envelope := testEnvelopeWithTransaction(root, []byte{1})
 	require.NoError(t, f.DumpEnvelopeOnDisk(root, envelope))
 	require.True(t, f.HasEnvelope(root))
+}
+
+func TestRejectedEnvelopeCannotBeReadOrReplaced(t *testing.T) {
+	for _, operation := range []string{"read", "replace"} {
+		t.Run(operation, func(t *testing.T) {
+			f := &forkGraphDisk{fs: afero.NewMemMapFs(), beaconCfg: &clparams.MainnetBeaconConfig}
+			root := common.Hash{1}
+			addEnvelopeTestBlock(f, root, 1)
+			envelope := testEnvelopeWithTransaction(root, []byte{1})
+			require.NoError(t, f.DumpEnvelopeOnDisk(root, envelope))
+			f.MarkPayloadAccepted(root, true)
+
+			require.True(t, f.RejectEnvelope(root))
+			require.False(t, f.HasEnvelope(root))
+			require.False(t, f.IsBlockInvalid(root))
+			require.True(t, f.IsPayloadUnavailable(root))
+			_, accepted := f.PayloadAccepted(root)
+			require.False(t, accepted)
+			if operation == "read" {
+				_, err := f.ReadEnvelopeFromDisk(root)
+				require.Error(t, err)
+			} else {
+				require.Error(t, f.DumpEnvelopeOnDisk(root, envelope))
+			}
+			require.False(t, f.HasEnvelope(root))
+		})
+	}
 }
 
 func TestDumpEnvelopeBeforePruneDoesNotSurvivePrune(t *testing.T) {
@@ -1250,10 +1279,12 @@ func TestAddChainSegmentDoesNotExcludeLifecycleReaders(t *testing.T) {
 	statePublished := make(chan struct{})
 	go func() {
 		for {
-			_, _, published := f.GetSyncCommittees(f.beaconCfg.SyncCommitteePeriod(block.Block.Slot))
-			if published {
-				close(statePublished)
-				return
+			if _, ok := f.GetBlockRewards(common.Hash(blockRoot)); ok {
+				if !f.lifecycleMu.TryRLock() {
+					close(statePublished)
+					return
+				}
+				f.lifecycleMu.RUnlock()
 			}
 			runtime.Gosched()
 		}
@@ -1557,7 +1588,7 @@ func TestDumpEnvelopeRejectsUnsupportedVersion(t *testing.T) {
 	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}
 	root := common.HexToHash("0x1234")
 	addEnvelopeTestBlock(f, root, 1)
-	version := clparams.GloasVersion + 1
+	version := clparams.HighestStateVersion + 1
 	envelope := testEnvelopeWithVersion(root, []byte{1, 2, 3}, version)
 
 	require.ErrorContains(t, f.DumpEnvelopeOnDisk(root, envelope), "unsupported execution payload envelope consensus version")
@@ -1570,7 +1601,7 @@ func TestReadEnvelopeRejectsUnsupportedFramingVersion(t *testing.T) {
 	addEnvelopeTestBlock(f, root, 1)
 	encoded, err := testEnvelopeWithTransaction(root, []byte{1}).EncodeSSZ(nil)
 	require.NoError(t, err)
-	writeEnvelopeTestFile(t, fs, root, clparams.GloasVersion+1, encoded)
+	writeEnvelopeTestFile(t, fs, root, clparams.HighestStateVersion+1, encoded)
 
 	_, err = f.ReadEnvelopeFromDisk(root)
 	require.ErrorContains(t, err, "unsupported execution payload envelope consensus version")
@@ -1703,11 +1734,11 @@ func TestReadEnvelopeValidatesDecodedEnvelopeAgainstConfig(t *testing.T) {
 	writeEnvelopeTestFile(t, fs, root, clparams.GloasVersion, encoded)
 
 	_, err = f.ReadEnvelopeFromDisk(root)
-	require.ErrorContains(t, err, "withdrawals: list has 17 elements, max 1")
+	require.ErrorContains(t, err, "list too big")
 	require.False(t, f.HasEnvelope(root))
 }
 
-func TestReadEnvelopeRejectsRequestsPastConsensusLimitWithinDecoderGuard(t *testing.T) {
+func TestReadEnvelopeRejectsRequestsPastConsensusLimit(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxWithdrawalRequestsPerPayload = 1
@@ -1722,7 +1753,7 @@ func TestReadEnvelopeRejectsRequestsPastConsensusLimitWithinDecoderGuard(t *test
 	writeEnvelopeTestFile(t, fs, root, clparams.GloasVersion, encoded)
 
 	_, err = f.ReadEnvelopeFromDisk(root)
-	require.ErrorContains(t, err, "withdrawals")
+	require.ErrorContains(t, err, "list too big")
 	require.False(t, f.HasEnvelope(root))
 	_, invalid := f.invalidEnvelopes.Load(root)
 	require.True(t, invalid)
@@ -1947,7 +1978,10 @@ func TestDumpEnvelopeRejectsPrunedRoot(t *testing.T) {
 	addEnvelopeTestBlock(f, newRoot, 3)
 	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(oldRoot), []byte{1}, 0o644))
 	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(newRoot), []byte{1}, 0o644))
+	require.True(t, f.RejectEnvelope(oldRoot))
 	require.NoError(t, f.Prune(2))
+	require.False(t, f.IsEnvelopeRejected(oldRoot))
+	require.False(t, f.RejectEnvelope(oldRoot))
 
 	require.Error(t, f.DumpEnvelopeOnDisk(oldRoot, testEnvelopeWithTransaction(oldRoot, []byte{1})))
 	exists, err := afero.Exists(fs, getEnvelopeFilename(oldRoot))
@@ -1955,7 +1989,93 @@ func TestDumpEnvelopeRejectsPrunedRoot(t *testing.T) {
 	require.False(t, exists)
 }
 
-func TestDumpEnvelopeDoesNotApplyLegacyTransactionLimit(t *testing.T) {
+func TestDumpEnvelopeAfterClose(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}
+	root := common.HexToHash("0x1")
+	addEnvelopeTestBlock(f, root, 1)
+	inFlightRoot := common.HexToHash("0x2")
+	addEnvelopeTestBlock(f, inFlightRoot, 2)
+	blockingFs := &envelopeBlockingRenameFs{Fs: fs, reached: make(chan struct{}), release: make(chan struct{})}
+	f.fs = blockingFs
+	releaseRename := sync.OnceFunc(func() { close(blockingFs.release) })
+	defer releaseRename()
+
+	dumpDone := make(chan error, 1)
+	go func() {
+		dumpDone <- f.DumpEnvelopeOnDisk(inFlightRoot, testEnvelopeWithTransaction(inFlightRoot, []byte{1}))
+	}()
+	waitEnvelopeTestSignal(t, blockingFs.reached, "envelope rename")
+
+	var existedAtClose bool
+	closeDone := make(chan error, 1)
+	go func() {
+		f.Close()
+		var err error
+		existedAtClose, err = afero.Exists(fs, getEnvelopeFilename(inFlightRoot))
+		closeDone <- err
+	}()
+	require.Eventually(t, func() bool {
+		if f.writeMu.TryRLock() {
+			f.writeMu.RUnlock()
+			return false
+		}
+		return true
+	}, time.Second, time.Millisecond)
+
+	releaseRename()
+	waitEnvelopeTestResult(t, dumpDone, "in-flight envelope dump")
+	waitEnvelopeTestResult(t, closeDone, "close")
+	assert.True(t, existedAtClose)
+
+	assert.ErrorIs(t, f.DumpEnvelopeOnDisk(root, testEnvelopeWithTransaction(root, []byte{1})), io.ErrClosedPipe)
+	for _, name := range []string{getEnvelopeFilename(root), getEnvelopeTempFilename(root)} {
+		exists, err := afero.Exists(fs, name)
+		require.NoError(t, err)
+		assert.False(t, exists, name)
+	}
+}
+
+func TestForcedDumpBeaconStateAfterClose(t *testing.T) {
+	anchorState := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))
+	root, err := anchorState.BlockRoot()
+	require.NoError(t, err)
+	fs := afero.NewMemMapFs()
+	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}
+
+	f.Close()
+
+	assert.ErrorIs(t, f.DumpBeaconStateOnDisk(root, anchorState, true), io.ErrClosedPipe)
+	for _, name := range []string{getBeaconStateFilename(root), getBeaconStateTempFilename(root)} {
+		exists, err := afero.Exists(fs, name)
+		require.NoError(t, err)
+		assert.False(t, exists, name)
+	}
+}
+
+func TestPruneAfterClose(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}
+	oldRoot := common.HexToHash("0x1")
+	newRoot := common.HexToHash("0x2")
+	addEnvelopeTestBlock(f, oldRoot, 1)
+	addEnvelopeTestBlock(f, newRoot, 3)
+	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(oldRoot), []byte{1}, 0o644))
+	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(newRoot), []byte{1}, 0o644))
+	require.NoError(t, f.DumpEnvelopeOnDisk(oldRoot, testEnvelopeWithTransaction(oldRoot, []byte{1})))
+
+	f.Close()
+
+	assert.ErrorIs(t, f.Prune(2), io.ErrClosedPipe)
+	for _, name := range []string{getBeaconStateFilename(oldRoot), getEnvelopeFilename(oldRoot)} {
+		exists, err := afero.Exists(fs, name)
+		require.NoError(t, err)
+		assert.True(t, exists, name)
+	}
+}
+
+func TestDumpEnvelopeAppliesConfiguredTransactionLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxTransactionsPerPayload = 1
 	fs := afero.NewMemMapFs()
@@ -1969,10 +2089,13 @@ func TestDumpEnvelopeDoesNotApplyLegacyTransactionLimit(t *testing.T) {
 	envelope.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	envelope.Payload.BlockAccessList = solid.NewByteListSSZ(cfg.MaxBytesPerTransaction)
 
+	require.ErrorContains(t, f.DumpEnvelopeOnDisk(root, &cltypes.SignedExecutionPayloadEnvelope{Message: envelope}), "too many transactions")
+
+	envelope.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
 	require.NoError(t, f.DumpEnvelopeOnDisk(root, &cltypes.SignedExecutionPayloadEnvelope{Message: envelope}))
 	decoded, err := f.ReadEnvelopeFromDisk(root)
 	require.NoError(t, err)
-	require.Len(t, decoded.Message.Payload.Transactions.UnderlyngReference(), 2)
+	require.Len(t, decoded.Message.Payload.Transactions.UnderlyngReference(), 1)
 }
 
 func TestDumpEnvelopeAcceptsProtocolValidProgressiveDepositCount(t *testing.T) {
@@ -2333,4 +2456,48 @@ func TestHeadFastPathRechecksRootAfterHeadMoves(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, uint64(1), out.Slot())
+}
+
+func TestPhase0ChainSegmentCommittees(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	first := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	second := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	require.NoError(t, utils.DecodeSSZSnappy(first, block1, int(clparams.Phase0Version)))
+	require.NoError(t, utils.DecodeSSZSnappy(second, block2, int(clparams.Phase0Version)))
+	cfg.AltairForkEpoch = second.Block.Slot/cfg.SlotsPerEpoch + 1
+	st := state.New(&cfg)
+	require.NoError(t, utils.DecodeSSZSnappy(st, anchor, int(clparams.Phase0Version)))
+	graph, err := NewForkGraphDisk(st, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{Beacon: true})
+	require.NoError(t, err)
+	g := graph.(*forkGraphDisk)
+	for _, block := range []*cltypes.SignedBeaconBlock{first, second} {
+		seg := beginStartedSegment(t, g, block)
+		if block == second {
+			require.Same(t, first, seg.parentBlock)
+		}
+		require.False(t, seg.buildLCUpdate)
+		seg.Transition()
+		post, result, err := g.CommitChainSegment(seg)
+		require.NoError(t, err)
+		require.Equal(t, Success, result)
+		require.Equal(t, clparams.Phase0Version, post.Version())
+		root, err := post.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, block.Block.StateRoot, common.Hash(root))
+		require.Nil(t, seg.lcBootstrap)
+		require.Nil(t, seg.lcUpdate)
+		require.Zero(t, seg.syncCommittees)
+		_, _, ok := g.GetSyncCommittees(cfg.SyncCommitteePeriod(block.Block.Slot))
+		require.False(t, ok)
+		_, ok = g.GetLightClientBootstrap(seg.blockRoot)
+		require.False(t, ok)
+		require.Nil(t, g.NewestLightClientUpdate())
+	}
+	t.Run("first Altair block", func(t *testing.T) {
+		child := cltypes.NewSignedBeaconBlock(&cfg, clparams.AltairVersion)
+		child.Block.Slot = cfg.AltairForkEpoch * cfg.SlotsPerEpoch
+		child.Block.ParentRoot = mustBlockRoot(t, second)
+		seg := beginStartedSegment(t, g, child)
+		require.False(t, seg.buildLCUpdate)
+	})
 }

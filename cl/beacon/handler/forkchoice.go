@@ -17,7 +17,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -33,27 +32,28 @@ func (a *ApiHandler) GetEthV2DebugBeaconHeads(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
 	}
+	optimistic, ok := a.forkchoiceStore.SelectedHeadOptimism(root)
+	if !ok {
+		return nil, beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("selected head payload variant is unavailable"))
+	}
 	return newBeaconResponse(
 		[]any{
 			map[string]any{
 				"slot":                 strconv.FormatUint(slot, 10),
 				"root":                 root,
-				"execution_optimistic": a.forkchoiceStore.IsRootOptimistic(root),
+				"execution_optimistic": optimistic,
 			},
 		},
 	), nil
 }
 
-func (a *ApiHandler) GetEthV1DebugBeaconForkChoice(w http.ResponseWriter, r *http.Request) {
+func (a *ApiHandler) GetEthV1DebugBeaconForkChoice(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
 	justifiedCheckpoint := a.forkchoiceStore.JustifiedCheckpoint()
 	finalizedCheckpoint := a.forkchoiceStore.FinalizedCheckpoint()
 	forkNodes := a.forkchoiceStore.ForkNodes()
-	if err := json.NewEncoder(w).Encode(map[string]any{
+	return map[string]any{
 		"justified_checkpoint": justifiedCheckpoint,
 		"finalized_checkpoint": finalizedCheckpoint,
 		"fork_choice_nodes":    forkNodes,
-	}); err != nil {
-		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
-		return
-	}
+	}, nil
 }

@@ -80,3 +80,20 @@ func displayOf(bytes []byte) []byte {
 
 	return bytes[:20]
 }
+
+func TestEncodedTrieValue(t *testing.T) {
+	for _, value := range []RlpEncodedBytes{{}, {0x00}, {0x7f}, {0x80}, {0x99}, {0xff}} {
+		want, err := EncodeToBytes([]byte(value))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		var prefix [8]byte
+		if err := value.ToDoubleRLP(&got, prefix[:]); err != nil {
+			t.Fatal(err)
+		}
+		if length := value.DoubleRLPLen(); length != len(want) || !bytes.Equal(got.Bytes(), want) {
+			t.Errorf("value %x encoded as %x (length %d), want %x (length %d)", value, got.Bytes(), length, want, len(want))
+		}
+	}
+}

@@ -79,8 +79,6 @@ func BenchmarkCall(b *testing.B) {
 	require.NoError(b, cfg.State.SetBalance(cfg.Origin, *uint256.NewInt(1e18), tracing.BalanceChangeUnspecified))
 	//cfg.EVMConfig.JumpDestCache = vm.NewJumpDestCache(128)
 
-	tmpdir := b.TempDir()
-
 	// Execute runs the deployed runtime code, so the constructor never initialises
 	// seller/value and every entry point hits the contract's pre-REVERT throw.
 	// Pinned so the benchmark cannot degrade further without failing; making it
@@ -90,7 +88,7 @@ func BenchmarkCall(b *testing.B) {
 		snap := cfg.State.PushSnapshot()
 		for range 400 {
 			for _, input := range inputs {
-				if _, _, err := Execute(code, input, cfg, tmpdir); !errors.Is(err, vm.ErrInvalidJump) {
+				if _, _, err := Execute(code, input, cfg); !errors.Is(err, vm.ErrInvalidJump) {
 					b.Fatalf("expected the contract throw, got %v", err)
 				}
 			}
@@ -287,7 +285,7 @@ func BenchmarkEVM_SWAP1(b *testing.B) {
 
 // benchState builds state on the parallel-execution path, the one staged sync
 // runs: the stateObject cache is off and reads resolve from the version map.
-func benchState(b *testing.B, reader state.StateReader) *state.IntraBlockState {
+func benchState(b *testing.B, reader state.StateReader) *state.TransactionState {
 	b.Helper()
 	statedb := state.NewWithVersionMap(reader, state.NewVersionMap(nil))
 	statedb.SetNoConflictDetection()

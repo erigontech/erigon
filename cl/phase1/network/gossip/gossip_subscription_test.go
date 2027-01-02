@@ -18,6 +18,7 @@ package gossip
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,7 +44,8 @@ type TopicSubscriptionsTestSuite struct {
 }
 
 func (s *TopicSubscriptionsTestSuite) SetupTest() {
-	ctx := context.Background()
+	var ctx context.Context
+	ctx, s.cancel = context.WithCancel(context.Background())
 	s.ctrl = gomock.NewController(s.T())
 
 	// Create actual libp2p host and pubsub
@@ -62,7 +64,6 @@ func (s *TopicSubscriptionsTestSuite) SetupTest() {
 	s.mockP2P.EXPECT().Pubsub().Return(s.ps).AnyTimes()
 	s.mockP2P.EXPECT().UpdateENRSyncNets(gomock.Any(), gomock.Any()).AnyTimes()
 
-	ctx, s.cancel = context.WithCancel(context.Background())
 	s.ts = NewTopicSubscriptions(ctx, s.mockP2P)
 }
 
@@ -79,10 +80,9 @@ func (s *TopicSubscriptionsTestSuite) TearDownTest() {
 }
 
 func (s *TopicSubscriptionsTestSuite) TestNewTopicSubscriptions() {
-	ts := NewTopicSubscriptions(context.Background(), s.mockP2P)
+	ts := NewTopicSubscriptions(s.T().Context(), s.mockP2P)
 	s.NotNil(ts)
 	s.NotNil(ts.subs)
-	s.NotNil(ts.toSubscribes)
 	s.Equal(s.mockP2P, ts.p2p)
 }
 
@@ -175,31 +175,6 @@ func (s *TopicSubscriptionsTestSuite) TestAdd_Duplicate() {
 	if s.Error(err) {
 		s.Contains(err.Error(), "topic already exists")
 	}
-}
-
-func (s *TopicSubscriptionsTestSuite) TestAdd_WithPendingSubscription() {
-	topic := "/eth2/abcd1234/beacon_block/ssz_snappy"
-	topicHandle, err := s.ps.Join(topic)
-	s.Require().NoError(err)
-
-	validator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
-		return pubsub.ValidationAccept
-	}
-
-	// Try to subscribe before adding the topic
-	futureExpiry := time.Now().Add(1 * time.Hour)
-	err = s.ts.SubscribeWithExpiry(topic, futureExpiry)
-	s.Error(err)
-	s.Contains(err.Error(), "topic not found")
-
-	// Now add the topic - it should automatically subscribe with the pending expiry
-	err = s.ts.Add(topic, topicHandle, validator)
-	s.NoError(err)
-
-	result := s.ts.Get(topic)
-	s.NotNil(result)
-	s.NotNil(result.sub) // Should be subscribed now
-	s.Equal(futureExpiry.Unix(), result.expiry.Unix())
 }
 
 func (s *TopicSubscriptionsTestSuite) TestRemove_Success() {
@@ -310,37 +285,45 @@ func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_Success() {
 	s.Equal(futureExpiry.Unix(), result.expiry.Unix())
 }
 
+func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_DoesNotBufferValidatedMessages() {
+	topic := "/eth2/abcd1234/beacon_block/ssz_snappy"
+	topicHandle, err := s.ps.Join(topic)
+	s.Require().NoError(err)
+
+	var validated atomic.Int32
+	validator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+		validated.Add(1)
+		return pubsub.ValidationAccept
+	}
+	s.Require().NoError(s.ps.RegisterTopicValidator(topic, validator))
+	s.Require().NoError(s.ts.Add(topic, topicHandle, validator))
+	s.Require().NoError(s.ts.SubscribeWithExpiry(topic, time.Now().Add(time.Hour)))
+
+	observer, err := topicHandle.Subscribe()
+	s.Require().NoError(err)
+	defer observer.Cancel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s.Require().NoError(topicHandle.Publish(ctx, []byte{0}))
+	_, err = observer.Next(ctx)
+	s.Require().NoError(err)
+	// The event loop delivers a message to all subscriptions before serving this request.
+	s.ps.GetTopics()
+
+	s.Equal(int32(1), validated.Load())
+	emptyCtx, emptyCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer emptyCancel()
+	msg, err := s.ts.Get(topic).sub.Next(emptyCtx)
+	s.Nil(msg)
+	s.ErrorIs(err, context.DeadlineExceeded)
+}
+
 func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_TopicNotFound() {
 	futureExpiry := time.Now().Add(1 * time.Hour)
 	err := s.ts.SubscribeWithExpiry("non_existent_topic", futureExpiry)
 	s.Error(err)
 	s.Contains(err.Error(), "topic not found")
-
-	// Verify it's added to toSubscribes
-	s.ts.mutex.RLock()
-	_, ok := s.ts.toSubscribes["non_existent_topic"]
-	s.ts.mutex.RUnlock()
-	s.True(ok)
-}
-
-func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_TopicNotFound_KeepsMaxPendingExpiry() {
-	topic := "non_existent_topic"
-	longExpiry := time.Now().Add(2 * time.Hour)
-	shortExpiry := time.Now().Add(1 * time.Hour)
-
-	err := s.ts.SubscribeWithExpiry(topic, longExpiry)
-	s.Error(err)
-	s.Contains(err.Error(), "topic not found")
-
-	err = s.ts.SubscribeWithExpiry(topic, shortExpiry)
-	s.Error(err)
-	s.Contains(err.Error(), "topic not found")
-
-	s.ts.mutex.RLock()
-	pendingExpiry, ok := s.ts.toSubscribes[topic]
-	s.ts.mutex.RUnlock()
-	s.True(ok)
-	s.Equal(longExpiry.Unix(), pendingExpiry.Unix())
 }
 
 func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_ExpiryInPast() {
@@ -568,6 +551,7 @@ func newStrictTopicSubscriptions(t *testing.T) (*TopicSubscriptions, *pubsub.Pub
 	ps, err := pubsub.NewGossipSub(t.Context(), h)
 	require.NoError(t, err)
 	mockP2P := mock_services.NewMockP2PManager(gomock.NewController(t))
+	mockP2P.EXPECT().Pubsub().Return(ps).AnyTimes()
 	return NewTopicSubscriptions(t.Context(), mockP2P), ps, mockP2P
 }
 

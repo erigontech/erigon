@@ -80,6 +80,10 @@ func (t *Tracer) Hooks() *tracing.Hooks {
 		OnSystemCallStartV2: t.OnSystemCallStartV2,
 		OnSystemCallEnd:     t.OnSystemCallEnd,
 		// State events
+		OnAccountAccess: t.OnAccountAccess,
+		OnAccountRead:   t.OnAccountRead,
+		OnDelegateRead:  t.OnDelegateRead,
+		OnStorageAccess: t.OnStorageAccess,
 		OnBalanceChange: t.OnBalanceChange,
 		OnNonceChangeV2: t.OnNonceChangeV2,
 		OnCodeChangeV2:  t.OnCodeChangeV2,
@@ -379,6 +383,44 @@ func (t *Tracer) OnSystemCallEnd() {
 	})
 }
 
+func (t *Tracer) OnAccountAccess(address accounts.Address) {
+	if t.recordOptions.DisableOnAccountAccessRecording {
+		return
+	}
+
+	if t.wrapped != nil && t.wrapped.Hooks != nil && t.wrapped.OnAccountAccess != nil {
+		t.wrapped.OnAccountAccess(address)
+	}
+	t.traces.Append(Trace{OnAccountAccess: &OnAccountAccessTrace{Address: address.Value()}})
+}
+
+func (t *Tracer) OnAccountRead(address accounts.Address) {
+	if t.recordOptions.DisableOnAccountReadRecording {
+		return
+	}
+
+	if t.wrapped != nil && t.wrapped.Hooks != nil && t.wrapped.OnAccountRead != nil {
+		t.wrapped.OnAccountRead(address)
+	}
+	t.traces.Append(Trace{OnAccountRead: &OnAccountReadTrace{Address: address.Value()}})
+}
+
+// OnDelegateRead belongs to the enter event that follows it, so it is forwarded only with that event.
+func (t *Tracer) OnDelegateRead(delegate accounts.Address) {
+	if t.recordOptions.DisableOnEnterRecording {
+		return
+	}
+	if t.wrapped != nil && t.wrapped.Hooks != nil && t.wrapped.OnDelegateRead != nil {
+		t.wrapped.OnDelegateRead(delegate)
+	}
+}
+
+func (t *Tracer) OnStorageAccess(address accounts.Address, slot accounts.StorageKey) {
+	if t.wrapped != nil && t.wrapped.Hooks != nil && t.wrapped.OnStorageAccess != nil {
+		t.wrapped.OnStorageAccess(address, slot)
+	}
+}
+
 func (t *Tracer) OnBalanceChange(address accounts.Address, oldBalance, newBalance uint256.Int, reason tracing.BalanceChangeReason) {
 	if t.recordOptions.DisableOnBalanceChangeRecording {
 		return
@@ -571,6 +613,8 @@ type RecordOptions struct {
 	DisableOnGenesisBlockRecording    bool
 	DisableOnSystemCallStartRecording bool
 	DisableOnSystemCallEndRecording   bool
+	DisableOnAccountAccessRecording   bool
+	DisableOnAccountReadRecording     bool
 	DisableOnBalanceChangeRecording   bool
 	DisableOnNonceChangeRecording     bool
 	DisableOnCodeChangeRecording      bool
@@ -603,6 +647,8 @@ type Trace struct {
 	OnSystemCallStart *OnSystemCallStartTrace `json:"onSystemCallStart,omitempty"`
 	OnSystemCallEnd   *OnSystemCallEndTrace   `json:"onSystemCallEnd,omitempty"`
 	// State events
+	OnAccountAccess *OnAccountAccessTrace `json:"onAccountAccess,omitempty"`
+	OnAccountRead   *OnAccountReadTrace   `json:"onAccountRead,omitempty"`
 	OnBalanceChange *OnBalanceChangeTrace `json:"onBalanceChange,omitempty"`
 	OnNonceChange   *OnNonceChangeTrace   `json:"onNonceChange,omitempty"`
 	OnCodeChange    *OnCodeChangeTrace    `json:"onCodeChange,omitempty"`
@@ -695,6 +741,14 @@ type OnGenesisBlockTrace struct {
 type OnSystemCallStartTrace struct{}
 
 type OnSystemCallEndTrace struct{}
+
+type OnAccountAccessTrace struct {
+	Address common.Address `json:"address"`
+}
+
+type OnAccountReadTrace struct {
+	Address common.Address `json:"address"`
+}
 
 type OnBalanceChangeTrace struct {
 	Address    common.Address `json:"address,omitempty"`

@@ -17,18 +17,18 @@
 package commitment
 
 import (
-	"bytes"
 	"context"
-	"fmt"
-	"slices"
+	"encoding/binary"
+	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 )
 
 func TestWarmuperFactoryMustNotOutliveCloseAndWait(t *testing.T) {
@@ -264,60 +264,79 @@ func TestCloseLeavesWorkChannelOpen(t *testing.T) {
 	}
 }
 
-type branchReadRecorder struct {
-	*MockState
-	read map[string]bool
+type limitedBranchContext struct {
+	noopPatriciaContext
+	data  []byte
+	calls int
 }
 
-func (r *branchReadRecorder) Branch(prefix []byte) ([]byte, kv.Step, error) {
-	r.read[string(prefix)] = true
-	return r.MockState.Branch(prefix)
+func (c *limitedBranchContext) Branch([]byte) ([]byte, kv.Step, error) {
+	c.calls++
+	if c.calls > 1 {
+		return nil, 0, nil
+	}
+	return c.data, 0, nil
 }
 
-func TestWarmupKeyReadsEveryBranchOnThePath(t *testing.T) {
+func TestWarmupKeyStopsAtOversizedLength(t *testing.T) {
+	extension := byte(branch.FieldExtension)
+	account := byte(branch.FieldExtension | branch.FieldAccountAddr | branch.FieldHash)
+	for _, tc := range []struct {
+		name string
+		data []byte
+		key  []byte
+	}{
+		{"selected extension 2^63", binary.AppendUvarint([]byte{0, 1, 0, 1, extension}, 1<<63), []byte{0}},
+		{"selected extension 2^64-1", binary.AppendUvarint([]byte{0, 1, 0, 1, extension}, math.MaxUint64), []byte{0}},
+		{"selected account 2^63", binary.AppendUvarint([]byte{0, 1, 0, 1, account}, 1<<63), make([]byte, 65)},
+		{"sibling extension 2^63", binary.AppendUvarint([]byte{0, 3, 0, 3, extension}, 1<<63), []byte{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &limitedBranchContext{data: tc.data}
+			w := &Warmuper{maxDepth: WarmupMaxDepth}
+			w.warmupKey(ctx, tc.key, 0)
+			require.Equal(t, 1, ctx.calls)
+		})
+	}
+}
+
+type blockingBranchContext struct {
+	PatriciaContext
+	entered chan struct{}
+	release chan struct{}
+	reads   atomic.Int32
+}
+
+func (c *blockingBranchContext) Branch([]byte) ([]byte, kv.Step, error) {
+	if c.reads.Add(1) == 1 {
+		close(c.entered)
+		<-c.release
+	}
+	return nil, 0, nil
+}
+
+func TestWarmuperCloseSkipsQueuedKeys(t *testing.T) {
 	t.Parallel()
-
-	ub := NewUpdateBuilder()
-	var newSlots [][]byte
-	for i := range 64 {
-		addr := fmt.Sprintf("%040x", i+1)
-		ub.Balance(addr, uint64(i+1))
-		slots := [...]int{300, 2, 2, 2, 2, 1, 1, 0}[i%8]
-		if slots == 0 {
-			newSlots = append(newSlots, decodeHex(addr+fmt.Sprintf("%064x", 1)))
+	const queued = 40
+	key := make([]byte, 64)
+	for round := range 20 {
+		trieCtx := &blockingBranchContext{entered: make(chan struct{}), release: make(chan struct{})}
+		w := NewWarmuper(context.Background(), WarmupConfig{
+			Enabled:    true,
+			CtxFactory: func(context.Context) (PatriciaContext, func()) { return trieCtx, nil },
+			NumWorkers: 1,
+			MaxDepth:   WarmupMaxDepth,
+		})
+		w.Start()
+		for range queued + 1 {
+			w.WarmKey(key, 0, 0)
 		}
-		for s := range slots {
-			ub.Storage(addr, fmt.Sprintf("%064x", i*1000+s+1), fmt.Sprintf("%02x", s%250+1))
+		<-trieCtx.entered
+		w.Close()
+		close(trieCtx.release)
+		w.CloseAndWait()
+		if got := trieCtx.reads.Load(); got != 1 {
+			t.Fatalf("round %d: %d branch reads after Close, want only the read in flight", round, got)
 		}
 	}
-	plainKeys, updates := ub.Build()
-	_, ms := sequentialRoot(t, plainKeys, updates)
-
-	w := &Warmuper{maxDepth: WarmupMaxDepth}
-	extensionHops, storageRootExtensions := 0, 0
-	for _, pk := range append(plainKeys, newSlots...) {
-		hk := KeyToHexNibbleHash(pk)
-		want := map[string]bool{}
-		var depths []int
-		for prefix := range ms.cm {
-			if nib := nibbles.CompactToHex([]byte(prefix)); len(nib) < len(hk) && bytes.HasPrefix(hk, nib) {
-				want[prefix] = true
-				depths = append(depths, len(nib))
-			}
-		}
-		slices.Sort(depths)
-		for i := 1; i < len(depths); i++ {
-			if depths[i] > depths[i-1]+1 && (depths[i-1] >= 64 || depths[i] < 64) {
-				extensionHops++
-			}
-			if depths[i-1] < 64 && depths[i] > 64 {
-				storageRootExtensions++
-			}
-		}
-		rec := &branchReadRecorder{MockState: ms, read: map[string]bool{}}
-		w.warmupKey(rec, hk, 0)
-		require.Equal(t, want, rec.read, "plain key %x", pk)
-	}
-	require.NotZero(t, extensionHops, "fixture must carry extension nodes between branches")
-	require.NotZero(t, storageRootExtensions, "fixture must carry storage roots that are extension nodes")
 }

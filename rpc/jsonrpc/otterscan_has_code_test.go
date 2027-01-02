@@ -64,7 +64,7 @@ func TestHasCodeAnswersAboutEndOfBlock(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, hasCode)
 
-			code, err := eth.GetCode(m.Ctx, contractAddr, &selector)
+			code, err := ethGetCode(eth, m.Ctx, contractAddr, &selector)
 			require.NoError(t, err)
 			require.Equal(t, len(code) > 0, hasCode, "must agree with eth_getCode")
 		})

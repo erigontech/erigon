@@ -18,6 +18,7 @@ package mdbxtest
 
 import (
 	"context"
+	"maps"
 	"os"
 	"testing"
 
@@ -30,17 +31,25 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx"
 )
 
-// InMem is InMem tuned for tests: the temp dir is left to the testing framework,
-// and the map size is capped because parallel unit tests pile 16GB VA
+// InMem is InMem tuned for tests: the map size is capped because parallel unit tests pile 16GB VA
 // reservations into the Go race heap window ("too many address space collisions
 // for -race mode"). Benchmarks run sequentially and can need the full map.
 func InMem(tb testing.TB, opts mdbx.MdbxOpts, tmpDir string) mdbx.MdbxOpts {
 	tb.Helper()
-	opts = opts.InMem(tmpDir).AutoRemove(false).DirtySpace(uint64(2 * datasize.MB))
+	opts = opts.InMem(tmpDir).DirtySpace(uint64(2 * datasize.MB))
 	if _, isBench := tb.(*testing.B); !isBench {
 		opts = opts.MapSize(1 * datasize.GB)
 	}
 	return opts
+}
+
+// LegacyDomainVals gives domain values tables the flags they had before schema 7.2.
+func LegacyDomainVals(tables kv.TableCfg) kv.TableCfg {
+	tables = maps.Clone(tables)
+	for _, name := range []string{kv.TblAccountVals, kv.TblStorageVals, kv.TblCommitmentVals, kv.TblReceiptVals} {
+		tables[name] = kv.TableCfgItem{Flags: kv.DupSort}
+	}
+	return tables
 }
 
 func inMemOpts(tb testing.TB, tmpDir string, label kv.Label) mdbx.MdbxOpts {

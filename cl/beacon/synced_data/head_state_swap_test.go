@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,47 +52,71 @@ func bigValidatorState(t *testing.T, n int) *state.CachingBeaconState {
 	return s
 }
 
-// TestViewHeadStateDoesNotWaitForHeadStateCopy proves that a ViewHeadState
-// reader is not blocked for the duration of a concurrent writer's copy -
-// only for the swap. Uses copyHookForTest to pause the writer at an exact
-// point inside its critical section, so the read is proven to overlap the
-// copy rather than merely hoped to.
-func TestViewHeadStateDoesNotWaitForHeadStateCopy(t *testing.T) {
-	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
-	require.NoError(t, manager.OnHeadStateWithBlockRoot(bigValidatorState(t, 1), common.Hash{0x01}))
-
-	writerPaused := make(chan struct{})
-	releaseWriter := make(chan struct{})
+// pausePublishInCopy starts a real publish of next and returns once it is paused just before its copy. Later copies
+// are not paused, so a second writer that is not serialized behind the first runs to completion. release resumes the
+// paused publish and returns its error.
+func pausePublishInCopy(t *testing.T, manager *SyncedDataManager, next *state.CachingBeaconState, root common.Hash) (release func() error) {
+	t.Helper()
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	var first atomic.Bool
 	copyHookForTest = func() {
-		close(writerPaused)
-		<-releaseWriter
+		if first.CompareAndSwap(false, true) {
+			close(paused)
+			<-resume
+		}
 	}
 	t.Cleanup(func() { copyHookForTest = nil })
-
-	writerDone := make(chan struct{})
-	var writeErr error
-	next := bigValidatorState(t, 1)
-	go func() {
-		defer close(writerDone)
-		writeErr = manager.OnHeadStateWithBlockRoot(next, common.Hash{0x02})
-	}()
-	<-writerPaused
-
-	readDone := make(chan error, 1)
-	go func() {
-		readDone <- manager.ViewHeadState(func(*state.CachingBeaconState) error { return nil })
-	}()
-
-	select {
-	case err := <-readDone:
-		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("ViewHeadState did not complete while the writer was paused before its copy")
+	resumeOnce := sync.OnceFunc(func() { close(resume) })
+	t.Cleanup(resumeOnce)
+	done := make(chan error, 1)
+	go func() { done <- manager.OnHeadStateWithBlockRoot(next, root) }()
+	<-paused
+	return func() error {
+		resumeOnce()
+		return <-done
 	}
+}
 
-	close(releaseWriter)
-	<-writerDone
-	require.NoError(t, writeErr)
+// requireWaiting fails if done completes while the publish it must wait for is paused. A correct implementation
+// never completes here, so the bound only limits how long a broken one has to show itself.
+func requireWaiting(t *testing.T, done <-chan error, msg string) {
+	t.Helper()
+	select {
+	case err := <-done:
+		t.Fatalf("%s (err=%v)", msg, err)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// Readers wait only for the pointer swap, not for a writer's copy. ViewHeadState is gated by mu, the other accessors
+// by accessLock.
+func TestHeadStateReadersDoNotWaitForHeadStateCopy(t *testing.T) {
+	for name, read := range map[string]func(*SyncedDataManager) error{
+		"ViewHeadState": func(m *SyncedDataManager) error {
+			return m.ViewHeadState(func(*state.CachingBeaconState) error { return nil })
+		},
+		"CommitteeCount": func(m *SyncedDataManager) error {
+			m.CommitteeCount(0)
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+			require.NoError(t, manager.OnHeadStateWithBlockRoot(bigValidatorState(t, 1), common.Hash{0x01}))
+			release := pausePublishInCopy(t, manager, bigValidatorState(t, 1), common.Hash{0x02})
+
+			readDone := make(chan error, 1)
+			go func() { readDone <- read(manager) }()
+			select {
+			case err := <-readDone:
+				require.NoError(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not complete while a writer was paused before its copy", name)
+			}
+			require.NoError(t, release())
+		})
+	}
 }
 
 // TestOnHeadStateWithBlockRootColdStart verifies that the first update
@@ -188,43 +213,32 @@ func TestFailedHeadUpdateKeepsHead(t *testing.T) {
 	}))
 }
 
-// TestOnHeadStateWithBlockRootSerializesConcurrentWriters verifies that a
-// writer cannot be overtaken and overwritten by a writer that starts later.
-// Deterministic: holds writeLock directly to represent a writer already
-// inside its critical section, rather than racing on timing.
+// A writer that starts while another is copying waits for it, so the later writer's state is the one left published.
 func TestOnHeadStateWithBlockRootSerializesConcurrentWriters(t *testing.T) {
 	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	require.NoError(t, manager.OnHeadStateWithBlockRoot(bigValidatorState(t, 1), common.Hash{0x00}))
-
-	manager.writeLock.Lock() // represents a writer already inside publishHeadState
+	first := bigValidatorState(t, 1)
+	require.NoError(t, first.SetSlot(100))
+	releaseFirst := pausePublishInCopy(t, manager, first, common.Hash{0xaa})
 
 	second := bigValidatorState(t, 1)
 	require.NoError(t, second.SetSlot(200))
 	secondDone := make(chan error, 1)
-	go func() {
-		secondDone <- manager.OnHeadStateWithBlockRoot(second, common.Hash{0xbb})
-	}()
+	go func() { secondDone <- manager.OnHeadStateWithBlockRoot(second, common.Hash{0xbb}) }()
+	requireWaiting(t, secondDone, "a second writer completed while the first was copying its state")
 
-	select {
-	case err := <-secondDone:
-		t.Fatalf("second writer completed (err=%v) while writeLock was still held", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-
-	first := bigValidatorState(t, 1)
-	require.NoError(t, first.SetSlot(100))
-	firstCopy, err := first.Copy()
-	require.NoError(t, err)
-	manager.mu.Lock()
-	manager.previousHeadState = manager.headState
-	manager.headState = firstCopy
-	manager.stateHead.Store(&headIdentity{root: common.Hash{0xaa}, slot: first.Slot()})
-	manager.mu.Unlock()
-	manager.writeLock.Unlock()
-
+	require.NoError(t, releaseFirst())
 	require.NoError(t, <-secondDone)
+	root, slot, ok := manager.StateHead()
+	require.True(t, ok)
+	require.Equal(t, common.Hash{0xbb}, root)
+	require.Equal(t, uint64(200), slot)
 	require.NoError(t, manager.ViewHeadState(func(headState *state.CachingBeaconState) error {
-		require.Equal(t, uint64(200), headState.Slot(), "the writer that started later must not be overwritten by the writer that released writeLock first")
+		require.Equal(t, uint64(200), headState.Slot())
+		return nil
+	}))
+	require.NoError(t, manager.ViewPreviousHeadState(func(headState *state.CachingBeaconState) error {
+		require.Equal(t, uint64(100), headState.Slot())
 		return nil
 	}))
 }
@@ -271,41 +285,24 @@ func TestOnHeadStateSerializesAgainstOnHeadStateWithBlockRoot(t *testing.T) {
 	}))
 }
 
-// TestUnsetHeadStateSerializesWithPublish verifies that UnsetHeadState
-// cannot land in the middle of an in-flight publish and then be resurrected
-// by it: it must either fully precede or fully follow any given publish.
+// UnsetHeadState called during a publish waits for it, so the publish cannot bring the head state back afterwards.
 func TestUnsetHeadStateSerializesWithPublish(t *testing.T) {
 	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	require.NoError(t, manager.OnHeadStateWithBlockRoot(bigValidatorState(t, 1), common.Hash{0x00}))
-
-	manager.writeLock.Lock() // represents a publish already inside its critical section
-
-	unsetDone := make(chan struct{})
-	go func() {
-		defer close(unsetDone)
-		manager.UnsetHeadState()
-	}()
-
-	select {
-	case <-unsetDone:
-		t.Fatal("UnsetHeadState completed while writeLock was still held by an in-flight publish")
-	case <-time.After(20 * time.Millisecond):
-	}
-
 	published := bigValidatorState(t, 1)
 	require.NoError(t, published.SetSlot(100))
-	copied, err := published.Copy()
-	require.NoError(t, err)
-	manager.mu.Lock()
-	manager.previousHeadState = manager.headState
-	manager.headState = copied
-	manager.stateHead.Store(&headIdentity{root: common.Hash{0xaa}, slot: published.Slot()})
-	manager.mu.Unlock()
-	manager.writeLock.Unlock()
+	releasePublish := pausePublishInCopy(t, manager, published, common.Hash{0xaa})
 
+	unsetDone := make(chan error, 1)
+	go func() {
+		manager.UnsetHeadState()
+		unsetDone <- nil
+	}()
+	requireWaiting(t, unsetDone, "UnsetHeadState completed while a publish was copying its state")
+
+	require.NoError(t, releasePublish())
 	<-unsetDone
-	require.True(t, manager.Syncing(),
-		"UnsetHeadState must not be resurrected by a publish that was already in flight when it was called")
+	require.True(t, manager.Syncing(), "a publish that was in flight must not bring the head state back after UnsetHeadState")
 }
 
 // TestOnHeadStateWithBlockRootConcurrentReadWrite races real writers against
@@ -385,6 +382,19 @@ func TestOnOwnedHeadStateWithBlockRootCopyOwnedCopyRotation(t *testing.T) {
 	require.NotSame(t, copyInput, manager.headState)
 	require.Same(t, owned, manager.previousHeadState)
 	require.Same(t, formerHead, manager.spareHeadState)
+}
+
+// The owned path drops a state on every head change; keeping it lets the next head be copied into its buffers.
+func TestOwnedPublishKeepsTheDroppedStateForTheNextCopy(t *testing.T) {
+	manager := NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+	first := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, manager.OnOwnedHeadStateWithBlockRoot(first, common.Hash{0x01}))
+	require.NoError(t, manager.OnOwnedHeadStateWithBlockRoot(state.New(&clparams.MainnetBeaconConfig), common.Hash{0x02}))
+	require.Nil(t, manager.TakeSpareHeadState())
+
+	require.NoError(t, manager.OnOwnedHeadStateWithBlockRoot(state.New(&clparams.MainnetBeaconConfig), common.Hash{0x03}))
+	require.Same(t, first, manager.TakeSpareHeadState())
+	require.Nil(t, manager.TakeSpareHeadState(), "a taken state is no longer managed")
 }
 
 func TestOnOwnedHeadStateWithBlockRootDemotesOwnedHead(t *testing.T) {

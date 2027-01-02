@@ -26,6 +26,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/p2p/discover/v4wire"
@@ -37,80 +38,82 @@ func TestUDPv4_Lookup(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPTest(t)
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPTest(t)
 
-	// Lookup on empty table returns no nodes.
-	targetKey, _ := v4wire.DecodePubkey(crypto.S256(), lookupTestnet.target)
-	if results := test.udp.LookupPubkey(targetKey); len(results) > 0 {
-		t.Fatalf("lookup on empty table returned %d results: %#v", len(results), results)
-	}
+		// Lookup on empty table returns no nodes.
+		targetKey, _ := v4wire.DecodePubkey(crypto.S256(), lookupTestnet.target)
+		if results := test.udp.LookupPubkey(targetKey); len(results) > 0 {
+			t.Fatalf("lookup on empty table returned %d results: %#v", len(results), results)
+		}
 
-	// Seed table with initial node.
-	fillTable(test.table, []*enode.Node{lookupTestnet.node(256, 0)}, true)
+		// Seed table with initial node.
+		fillTable(test.table, []*enode.Node{lookupTestnet.node(256, 0)}, true)
 
-	// Start the lookup.
-	resultC := make(chan []*enode.Node, 1)
-	go func() {
-		resultC <- test.udp.LookupPubkey(targetKey)
-		test.close()
-	}()
+		// Start the lookup.
+		resultC := make(chan []*enode.Node, 1)
+		go func() {
+			resultC <- test.udp.LookupPubkey(targetKey)
+			test.close()
+		}()
 
-	// Answer lookup packets.
-	serveTestnet(test, lookupTestnet)
+		// Answer lookup packets.
+		serveTestnet(test, lookupTestnet)
 
-	// Verify result nodes.
-	results := <-resultC
-	t.Logf("results:")
-	for _, e := range results {
-		t.Logf("  ld=%d, %x", enode.LogDist(lookupTestnet.target.ID(), e.ID()), e.ID().Bytes())
-	}
-	if len(results) != bucketSize {
-		t.Errorf("wrong number of results: got %d, want %d", len(results), bucketSize)
-	}
-	checkLookupResults(t, lookupTestnet, results)
+		// Verify result nodes.
+		results := <-resultC
+		t.Logf("results:")
+		for _, e := range results {
+			t.Logf("  ld=%d, %x", enode.LogDist(lookupTestnet.target.ID(), e.ID()), e.ID().Bytes())
+		}
+		if len(results) != bucketSize {
+			t.Errorf("wrong number of results: got %d, want %d", len(results), bucketSize)
+		}
+		checkLookupResults(t, lookupTestnet, results)
+	})
 }
 
 func TestUDPv4_LookupIterator(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
-	t.Parallel()
-	test := newUDPTest(t)
-	var wg sync.WaitGroup
-	defer func() {
-		test.close()
-		wg.Wait()
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		test := newUDPTest(t)
+		var wg sync.WaitGroup
+		defer func() {
+			test.close()
+			wg.Wait()
+		}()
 
-	// Seed table with initial nodes.
-	bootnodes := make([]*enode.Node, len(lookupTestnet.dists[256]))
-	for i := range lookupTestnet.dists[256] {
-		bootnodes[i] = lookupTestnet.node(256, i)
-	}
-	fillTable(test.table, bootnodes, true)
-	wg.Go(func() {
-		serveTestnet(test, lookupTestnet)
+		// Seed table with initial nodes.
+		bootnodes := make([]*enode.Node, len(lookupTestnet.dists[256]))
+		for i := range lookupTestnet.dists[256] {
+			bootnodes[i] = lookupTestnet.node(256, i)
+		}
+		fillTable(test.table, bootnodes, true)
+		wg.Go(func() {
+			serveTestnet(test, lookupTestnet)
+		})
+
+		// Create the iterator and collect the nodes it yields.
+		iter := test.udp.RandomNodes()
+		seen := make(map[enode.ID]*enode.Node)
+		for limit := lookupTestnet.len(); iter.Next() && len(seen) < limit; {
+			seen[iter.Node().ID()] = iter.Node()
+		}
+		iter.Close()
+
+		// Check that all nodes in lookupTestnet were seen by the iterator.
+		results := make([]*enode.Node, 0, len(seen))
+		for _, n := range seen {
+			results = append(results, n)
+		}
+		sortByID(results)
+		want := lookupTestnet.nodes()
+		if err := checkNodesEqual(results, want); err != nil {
+			t.Fatal(err)
+		}
 	})
-
-	// Create the iterator and collect the nodes it yields.
-	iter := test.udp.RandomNodes()
-	seen := make(map[enode.ID]*enode.Node)
-	for limit := lookupTestnet.len(); iter.Next() && len(seen) < limit; {
-		seen[iter.Node().ID()] = iter.Node()
-	}
-	iter.Close()
-
-	// Check that all nodes in lookupTestnet were seen by the iterator.
-	results := make([]*enode.Node, 0, len(seen))
-	for _, n := range seen {
-		results = append(results, n)
-	}
-	sortByID(results)
-	want := lookupTestnet.nodes()
-	if err := checkNodesEqual(results, want); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // TestUDPv4_LookupIteratorClose checks that lookupIterator ends when its Close
@@ -158,21 +161,19 @@ func TestUDPv4_LookupIteratorClose(t *testing.T) {
 }
 
 func serveTestnet(test *udpTest, testnet *preminedTestnet) {
+	// Every reply may come back as errUnsolicitedReply: the reply matcher has a
+	// hard respTimeout deadline and this goroutine can be descheduled past it.
+	// Dropping a reply only costs the caller one lookup round.
 	for done := false; !done; {
 		done = test.waitPacketOut(func(p v4wire.Packet, to netip.AddrPort, hash []byte) {
 			n, key := testnet.nodeByAddr(to)
 			switch p.(type) {
 			case *v4wire.Ping:
-				// Tolerate errUnsolicitedReply for Pong: under CI load, the
-				// reply matcher's 500ms timeout can fire before serveTestnet
-				// gets scheduled to send the Pong back. A late Pong is
-				// harmless for the lookup test — the node will simply be
-				// re-pinged on the next round.
 				test.packetInFromTolerate(key, to, &v4wire.Pong{Expiration: futureExp, ReplyTok: hash}, errUnsolicitedReply)
 			case *v4wire.Findnode:
 				dist := enode.LogDist(n.ID(), testnet.target.ID())
 				nodes := testnet.nodesAtDistance(dist - 1)
-				test.packetInFrom(nil, key, to, &v4wire.Neighbors{Expiration: futureExp, Nodes: nodes})
+				test.packetInFromTolerate(key, to, &v4wire.Neighbors{Expiration: futureExp, Nodes: nodes}, errUnsolicitedReply)
 			}
 		})
 	}

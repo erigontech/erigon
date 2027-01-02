@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -43,16 +44,20 @@ type BlobStorage interface {
 	BlobSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, idx uint64) (bool, error)
 	WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error // Used for P2P networking
 	KzgCommitmentsCount(ctx context.Context, blockRoot common.Hash) (uint32, error)
-	PruneBelow(slot uint64) error
+	PruneBelow(ctx context.Context, slot uint64) error
+	KeepHistory(ctx context.Context, floor, window uint64) (end uint64, err error)
+	ForgetHistory(ctx context.Context) error
 }
 
 type BlobStore struct {
 	bucketStore
 	slotLocks
-	db kv.RwDB
+	db          kv.RwDB
+	keepBelow   atomic.Uint64
+	historyRead atomic.Bool
 }
 
-func NewBlobStore(db kv.RwDB, fs afero.Fs) BlobStorage {
+func NewBlobStore(db kv.RwDB, fs afero.Fs) *BlobStore {
 	bs := &BlobStore{db: db}
 	bs.bucketStore.init(fs)
 	bs.dropRows = deleteRootRows(db, kv.BlockRootToKzgCommitments)
@@ -93,6 +98,9 @@ func (bs *BlobStore) WriteBlobSidecars(ctx context.Context, blockRoot common.Has
 		defer bs.finishWrite()
 		err := func() error {
 			defer lock.Unlock()
+			if bs.closed {
+				return io.ErrClosedPipe
+			}
 			for _, blobSidecar := range blobSidecars {
 				if _, err := bs.writeAdmitted(blobSidecar.SignedBlockHeader.Header.Slot, blockRoot, blobSidecar.Index, blobSidecar); err != nil {
 					return err
@@ -103,19 +111,19 @@ func (bs *BlobStore) WriteBlobSidecars(ctx context.Context, blockRoot common.Has
 		if err != nil {
 			return err
 		}
+	} else {
+		bs.pruneMutex.RLock()
+		defer bs.pruneMutex.RUnlock()
+		if bs.closed {
+			return io.ErrClosedPipe
+		}
 	}
 	val := make([]byte, 4)
 	binary.LittleEndian.PutUint32(val, uint32(len(blobSidecars)))
-	tx, err := bs.db.BeginRw(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	// Wait for the blob to be written on disk and then write the index on mdbx
-	if err := tx.Put(kv.BlockRootToKzgCommitments, blockRoot[:], val); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return bs.db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.BlockRootToKzgCommitments, blockRoot[:], val)
+	})
 }
 
 // ReadBlobSidecars reads the sidecars from the database. it assumes that all blobSidecars are for the same blockRoot and we have all of them.
@@ -154,8 +162,71 @@ func (bs *BlobStore) ReadBlobSidecars(ctx context.Context, slot uint64, blockRoo
 	return blobSidecars, true, nil
 }
 
-func (bs *BlobStore) PruneBelow(slot uint64) error {
-	return bs.pruneBelow(slot)
+func (bs *BlobStore) PruneBelow(ctx context.Context, slot uint64) error {
+	return bs.pruneBetween(ctx, bs.keepBelow.Load(), slot)
+}
+
+func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uint64, error) {
+	if bs.historyRead.Load() {
+		return 0, nil
+	}
+	if err := bs.startMaintenance(); err != nil {
+		return 0, err
+	}
+	defer bs.maintenance.Done()
+	buckets, err := bs.buckets()
+	if err != nil {
+		return 0, err
+	}
+	var end uint64
+	if err := bs.db.Update(ctx, func(tx kv.RwTx) error {
+		stored, err := tx.GetOne(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
+		if err != nil {
+			return err
+		}
+		if len(stored) > 0 {
+			if len(stored) != 8 {
+				return fmt.Errorf("incorrect length of caplin blobs history end: %d", len(stored))
+			}
+			end = binary.BigEndian.Uint64(stored)
+			return nil
+		}
+		end = historyEnd(buckets, floor, window)
+		return tx.Put(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey, binary.BigEndian.AppendUint64(nil, end))
+	}); err != nil {
+		return 0, err
+	}
+	bs.keepBelow.Store(end)
+	bs.historyRead.Store(true)
+	if len(buckets) == 0 || buckets[0] >= end/subdivisionSlot {
+		return 0, nil
+	}
+	return end, nil
+}
+
+func (bs *BlobStore) ForgetHistory(ctx context.Context) error {
+	if err := bs.startMaintenance(); err != nil {
+		return err
+	}
+	defer bs.maintenance.Done()
+	return bs.db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Delete(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
+	})
+}
+
+func historyEnd(buckets []uint64, floor, window uint64) (end uint64) {
+	for i, bucket := range buckets {
+		if bucket >= floor/subdivisionSlot {
+			break
+		}
+		old := (bucket+1)*subdivisionSlot+window < floor
+		joined := i > 0 && bucket == buckets[i-1]+1
+		if !old && !joined {
+			break
+		}
+		end = (bucket + 1) * subdivisionSlot
+	}
+	return end
 }
 
 func (bs *BlobStore) BlobSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, idx uint64) (bool, error) {
@@ -186,6 +257,10 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 	lock := bs.forSlot(slot)
 	lock.Lock()
 	defer lock.Unlock()
+	if err := bs.startMaintenance(); err != nil {
+		return err
+	}
+	defer bs.maintenance.Done()
 
 	tx, err := bs.db.BeginRw(ctx)
 	if err != nil {
@@ -218,6 +293,22 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 		firstErr = err
 	}
 	return firstErr
+}
+
+// BlobsStored reports whether the store holds every sidecar of a block. The count row alone is
+// not enough: an operator can delete bucket folders by hand, which keeps the row.
+func BlobsStored(ctx context.Context, storage BlobStorage, slot uint64, root common.Hash, commitments int) (bool, error) {
+	count, err := storage.KzgCommitmentsCount(ctx, root)
+	if err != nil || count != uint32(commitments) {
+		return false, err
+	}
+	for idx := range commitments {
+		present, err := storage.BlobSidecarExists(ctx, slot, root, uint64(idx))
+		if err != nil || !present {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 type sidecarsPayload struct {

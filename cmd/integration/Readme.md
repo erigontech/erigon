@@ -64,15 +64,14 @@ In Erigon3 - better do `rm -rf chaindata`
 In Erigon3 - better do `rm -rf chaindata`
 
 ```sh
-0. You will need 2x disk space (can be different disks).
+0. You will need 2x disk space (can be different disks). Step 5 needs space for one more chaindata on the new disk.
 1. Stop Erigon
-2. Create new db with new --db.pagesize:
-ONLY_CREATE_DB=true ./build/bin/erigon --datadir=/erigon-new/ --chain="$CHAIN" --db.pagesize=8kb --db.size.limit=12T
-# if erigon doesn't stop after 1 min. just stop it.
-3. Build integration: cd erigon; make integration
-5. Run: ./build/bin/integration mdbx_to_mdbx --datadir /existing/erigon/path/ --chaindata /existing/erigon/path/chaindata/ --chaindata.to /erigon-new/chaindata/
-6. cp -R /existing/erigon/path/snapshots /erigon-new/snapshots
-7. start erigon in new datadir as usually
+2. Build integration: cd erigon; make integration
+3. Run: ./build/bin/integration mdbx_to_mdbx --datadir /existing/erigon/path/ --chaindata /existing/erigon/path/chaindata/ --chaindata.to /erigon-new/chaindata/
+# it creates /erigon-new/chaindata with the tables and the page size of the existing db
+4. cp -R /existing/erigon/path/snapshots /erigon-new/snapshots
+5. To change the page size: ./build/bin/erigon db compact --datadir=/erigon-new/ --db.pagesize=8kb
+6. start erigon in new datadir as usually
 ```
 
 ## Recover db from some bad state
@@ -119,11 +118,29 @@ integration stage_exec
 # Option 2 is good 
 ```
 
+## Verify a v3 commitment history record
+
+`integration commitment verify --history` samples one point in each history file, and `--asof` accepts other comma-separated txNums to check.
+
 ## How to re-gen CommitmentDomain
 
 ```sh
 integration commitment rebuild
 ```
+
+When rebuilding the v3 commitment trie without history, Erigon caps
+top-level storage workers at one per 4 GiB, with a minimum of one. It uses
+the smallest of total RAM, the cgroup limit and any startup `GOMEMLIMIT`.
+Large tasks can start extra workers. Legacy commitment files select the
+legacy trie by default.
+
+One Linux mainnet run at `e9ed503d8fd` used `ERIGON_COMMITMENT_V3=true`
+and `--no-history` to rebuild 10,112 steps on 16 logical CPUs. The cgroup
+reached its 96 GiB limit.
+The largest Go heap sample in `GODEBUG=gctrace=1` was 68,404 MiB.
+GNU `time -v` recorded a peak resident set size of 98.6 GiB. This includes
+mapped snapshot pages. Linux can [charge shared pages to a different cgroup](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-ownership).
+This run does not establish a minimum RAM requirement.
 
 ## How to re-generate optional Domain/Index
 

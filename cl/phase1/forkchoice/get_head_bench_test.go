@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -88,7 +89,8 @@ func runHeadBench(b *testing.B, getHead func(b *testing.B), recordBlock func()) 
 	})
 }
 
-func BenchmarkGetHeadPreGloas(b *testing.B) {
+// newPreGloasHeadTestStore returns a pre-Gloas store whose justified checkpoint is epoch 10 at slot 320.
+func newPreGloasHeadTestStore() (*ForkChoiceStore, *headSnapshotForkGraph, solid.Checkpoint) {
 	f, graph := newHeadSnapshotTestStore()
 	cfg := *f.beaconCfg
 	cfg.GloasForkEpoch = math.MaxUint64
@@ -101,6 +103,14 @@ func BenchmarkGetHeadPreGloas(b *testing.B) {
 	f.justifiedCheckpoint.Store(justified)
 	graph.currentJustified = justified
 	f.unrealizedJustifications.Store(justified.Root, justified)
+	return f, graph, justified
+}
+
+// newPreGloasHeadBenchStore returns a pre-Gloas store with a 96-block chain above the justified block and a
+// proposer boost on its tip. It returns the justified checkpoint and the last 32 block roots.
+func newPreGloasHeadBenchStore() (*ForkChoiceStore, solid.Checkpoint, []common.Hash) {
+	f, graph, justified := newPreGloasHeadTestStore()
+	cfg := *f.beaconCfg
 	parent := justified.Root
 	var roots []common.Hash
 	for i := range 96 {
@@ -112,12 +122,16 @@ func BenchmarkGetHeadPreGloas(b *testing.B) {
 		parent = root
 	}
 	f.headSet[parent] = struct{}{}
-	f.timeMs.Store((graph.headers[parent].Slot + 1) * cfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun((graph.headers[parent].Slot + 1) * cfg.SecondsPerSlot * 1000)
 	f.proposerBoostRoot.Store(parent)
+	return f, justified, roots[len(roots)-32:]
+}
 
+func BenchmarkGetHeadPreGloas(b *testing.B) {
+	f, justified, recent := newPreGloasHeadBenchStore()
 	epoch := uint64(11)
 	message := func(root common.Hash) LatestMessage { return LatestMessage{Epoch: epoch, Root: root} }
-	votes := newHeadBenchVotes(f, roots[len(roots)-32:], message)
+	votes := newHeadBenchVotes(f, recent, message)
 	f.checkpointStates.Store(justified, votes.cs)
 	runHeadBench(b, func(b *testing.B) {
 		f.headHash = common.Hash{}
@@ -143,20 +157,58 @@ func BenchmarkGetHeadGloas(b *testing.B) {
 		parent = root
 	}
 	slot := uint64(33 + 95)
-	f.timeMs.Store((slot + 1) * f.beaconCfg.SecondsPerSlot * 1000)
+	f.setTimeWithSlotStartsRun((slot + 1) * f.beaconCfg.SecondsPerSlot * 1000)
 
 	message := func(root common.Hash) LatestMessage {
 		return LatestMessage{Slot: slot, Root: root, PayloadPresent: true}
 	}
 	votes := newHeadBenchVotes(f, roots[len(roots)-32:], message)
 	f.checkpointStates.Store(v.justified, votes.cs)
-	runHeadBench(b, func(b *testing.B) {
+	getHead := func(b *testing.B) {
 		f.headHash = common.Hash{}
 		if _, _, err := f.getHeadGloas(false); err != nil {
 			b.Fatal(err)
 		}
-	}, func() {
+	}
+	runHeadBench(b, getHead, func() {
 		slot++
 		votes.recordBlockVotes(message)
+	})
+	b.Run("checkpoint-change", func(b *testing.B) {
+		next := *votes.cs
+		current, other := votes.cs, &next
+		for b.Loop() {
+			current, other = other, current
+			f.checkpointStates.Store(v.justified, current)
+			getHead(b)
+		}
+	})
+}
+
+func BenchmarkSelectHead(b *testing.B) {
+	b.Run("chain", func(b *testing.B) {
+		f, justified, recent := newPreGloasHeadBenchStore()
+		for b.Loop() {
+			tip := recent[len(recent)-1]
+			head, _, weights, err := f.selectHeadLocked(justified, map[common.Hash]uint64{tip: 32}, f.Slot())
+			if err != nil || head != tip || weights[recent[0]] != 32 {
+				b.Fatal(head, err)
+			}
+		}
+	})
+	b.Run("siblings", func(b *testing.B) {
+		f, graph, justified := newPreGloasHeadTestStore()
+		for i := range 32 {
+			root := common.Hash{byte((i * 13) % 32)}
+			graph.headers[root] = &cltypes.BeaconBlockHeader{Slot: 321, ParentRoot: justified.Root}
+			f.updateChildren(320, justified.Root, root)
+			f.headSet[root] = struct{}{}
+		}
+		for b.Loop() {
+			head, _, _, err := f.selectHeadLocked(justified, make(map[common.Hash]uint64), 321)
+			if err != nil || head != (common.Hash{31}) {
+				b.Fatal(head, err)
+			}
+		}
 	})
 }

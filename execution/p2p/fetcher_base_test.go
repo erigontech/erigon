@@ -19,10 +19,11 @@ package p2p
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -33,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/direct"
@@ -135,128 +137,120 @@ func TestFetcherFetchHeadersWithChunking(t *testing.T) {
 }
 
 func TestFetcherFetchHeadersResponseTimeout(t *testing.T) {
-	if testing.Short() {
-		t.Skip()
-	}
+	synctest.Test(t, func(t *testing.T) {
+		peerId := PeerIdFromUint64(1)
+		requestId1 := uint64(1234)
+		mockInboundMessages1 := []*sentryproto.InboundMessage{
+			{
+				Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
+				PeerId: peerId.H512(),
+				// requestId2 takes too long and causes response timeout
+				Data: nil,
+			},
+		}
+		mockRequestResponse1 := requestResponseMock{
+			requestId:                   requestId1,
+			mockResponseInboundMessages: mockInboundMessages1,
+			wantRequestPeerId:           peerId,
+			wantRequestOriginNumber:     1,
+			wantRequestAmount:           10,
+			// cause response timeout
+			responseDelay: 600 * time.Millisecond,
+		}
+		requestId2 := uint64(1235)
+		mockInboundMessages2 := []*sentryproto.InboundMessage{
+			{
+				Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
+				PeerId: peerId.H512(),
+				// requestId2 takes too long and causes response timeout
+				Data: nil,
+			},
+		}
+		mockRequestResponse2 := requestResponseMock{
+			requestId:                   requestId2,
+			mockResponseInboundMessages: mockInboundMessages2,
+			wantRequestPeerId:           peerId,
+			wantRequestOriginNumber:     1,
+			wantRequestAmount:           10,
+			// cause response timeout
+			responseDelay: 600 * time.Millisecond,
+		}
 
-	t.Parallel()
-
-	peerId := PeerIdFromUint64(1)
-	requestId1 := uint64(1234)
-	mockInboundMessages1 := []*sentryproto.InboundMessage{
-		{
-			Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
-			PeerId: peerId.H512(),
-			// requestId2 takes too long and causes response timeout
-			Data: nil,
-		},
-	}
-	mockRequestResponse1 := requestResponseMock{
-		requestId:                   requestId1,
-		mockResponseInboundMessages: mockInboundMessages1,
-		wantRequestPeerId:           peerId,
-		wantRequestOriginNumber:     1,
-		wantRequestAmount:           10,
-		// cause response timeout
-		responseDelay: 600 * time.Millisecond,
-	}
-	requestId2 := uint64(1235)
-	mockInboundMessages2 := []*sentryproto.InboundMessage{
-		{
-			Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
-			PeerId: peerId.H512(),
-			// requestId2 takes too long and causes response timeout
-			Data: nil,
-		},
-	}
-	mockRequestResponse2 := requestResponseMock{
-		requestId:                   requestId2,
-		mockResponseInboundMessages: mockInboundMessages2,
-		wantRequestPeerId:           peerId,
-		wantRequestOriginNumber:     1,
-		wantRequestAmount:           10,
-		// cause response timeout
-		responseDelay: 600 * time.Millisecond,
-	}
-
-	test := newFetcherTest(t, newMockRequestGenerator(requestId1, requestId2))
-	test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2)
-	test.run(func(ctx context.Context, t *testing.T) {
-		headers, err := test.fetcher.FetchHeaders(ctx, 1, 11, peerId)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Nil(t, headers.Data)
+		test := newFetcherTest(t, newMockRequestGenerator(requestId1, requestId2))
+		test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2)
+		test.run(func(ctx context.Context, t *testing.T) {
+			headers, err := test.fetcher.FetchHeaders(ctx, 1, 11, peerId)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Nil(t, headers.Data)
+		})
 	})
 }
 
 func TestFetcherFetchHeadersResponseTimeoutRetrySuccess(t *testing.T) {
-	if testing.Short() {
-		t.Skip()
-	}
+	synctest.Test(t, func(t *testing.T) {
+		peerId := PeerIdFromUint64(1)
+		mockHeaders := newMockBlockHeaders(1999)
+		requestId1 := uint64(1234)
+		mockInboundMessages1 := []*sentryproto.InboundMessage{
+			{
+				Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
+				PeerId: peerId.H512(),
+				// 1024 headers in first response
+				Data: blockHeadersPacket66Bytes(t, requestId1, mockHeaders[:1024]),
+			},
+		}
+		mockRequestResponse1 := requestResponseMock{
+			requestId:                   requestId1,
+			mockResponseInboundMessages: mockInboundMessages1,
+			wantRequestPeerId:           peerId,
+			wantRequestOriginNumber:     1,
+			wantRequestAmount:           1024,
+		}
+		requestId2 := uint64(1235)
+		mockInboundMessages2 := []*sentryproto.InboundMessage{
+			{
+				Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
+				PeerId: peerId.H512(),
+				// requestId2 takes too long and causes response timeout
+				Data: nil,
+			},
+		}
+		mockRequestResponse2 := requestResponseMock{
+			requestId:                   requestId2,
+			mockResponseInboundMessages: mockInboundMessages2,
+			wantRequestPeerId:           peerId,
+			wantRequestOriginNumber:     1025,
+			wantRequestAmount:           975,
+			// cause response timeout
+			responseDelay: 600 * time.Millisecond,
+		}
+		requestId3 := uint64(1236)
+		mockInboundMessages3 := []*sentryproto.InboundMessage{
+			{
+				Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
+				PeerId: peerId.H512(),
+				// remaining 975 headers in third response
+				Data: blockHeadersPacket66Bytes(t, requestId3, mockHeaders[1024:]),
+			},
+		}
+		mockRequestResponse3 := requestResponseMock{
+			requestId:                   requestId3,
+			mockResponseInboundMessages: mockInboundMessages3,
+			wantRequestPeerId:           peerId,
+			wantRequestOriginNumber:     1025,
+			wantRequestAmount:           975,
+		}
 
-	t.Parallel()
-
-	peerId := PeerIdFromUint64(1)
-	mockHeaders := newMockBlockHeaders(1999)
-	requestId1 := uint64(1234)
-	mockInboundMessages1 := []*sentryproto.InboundMessage{
-		{
-			Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
-			PeerId: peerId.H512(),
-			// 1024 headers in first response
-			Data: blockHeadersPacket66Bytes(t, requestId1, mockHeaders[:1024]),
-		},
-	}
-	mockRequestResponse1 := requestResponseMock{
-		requestId:                   requestId1,
-		mockResponseInboundMessages: mockInboundMessages1,
-		wantRequestPeerId:           peerId,
-		wantRequestOriginNumber:     1,
-		wantRequestAmount:           1024,
-	}
-	requestId2 := uint64(1235)
-	mockInboundMessages2 := []*sentryproto.InboundMessage{
-		{
-			Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
-			PeerId: peerId.H512(),
-			// requestId2 takes too long and causes response timeout
-			Data: nil,
-		},
-	}
-	mockRequestResponse2 := requestResponseMock{
-		requestId:                   requestId2,
-		mockResponseInboundMessages: mockInboundMessages2,
-		wantRequestPeerId:           peerId,
-		wantRequestOriginNumber:     1025,
-		wantRequestAmount:           975,
-		// cause response timeout
-		responseDelay: 600 * time.Millisecond,
-	}
-	requestId3 := uint64(1236)
-	mockInboundMessages3 := []*sentryproto.InboundMessage{
-		{
-			Id:     sentryproto.MessageId_BLOCK_HEADERS_66,
-			PeerId: peerId.H512(),
-			// remaining 975 headers in third response
-			Data: blockHeadersPacket66Bytes(t, requestId3, mockHeaders[1024:]),
-		},
-	}
-	mockRequestResponse3 := requestResponseMock{
-		requestId:                   requestId3,
-		mockResponseInboundMessages: mockInboundMessages3,
-		wantRequestPeerId:           peerId,
-		wantRequestOriginNumber:     1025,
-		wantRequestAmount:           975,
-	}
-
-	test := newFetcherTest(t, newMockRequestGenerator(requestId1, requestId2, requestId3))
-	test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2, mockRequestResponse3)
-	test.run(func(ctx context.Context, t *testing.T) {
-		headers, err := test.fetcher.FetchHeaders(ctx, 1, 2000, peerId)
-		headersData := headers.Data
-		require.NoError(t, err)
-		require.Len(t, headersData, 1999)
-		require.Equal(t, uint64(1), headersData[0].Number.Uint64())
-		require.Equal(t, uint64(1999), headersData[len(headersData)-1].Number.Uint64())
+		test := newFetcherTest(t, newMockRequestGenerator(requestId1, requestId2, requestId3))
+		test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2, mockRequestResponse3)
+		test.run(func(ctx context.Context, t *testing.T) {
+			headers, err := test.fetcher.FetchHeaders(ctx, 1, 2000, peerId)
+			headersData := headers.Data
+			require.NoError(t, err)
+			require.Len(t, headersData, 1999)
+			require.Equal(t, uint64(1), headersData[0].Number.Uint64())
+			require.Equal(t, uint64(1999), headersData[len(headersData)-1].Number.Uint64())
+		})
 	})
 }
 
@@ -606,6 +600,78 @@ func TestFetcherFetchBodies(t *testing.T) {
 	})
 }
 
+func TestFetcherFetchBodiesPreservesEmptyBlobHashesForValidation(t *testing.T) {
+	t.Parallel()
+	peerID := PeerIdFromUint64(1)
+	const requestID = uint64(1234)
+	to := common.Address{1}
+	body := &types.Body{
+		Transactions: []types.Transaction{&types.BlobTx{
+			DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &to}},
+		}},
+		Withdrawals: []*types.Withdrawal{},
+	}
+	header := newMockHeaderForBody(1, body)
+	test := newFetcherTest(t, newMockRequestGenerator(requestID))
+	test.mockSentryStreams(requestResponseMock{
+		requestId: requestID,
+		mockResponseInboundMessages: []*sentryproto.InboundMessage{{
+			Id: sentryproto.MessageId_BLOCK_BODIES_66, PeerId: peerID.H512(),
+			Data: newMockBlockBodiesPacketBytes(t, requestID, body),
+		}},
+		wantRequestPeerId: peerID,
+		wantRequestHashes: []common.Hash{header.Hash()},
+	})
+	test.run(func(ctx context.Context, t *testing.T) {
+		result, err := test.fetcher.FetchBodies(ctx, []*types.Header{header}, peerID)
+		require.NoError(t, err)
+		require.Len(t, result.Data, 1)
+		require.NoError(t, result.Data[0].MatchesHeader(header))
+		require.Len(t, result.Data[0].Transactions, 1)
+		_, err = result.Data[0].Transactions[0].AsMessage(*types.LatestSignerForChainID(nil), nil, &chain.Rules{IsCancun: true})
+		require.ErrorIs(t, err, types.ErrBlobTxnEmptyBlobs)
+		require.ErrorContains(t, err, "a blob stx must contain at least one blob")
+	})
+}
+
+func TestFetcherFetchBodiesPreservesInvalidFrameNoncesForValidation(t *testing.T) {
+	t.Parallel()
+	peerID := PeerIdFromUint64(1)
+	const requestID = uint64(1234)
+	var nonEmptyKeys types.FrameNonceKeys
+	require.NoError(t, rlp.DecodeBytes([]byte{0xc2, 1, 2}, &nonEmptyKeys))
+	body := &types.Body{
+		Transactions: []types.Transaction{
+			&types.FrameTransaction{NonceKeys: nonEmptyKeys, Frames: []types.Frame{{}}},
+			&types.FrameTransaction{Nonce: math.MaxUint64, Frames: []types.Frame{{}}},
+		},
+		Withdrawals: []*types.Withdrawal{},
+	}
+	header := newMockHeaderForBody(1, body)
+	test := newFetcherTest(t, newMockRequestGenerator(requestID))
+	test.mockSentryStreams(requestResponseMock{
+		requestId: requestID,
+		mockResponseInboundMessages: []*sentryproto.InboundMessage{{
+			Id: sentryproto.MessageId_BLOCK_BODIES_66, PeerId: peerID.H512(),
+			Data: newMockBlockBodiesPacketBytes(t, requestID, body),
+		}},
+		wantRequestPeerId: peerID,
+		wantRequestHashes: []common.Hash{header.Hash()},
+	})
+	test.run(func(ctx context.Context, t *testing.T) {
+		result, err := test.fetcher.FetchBodies(ctx, []*types.Header{header}, peerID)
+		require.NoError(t, err)
+		require.Len(t, result.Data, 1)
+		require.NoError(t, result.Data[0].MatchesHeader(header))
+		txns := result.Data[0].Transactions
+		require.Len(t, txns, 2)
+		for i, wantErr := range []string{"nonce keys must be empty", "nonce has max value"} {
+			_, err = txns[i].AsMessage(*types.LatestSignerForChainID(nil), nil, &chain.Rules{IsBogota: true})
+			require.ErrorContains(t, err, wantErr)
+		}
+	})
+}
+
 func TestFetcherFetchBodiesRejectsExcessBeforeDecoding(t *testing.T) {
 	t.Parallel()
 
@@ -808,108 +874,100 @@ func TestFetcherFetchBodiesRejectsInvalidMatchingResponse(t *testing.T) {
 }
 
 func TestFetcherFetchBodiesResponseTimeout(t *testing.T) {
-	if testing.Short() {
-		t.Skip()
-	}
+	synctest.Test(t, func(t *testing.T) {
+		peerId := PeerIdFromUint64(1)
+		requestId1 := uint64(1234)
+		requestId2 := uint64(1235)
+		mockHeaders := []*types.Header{{Number: *uint256.NewInt(1)}}
+		mockHashes := []common.Hash{mockHeaders[0].Hash()}
+		mockInboundMessages := []*sentryproto.InboundMessage{
+			{
+				Id:     sentryproto.MessageId_BLOCK_BODIES_66,
+				PeerId: peerId.H512(),
+				Data:   nil, // response timeout
+			},
+		}
+		mockRequestResponse1 := requestResponseMock{
+			requestId:                   requestId1,
+			responseDelay:               600 * time.Millisecond,
+			mockResponseInboundMessages: mockInboundMessages,
+			wantRequestPeerId:           peerId,
+			wantRequestHashes:           mockHashes,
+		}
+		mockRequestResponse2 := requestResponseMock{
+			requestId:                   requestId2,
+			responseDelay:               600 * time.Millisecond,
+			mockResponseInboundMessages: mockInboundMessages,
+			wantRequestPeerId:           peerId,
+			wantRequestHashes:           mockHashes,
+		}
 
-	t.Parallel()
-
-	peerId := PeerIdFromUint64(1)
-	requestId1 := uint64(1234)
-	requestId2 := uint64(1235)
-	mockHeaders := []*types.Header{{Number: *uint256.NewInt(1)}}
-	mockHashes := []common.Hash{mockHeaders[0].Hash()}
-	mockInboundMessages := []*sentryproto.InboundMessage{
-		{
-			Id:     sentryproto.MessageId_BLOCK_BODIES_66,
-			PeerId: peerId.H512(),
-			Data:   nil, // response timeout
-		},
-	}
-	mockRequestResponse1 := requestResponseMock{
-		requestId:                   requestId1,
-		responseDelay:               600 * time.Millisecond,
-		mockResponseInboundMessages: mockInboundMessages,
-		wantRequestPeerId:           peerId,
-		wantRequestHashes:           mockHashes,
-	}
-	mockRequestResponse2 := requestResponseMock{
-		requestId:                   requestId2,
-		responseDelay:               600 * time.Millisecond,
-		mockResponseInboundMessages: mockInboundMessages,
-		wantRequestPeerId:           peerId,
-		wantRequestHashes:           mockHashes,
-	}
-
-	test := newFetcherTest(t, newMockRequestGenerator(requestId1, requestId2))
-	test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2)
-	test.run(func(ctx context.Context, t *testing.T) {
-		bodies, err := test.fetcher.FetchBodies(ctx, mockHeaders, peerId)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Nil(t, bodies.Data)
+		test := newFetcherTest(t, newMockRequestGenerator(requestId1, requestId2))
+		test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2)
+		test.run(func(ctx context.Context, t *testing.T) {
+			bodies, err := test.fetcher.FetchBodies(ctx, mockHeaders, peerId)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Nil(t, bodies.Data)
+		})
 	})
 }
 
 func TestFetcherFetchBodiesResponseTimeoutRetrySuccess(t *testing.T) {
-	if testing.Short() {
-		t.Skip()
-	}
+	synctest.Test(t, func(t *testing.T) {
+		peerId := PeerIdFromUint64(1)
+		requestId1 := uint64(1234)
+		requestId2 := uint64(1235)
+		body := &types.Body{
+			Transactions: types.Transactions{
+				types.NewEIP1559Transaction(
+					*uint256.NewInt(1),
+					1,
+					common.BigToAddress(big.NewInt(123)),
+					uint256.NewInt(55),
+					0,
+					uint256.NewInt(777),
+					uint256.NewInt(888),
+					nil,
+				),
+			},
+		}
+		mockHeaders := []*types.Header{newMockHeaderForBody(1, body)}
+		mockHashes := []common.Hash{mockHeaders[0].Hash()}
+		mockInboundMessages1 := []*sentryproto.InboundMessage{
+			{
+				Id:     sentryproto.MessageId_BLOCK_BODIES_66,
+				PeerId: peerId.H512(),
+				Data:   nil, // response timeout
+			},
+		}
+		mockRequestResponse1 := requestResponseMock{
+			requestId:                   requestId1,
+			responseDelay:               600 * time.Millisecond,
+			mockResponseInboundMessages: mockInboundMessages1,
+			wantRequestPeerId:           peerId,
+			wantRequestHashes:           mockHashes,
+		}
+		mockInboundMessages2 := []*sentryproto.InboundMessage{
+			{
+				Id:     sentryproto.MessageId_BLOCK_BODIES_66,
+				PeerId: peerId.H512(),
+				Data:   newMockBlockBodiesPacketBytes(t, requestId2, body),
+			},
+		}
+		mockRequestResponse2 := requestResponseMock{
+			requestId:                   requestId2,
+			mockResponseInboundMessages: mockInboundMessages2,
+			wantRequestPeerId:           peerId,
+			wantRequestHashes:           mockHashes,
+		}
 
-	t.Parallel()
-
-	peerId := PeerIdFromUint64(1)
-	requestId1 := uint64(1234)
-	requestId2 := uint64(1235)
-	body := &types.Body{
-		Transactions: types.Transactions{
-			types.NewEIP1559Transaction(
-				*uint256.NewInt(1),
-				1,
-				common.BigToAddress(big.NewInt(123)),
-				uint256.NewInt(55),
-				0,
-				uint256.NewInt(777),
-				uint256.NewInt(888),
-				nil,
-			),
-		},
-	}
-	mockHeaders := []*types.Header{newMockHeaderForBody(1, body)}
-	mockHashes := []common.Hash{mockHeaders[0].Hash()}
-	mockInboundMessages1 := []*sentryproto.InboundMessage{
-		{
-			Id:     sentryproto.MessageId_BLOCK_BODIES_66,
-			PeerId: peerId.H512(),
-			Data:   nil, // response timeout
-		},
-	}
-	mockRequestResponse1 := requestResponseMock{
-		requestId:                   requestId1,
-		responseDelay:               600 * time.Millisecond,
-		mockResponseInboundMessages: mockInboundMessages1,
-		wantRequestPeerId:           peerId,
-		wantRequestHashes:           mockHashes,
-	}
-	mockInboundMessages2 := []*sentryproto.InboundMessage{
-		{
-			Id:     sentryproto.MessageId_BLOCK_BODIES_66,
-			PeerId: peerId.H512(),
-			Data:   newMockBlockBodiesPacketBytes(t, requestId2, body),
-		},
-	}
-	mockRequestResponse2 := requestResponseMock{
-		requestId:                   requestId2,
-		mockResponseInboundMessages: mockInboundMessages2,
-		wantRequestPeerId:           peerId,
-		wantRequestHashes:           mockHashes,
-	}
-
-	test := newFetcherTest(t, newMockRequestGenerator(requestId1, requestId2))
-	test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2)
-	test.run(func(ctx context.Context, t *testing.T) {
-		bodies, err := test.fetcher.FetchBodies(ctx, mockHeaders, peerId)
-		require.NoError(t, err)
-		require.Len(t, bodies.Data, 1)
+		test := newFetcherTest(t, newMockRequestGenerator(requestId1, requestId2))
+		test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2)
+		test.run(func(ctx context.Context, t *testing.T) {
+			bodies, err := test.fetcher.FetchBodies(ctx, mockHeaders, peerId)
+			require.NoError(t, err)
+			require.Len(t, bodies.Data, 1)
+		})
 	})
 }
 
@@ -1224,28 +1282,22 @@ type fetcherTest struct {
 	sentryClient         *direct.MockSentryClient
 	messageListener      *MessageListener
 	requestResponseMocks map[uint64]requestResponseMock
-	peerEventsSubsMu     sync.Mutex
-	peerEventsSubs       []chan *delayedMessage[*sentryproto.PeerEvent]
 }
 
 func (ft *fetcherTest) run(f func(ctx context.Context, t *testing.T)) {
 	var done atomic.Bool
-	ft.t.Run("start", func(t *testing.T) {
-		go func() {
-			defer done.Store(true)
-			err := ft.messageListener.Run(ft.ctx)
-			require.ErrorIs(t, err, context.Canceled)
-		}()
-	})
-
-	ft.t.Run("test", func(t *testing.T) {
-		f(ft.ctx, t)
-	})
-
-	ft.t.Run("stop", func(t *testing.T) {
+	go func() {
+		defer done.Store(true)
+		err := ft.messageListener.Run(ft.ctx)
+		require.ErrorIs(ft.t, err, context.Canceled)
+	}()
+	// Deferred so the shutdown also runs when f fails fatally.
+	defer func() {
 		ft.ctxCancel()
-		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
-	})
+		require.Eventually(ft.t, done.Load, time.Second, 5*time.Millisecond)
+	}()
+
+	f(ft.ctx, ft.t)
 }
 
 func (ft *fetcherTest) mockSentryStreams(mocks ...requestResponseMock) {
@@ -1266,7 +1318,6 @@ func (ft *fetcherTest) mockSentryStreams(mocks ...requestResponseMock) {
 		AnyTimes()
 
 	ft.mockSentryInboundMessagesStream(mocks...)
-	ft.mockSentryPeerEventsStream()
 }
 
 func (ft *fetcherTest) mockSentryInboundMessagesStream(mocks ...requestResponseMock) {
@@ -1391,62 +1442,6 @@ func (ft *fetcherTest) mockSendMessageByIdForBodies(req *sentryproto.SendMessage
 	}
 
 	return mock, nil
-}
-
-func (ft *fetcherTest) mockSentryPeerEventsStream() {
-	ft.sentryClient.
-		EXPECT().
-		PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(
-			func(
-				ctx context.Context,
-				request *sentryproto.PeerEventsRequest,
-				option ...grpc.CallOption,
-			) (grpc.ServerStreamingClient[sentryproto.PeerEvent], error) {
-				ft.peerEventsSubsMu.Lock()
-				defer ft.peerEventsSubsMu.Unlock()
-				peerEvents := make(chan *delayedMessage[*sentryproto.PeerEvent])
-				ft.peerEventsSubs = append(ft.peerEventsSubs, peerEvents)
-				return &mockSentryMessagesStream[*sentryproto.PeerEvent]{
-					ctx:    ft.ctx,
-					stream: peerEvents,
-				}, nil
-			},
-		).
-		AnyTimes()
-}
-
-func (ft *fetcherTest) simulateDefaultPeerEvents() {
-	ft.simulatePeerEvents([]*sentryproto.PeerEvent{
-		{
-			EventId: sentryproto.PeerEvent_Connect,
-			PeerId:  PeerIdFromUint64(1).H512(),
-		},
-		{
-			EventId: sentryproto.PeerEvent_Connect,
-			PeerId:  PeerIdFromUint64(2).H512(),
-		},
-	})
-}
-
-func (ft *fetcherTest) simulatePeerEvents(peerEvents []*sentryproto.PeerEvent) {
-	ft.peerEventsSubsMu.Lock()
-	defer ft.peerEventsSubsMu.Unlock()
-	for _, peerEvent := range peerEvents {
-		for _, peerEventsSub := range ft.peerEventsSubs {
-			ft.logger.Debug("simulating peer event", "peerId", PeerIdFromH512(peerEvent.PeerId), "eventId", peerEvent.EventId)
-			peerEventsSub <- &delayedMessage[*sentryproto.PeerEvent]{
-				message: peerEvent,
-			}
-			ft.logger.Debug("simulated peer event", "peerId", PeerIdFromH512(peerEvent.PeerId), "eventId", peerEvent.EventId)
-		}
-	}
-}
-
-func (ft *fetcherTest) peerEventsSubsCount() int {
-	ft.peerEventsSubsMu.Lock()
-	defer ft.peerEventsSubsMu.Unlock()
-	return len(ft.peerEventsSubs)
 }
 
 type requestResponseMock struct {

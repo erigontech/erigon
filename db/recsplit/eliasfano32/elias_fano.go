@@ -23,6 +23,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"runtime"
 	"sort"
 	"unsafe"
 
@@ -70,7 +71,7 @@ type EliasFano struct {
 // EliasFano so heap-backed EliasFano carries no extra overhead.
 type OffHeapBuilder struct {
 	*EliasFano
-	backingMmap mmap.Rw
+	backingMmap mmap.Scratch
 	backingFile *os.File
 }
 
@@ -138,15 +139,10 @@ func NewEliasFanoOffHeap(count uint64, maxOffset uint64, tmpFilePath string) (_ 
 	if err := fallocate(f, sizeBytes); err != nil {
 		return nil, fmt.Errorf("pre-allocate ef tmp file: %w", err)
 	}
-	m, err := mmap.OpenRw(f, int(sizeBytes))
+	m, err := mmap.OpenScratch(f, int(sizeBytes))
 	if err != nil {
 		return nil, fmt.Errorf("mmap ef tmp file: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			_ = m.Unmap() //nolint
-		}
-	}()
 	ef.data = unsafe.Slice((*uint64)(unsafe.Pointer(&m[0])), totalWords)
 	ef.wordsUpperBits = ef.deriveFields()
 	return &OffHeapBuilder{EliasFano: ef, backingMmap: m, backingFile: f}, nil
@@ -263,21 +259,26 @@ func (ef *EliasFano) build() bool {
 	return true
 }
 
-func (ef *EliasFano) get(i uint64) (val uint64, window uint64, sel int, currWord uint64, lower uint64) {
+func (ef *EliasFano) lowerPosition(i uint64) (uint64, uint64) {
+	pos := i * ef.l
+	return pos / 64, pos % 64
+}
+
+func (ef *EliasFano) lower(i uint64) (lower uint64) {
 	if ef.l != 0 {
-		lowerPos := i * ef.l
-		idx64, shift := lowerPos/64, lowerPos%64
+		idx64, shift := ef.lowerPosition(i)
 		lower = ef.lowerBits[idx64] >> shift
 		if shift > 0 {
 			lower |= ef.lowerBits[idx64+1] << (64 - shift)
 		}
 	}
 
-	jumpSuperQ := (i / superQ) * superQSize
-	jumpInsideSuperQ := (i % superQ) / q
-	idx64, shift := jumpSuperQ+1+(jumpInsideSuperQ>>1), 32*(jumpInsideSuperQ%2)
-	mask := uint64(0xffffffff) << shift
-	jump := ef.jump[jumpSuperQ] + (ef.jump[idx64]&mask)>>shift
+	return lower
+}
+
+func (ef *EliasFano) get(i uint64) (val uint64, window uint64, sel int, currWord uint64, lower uint64) {
+	lower = ef.lower(i)
+	jump := ef.jumpPosition(i)
 
 	currWord = jump / 64
 	window = ef.upperBits[currWord] & (uint64(0xffffffffffffffff) << (jump % 64))
@@ -295,41 +296,83 @@ func (ef *EliasFano) get(i uint64) (val uint64, window uint64, sel int, currWord
 	return
 }
 
-// getProbe is get with pr touching the pages it reads; a separate copy keeps get free of the touches.
-func (ef *EliasFano) getProbe(i uint64, pr *mmap.Probe) (val uint64, window uint64, sel int, currWord uint64, lower uint64) {
-	if ef.l != 0 {
-		lowerPos := i * ef.l
-		idx64, shift := lowerPos/64, lowerPos%64
-		pr.Touch(unsafe.Pointer(&ef.lowerBits[idx64]))
-		lower = ef.lowerBits[idx64] >> shift
-		if shift > 0 {
-			lower |= ef.lowerBits[idx64+1] << (64 - shift)
-		}
+func (ef *EliasFano) LoadJump(lo, hi uint64) {
+	if lo/superQ == hi/superQ {
+		runtime.KeepAlive(ef.jump[(lo/superQ)*superQSize])
 	}
+}
 
+func jumpIndices(i uint64) (uint64, uint64, uint64) {
 	jumpSuperQ := (i / superQ) * superQSize
 	jumpInsideSuperQ := (i % superQ) / q
-	idx64, shift := jumpSuperQ+1+(jumpInsideSuperQ>>1), 32*(jumpInsideSuperQ%2)
-	mask := uint64(0xffffffff) << shift
-	pr.Touch(unsafe.Pointer(&ef.jump[jumpSuperQ]))
-	pr.Touch(unsafe.Pointer(&ef.jump[idx64]))
-	jump := ef.jump[jumpSuperQ] + (ef.jump[idx64]&mask)>>shift
+	return jumpSuperQ, jumpSuperQ + 1 + (jumpInsideSuperQ >> 1), 32 * (jumpInsideSuperQ % 2)
+}
 
-	currWord = jump / 64
-	pr.Touch(unsafe.Pointer(&ef.upperBits[currWord]))
-	window = ef.upperBits[currWord] & (uint64(0xffffffffffffffff) << (jump % 64))
-	d := int(i & qMask)
+func (ef *EliasFano) jumpPosition(i uint64) uint64 {
+	base, slot, shift := jumpIndices(i)
+	return ef.jump[base] + uint64(uint32(ef.jump[slot]>>shift))
+}
 
-	for bitCount := bits.OnesCount64(window); bitCount <= d; bitCount = bits.OnesCount64(window) {
-		currWord++
-		window = ef.upperBits[currWord]
-		d -= bitCount
+func (ef *EliasFano) probe(i uint64, jump bool, pr *mmap.Probe) {
+	if ef.l != 0 {
+		word, shift := ef.lowerPosition(i)
+		pr.Touch(unsafe.Pointer(&ef.lowerBits[word]))
+		if shift != 0 {
+			pr.Touch(unsafe.Pointer(&ef.lowerBits[word+1]))
+		}
 	}
+	if jump {
+		base, slot, _ := jumpIndices(i)
+		pr.Touch(unsafe.Pointer(&ef.jump[base]))
+		pr.Touch(unsafe.Pointer(&ef.jump[slot]))
+	}
+}
 
-	sel = bitutil.Select64(window, d)
-	val = (currWord*64+uint64(sel)-i)<<ef.l | (lower & ef.lowerBitsMask)
+func (ef *EliasFano) upperWord(w uint64, pr *mmap.Probe) uint64 {
+	pr.Touch(unsafe.Pointer(&ef.upperBits[w]))
+	return ef.upperBits[w]
+}
 
-	return
+type Reader struct {
+	ef                       *EliasFano
+	pr                       *mmap.Probe
+	base, word, rank, window uint64
+}
+
+func (ef *EliasFano) Reader(pr *mmap.Probe) Reader {
+	return Reader{ef: ef, pr: pr, base: math.MaxUint64}
+}
+
+func (b *Reader) Get(i uint64) uint64 {
+	ef, pr := b.ef, b.pr
+	base := i &^ qMask
+	if pr != nil {
+		ef.probe(i, base != b.base, pr)
+	}
+	lower := ef.lower(i)
+	word, rank, window := b.word, b.rank, b.window
+	if base != b.base {
+		jump := ef.jumpPosition(i)
+		word = jump / 64
+		window = ef.upperWord(word, pr)
+		rank = base - min(base, uint64(bits.OnesCount64(window&((1<<(jump%64))-1))))
+	}
+	if i < rank {
+		for i < rank {
+			word--
+			window = ef.upperWord(word, pr)
+			rank -= uint64(bits.OnesCount64(window))
+		}
+	} else {
+		for n := uint64(bits.OnesCount64(window)); i-rank >= n; n = uint64(bits.OnesCount64(window)) {
+			rank += n
+			word++
+			window = ef.upperWord(word, pr)
+		}
+	}
+	b.base, b.word, b.rank, b.window = base, word, rank, window
+	sel := bitutil.Select64(window, int(i-rank))
+	return (word*64+uint64(sel)-i)<<ef.l | (lower & ef.lowerBitsMask)
 }
 
 // GetProbe is Get with pr touching the pages it reads.
@@ -337,8 +380,8 @@ func (ef *EliasFano) GetProbe(i uint64, pr *mmap.Probe) uint64 {
 	if pr == nil {
 		return ef.Get(i)
 	}
-	val, _, _, _, _ := ef.getProbe(i, pr)
-	return val
+	reader := ef.Reader(pr)
+	return reader.Get(i)
 }
 
 func (ef *EliasFano) Get(i uint64) uint64 {
@@ -364,11 +407,7 @@ func (ef *EliasFano) Get2(i uint64) (val uint64, valNext uint64) {
 }
 
 func (ef *EliasFano) upper(i uint64) uint64 {
-	jumpSuperQ := (i / superQ) * superQSize
-	jumpInsideSuperQ := (i % superQ) / q
-	idx64, shift := jumpSuperQ+1+(jumpInsideSuperQ>>1), 32*(jumpInsideSuperQ%2)
-	mask := uint64(0xffffffff) << shift
-	jump := ef.jump[jumpSuperQ] + (ef.jump[idx64]&mask)>>shift
+	jump := ef.jumpPosition(i)
 	currWord := jump / 64
 	window := ef.upperBits[currWord] & (uint64(0xffffffffffffffff) << (jump % 64))
 	d := int(i & qMask)
@@ -406,8 +445,12 @@ func (ef *EliasFano) searchForward(v uint64) (val uint64, pos uint64, ok bool) {
 	// Real-data (eth-mainnet):
 	//   - 80% of seeks are on tiny EFs: 35% upperBits=8bytes, 45% upperBits=8-24bytes ( 1–3 words = 8–24 bytes, fits in one cache line)
 	//   - 63% have upper(0) >= hi
-	found := ef.upper(0) >= hi // fast-lane
-	if !found {
+	if ef.jump[0] >= hi {
+		if first := ef.Min(); first >= v {
+			return first, 0, true
+		}
+		lo = 1
+	} else {
 		lo = ef.searchUpperForward(hi)
 	}
 	for pos = lo; pos <= ef.count; pos++ {
@@ -555,7 +598,7 @@ func (ef *EliasFano) Max() uint64 {
 }
 
 func (ef *EliasFano) Min() uint64 {
-	return ef.Get(0)
+	return ef.jump[0]<<ef.l | (ef.lowerBits[0] & ef.lowerBitsMask)
 }
 
 func (ef *EliasFano) Count() uint64 {
@@ -931,24 +974,8 @@ func Min(r []byte) uint64 {
 	}
 	wordsLowerBits := int(((count+1)*l+63)/64 + 1)
 	wordsUpperBits := int((count + 1 + (u >> l) + 63) / 64)
-	lowerBits := p[:wordsLowerBits]
-	upperBits := p[wordsLowerBits : wordsLowerBits+wordsUpperBits]
-	jump := p[wordsLowerBits+wordsUpperBits:]
-	lower := lowerBits[0]
-
-	mask := uint64(0xffffffff)
-	j := jump[0] + jump[1]&mask
-	currWord := j / 64
-	window := upperBits[currWord] & (uint64(0xffffffffffffffff) << (j % 64))
-
-	if bitCount := bits.OnesCount64(window); bitCount <= 0 {
-		currWord++
-		window = upperBits[currWord]
-	}
-	sel := bitutil.Select64(window, 0)
-	lowerBitsMask := (uint64(1) << l) - 1
-	val := (currWord*64+uint64(sel))<<l | (lower & lowerBitsMask)
-	return val
+	firstUpper := p[wordsLowerBits+wordsUpperBits]
+	return firstUpper<<l | (p[0] & ((uint64(1) << l) - 1))
 }
 
 // DoubleEliasFano can be used to encode two monotone sequences

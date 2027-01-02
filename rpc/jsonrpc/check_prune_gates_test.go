@@ -19,11 +19,14 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/big"
+	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -99,7 +102,6 @@ func TestPruneGateBoundary(t *testing.T) {
 		{"blocks", func(b uint64) error { return apis.eth.checkPruneBlocks(ctx, tx, b) }, "blocks are available"},
 		{"history", func(b uint64) error { return apis.eth.checkPruneHistory(ctx, tx, b) }, "history is available"},
 		{"state", func(b uint64) error { return apis.eth.checkPruneState(ctx, tx, b) }, "history is available"},
-		{"state_after_system_tx", func(b uint64) error { return apis.eth.checkPruneStateAfterSystemTx(ctx, tx, b) }, "history is available"},
 		{"replay", func(b uint64) error { return apis.eth.checkPruneTransactionHistory(ctx, tx, b) }, "history is available"},
 		{"indexed_history", func(b uint64) error { return apis.eth.checkPruneTransactionHistoryAtIndex(ctx, tx, b, 1) }, "history is available"},
 	} {
@@ -111,6 +113,72 @@ func TestPruneGateBoundary(t *testing.T) {
 			require.Contains(t, err.Error(), tc.boundary, "the error must name the boundary that rejected")
 		})
 	}
+}
+
+func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
+	t.Parallel()
+
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: pruneGatingDistance},
+	})
+	ctx := t.Context()
+	executed := rpc.BlockNumberOrHashWithNumber(rpc.LatestExecutedBlockNumber)
+	wantBalance, err := apis.eth.GetBalance(ctx, testAddr, &executed)
+	require.NoError(t, err)
+
+	forkchoiceHead := chainInfo.head + uint64(pruneGatingDistance) + 1
+	headHash := common.Hash{0xfc}
+	require.NoError(t, apis.rwDB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteForkchoiceHead(tx, headHash)
+		return rawdb.WriteHeaderNumber(tx, headHash, forkchoiceHead)
+	}))
+	require.Greater(t, pruneGatingDistance.PruneTo(forkchoiceHead), chainInfo.head, "the executed block must fall below the forkchoice prune floor")
+
+	for name, blockNumber := range map[string]rpc.BlockNumber{
+		"latest_executed": rpc.LatestExecutedBlockNumber,
+		"executed_number": rpc.BlockNumber(chainInfo.head),
+	} {
+		t.Run(name, func(t *testing.T) {
+			selector := rpc.BlockNumberOrHashWithNumber(blockNumber)
+			balance, err := apis.eth.GetBalance(ctx, testAddr, &selector)
+			require.NoError(t, err)
+			require.Equal(t, *wantBalance, *balance)
+
+			nonce, err := apis.eth.GetTransactionCount(ctx, testAddr, &selector)
+			require.NoError(t, err)
+			require.Equal(t, hexutil.Uint64(pruneGatingChainLen-1), *nonce)
+
+			values, err := apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &selector)
+			require.NoError(t, err)
+			require.Equal(t, []hexutil.Bytes{make([]byte, 32)}, values[testAddr])
+
+			graphqlBalance, graphqlNonce, _, err := apis.graphql.GetAccountInfo(ctx, testAddr, selector)
+			require.NoError(t, err)
+			require.Equal(t, wantBalance.String(), graphqlBalance)
+			require.Equal(t, uint64(pruneGatingChainLen-1), graphqlNonce)
+
+			_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", selector)
+			require.NoError(t, err)
+		})
+	}
+
+	t.Run("block_below_forkchoice_floor", func(t *testing.T) {
+		belowFloor := rpc.BlockNumber(chainInfo.head - 1)
+		require.GreaterOrEqual(t, uint64(belowFloor), pruneGatingDistance.PruneTo(chainInfo.head), "the block must be above the execution prune floor")
+		selector := rpc.BlockNumberOrHashWithNumber(belowFloor)
+
+		_, err := apis.eth.GetBalance(ctx, testAddr, &selector)
+		require.ErrorIs(t, err, state.ErrPruned)
+
+		_, err = apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &selector)
+		require.ErrorIs(t, err, state.ErrPruned)
+
+		_, _, _, err = apis.graphql.GetAccountInfo(ctx, testAddr, selector)
+		require.ErrorIs(t, err, state.ErrPruned)
+
+		_, err = apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", selector)
+		require.ErrorIs(t, err, state.ErrPruned)
+	})
 }
 
 // TestCallBundleGatesTxBlockAndStateBlockSeparately pins the two blocks eth_callBundle
@@ -148,7 +216,6 @@ func TestPruneGateArchive(t *testing.T) {
 	require.NoError(t, apis.eth.checkPruneBlocks(ctx, tx, 0))
 	require.NoError(t, apis.eth.checkPruneHistory(ctx, tx, 0))
 	require.NoError(t, apis.eth.checkPruneState(ctx, tx, 0))
-	require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, tx, 0))
 	require.NoError(t, apis.eth.checkReceiptsAvailable(ctx, tx, 0))
 }
 
@@ -300,7 +367,7 @@ func TestReplayGateMatchesReaderAtHistoryStart(t *testing.T) {
 
 			apis.trace.kv = historyFloorDB{TemporalRoDB: apis.trace.kv, startTxNum: startTxNum}
 			block := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(tc.firstBlock))
-			traces, err := apis.trace.ReplayBlockTransactions(ctx, block, []string{TraceTypeTrace}, nil, &tracersConfig.TraceConfig{})
+			traces, err := apis.trace.ReplayBlockTransactions(ctx, block, []string{TraceTypeTrace}, &tracersConfig.TraceConfig{})
 			require.NoError(t, err, "replay must accept the oldest block supported by its reader")
 			require.NotEmpty(t, traces)
 
@@ -339,12 +406,15 @@ func TestIndexedStateReadRequiresTransactionBounds(t *testing.T) {
 				{"debug_accountAt", func() (any, error) {
 					return api.AccountAt(ctx, ref.hash, 0, testAddr)
 				}},
+				{"debug_accountInfoAt", func() (any, error) {
+					return api.AccountInfoAt(ctx, block, 0, testAddr)
+				}},
 				{"debug_storageRangeAt", func() (any, error) {
-					return api.StorageRangeAt(ctx, ref.hash, 0, testAddr, nil, 1)
+					return api.StorageRangeAt(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true), 0, testAddr, nil, 1)
 				}},
 				{"debug_traceCall", func() (any, error) {
 					return streamedResult(func(stream *jsonstream.Stream) error {
-						return api.TraceCall(ctx, pruneGatingCallArgs(), &block, &tracersConfig.TraceConfig{TxIndex: new(hexutil.Uint)}, stream)
+						return api.TraceCall(ctx, pruneGatingCallArgs(), &block, &DebugTraceCallConfig{TxIndex: new(hexutil.Uint)}, stream)
 					})
 				}},
 				{"debug_traceCallMany", func() (any, error) {
@@ -432,6 +502,15 @@ func TestIndexedHistoryGateMatchesReader(t *testing.T) {
 	require.Contains(t, err.Error(), fmt.Sprintf("history is available from txNum %d", view.startTxNum))
 	api.db = historyFloorDB{TemporalRoDB: api.db, startTxNum: view.startTxNum}
 
+	t.Run("accountInfoAt", func(t *testing.T) {
+		ref := rpc.BlockNumberOrHashWithHash(block.Hash(), true)
+		_, err := api.AccountInfoAt(ctx, ref, 0, testAddr)
+		require.ErrorIs(t, err, state.ErrPruned)
+		info, err := api.AccountInfoAt(ctx, ref, 1, testAddr)
+		require.NoError(t, err, "the second transaction's post-state is the first retained position")
+		require.EqualValues(t, account.Nonce, info.Nonce)
+	})
+
 	t.Run("gate_index_bounds", func(t *testing.T) {
 		lastPosition := uint64(len(block.Transactions()))
 		require.NoError(t, api.checkPruneTransactionHistoryAtIndex(ctx, view, block.NumberU64(), lastPosition))
@@ -447,13 +526,13 @@ func TestIndexedHistoryGateMatchesReader(t *testing.T) {
 			return api.AccountAt(ctx, block.Hash(), index, testAddr)
 		}},
 		{"storageRangeAt", math.MaxUint64 - 1, func(api *DebugAPIImpl, index uint64) (any, error) {
-			return api.StorageRangeAt(ctx, block.Hash(), index, storageAddr, nil, 1)
+			return api.StorageRangeAt(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), true), index, storageAddr, nil, 1)
 		}},
 		{"traceCall", math.MaxUint64 - 1, func(api *DebugAPIImpl, index uint64) (any, error) {
 			ref := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64()))
 			txIndex := hexutil.Uint(index)
 			return streamedResult(func(stream *jsonstream.Stream) error {
-				return api.TraceCall(ctx, pruneGatingCallArgs(), &ref, &tracersConfig.TraceConfig{TxIndex: &txIndex}, stream)
+				return api.TraceCall(ctx, pruneGatingCallArgs(), &ref, &DebugTraceCallConfig{TxIndex: &txIndex}, stream)
 			})
 		}},
 		{"traceCallMany", math.MaxInt, func(api *DebugAPIImpl, index uint64) (any, error) {
@@ -787,6 +866,10 @@ func TestSearchTransactionsSkipsCoinbaseWithoutBlockData(t *testing.T) {
 	require.Len(t, page.Receipts, 1)
 	require.True(t, page.FirstPage)
 	require.True(t, page.LastPage)
+
+	before, err := api.SearchTransactionsBefore(ctx, addr, 0, 2)
+	require.NoError(t, err)
+	require.Equal(t, page, before)
 }
 
 func TestIndexedHistoryGateWithSnapshotMappings(t *testing.T) {
@@ -820,64 +903,80 @@ func TestIndexedHistoryGateWithSnapshotMappings(t *testing.T) {
 	for _, number := range []uint64{historyBlock - 1, historyBlock} {
 		require.NoError(t, rwTx.Delete(kv.MaxTxNum, hexutil.EncodeTs(number)))
 	}
-	require.NoError(t, rwTx.Commit())
 	block := c.Blocks[historyBlock-1]
+	rawdb.DeleteHeader(rwTx, block.Hash(), historyBlock)
+	require.NoError(t, rwTx.Delete(kv.HeaderCanonical, hexutil.EncodeTs(historyBlock)))
+	require.NoError(t, rwTx.Commit())
 	_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	remoteDB, _ := remoteHistoryDB(t, m.DB)
 	for _, reader := range []struct {
 		name string
 		read dbservices.FullBlockReader
+		db   kv.TemporalRoDB
 	}{
-		{"local", m.BlockReader},
-		{"remote", freezeblocks.NewRemoteBlockReader(remoteproto.NewETHBACKENDClient(conn))},
+		{"local", m.BlockReader, m.DB},
+		{"remote", freezeblocks.NewRemoteBlockReader(remoteproto.NewETHBACKENDClient(conn)), remoteDB},
 	} {
 		t.Run(reader.name, func(t *testing.T) {
 			api := newDebugApiForTest(m)
+			api._blockReader = reader.read
 			api._txNumReader = reader.read.TxnumReader()
-			api.db = historyFloorDB{TemporalRoDB: api.db, startTxNum: minTxNum + 2}
+			api.db = historyFloorDB{TemporalRoDB: reader.db, startTxNum: minTxNum + 2}
 			account, err := api.AccountAt(ctx, block.Hash(), 1, testAddr)
 			require.NoError(t, err, "snapshot mappings must admit a retained position without MDBX mappings")
 			require.NotNil(t, account)
 			require.EqualValues(t, 1, account.Nonce)
+			_, err = api.StorageRangeAt(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), true), 1, testAddr, nil, 10)
+			require.NoError(t, err)
 			_, err = api.AccountAt(ctx, block.Hash(), 0, testAddr)
 			require.ErrorIs(t, err, state.ErrPruned)
 		})
 	}
 }
 
-func TestCallGateMatchesReaderAfterSystemTransaction(t *testing.T) {
+func TestCallsAreGatedAtTheEndOfTheBlock(t *testing.T) {
 	t.Parallel()
 
 	wide := prune.Distance(pruneGatingChainLen * 3)
-	apis, _ := setupPruneGating(t, pruneGatingConfig{
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
 		mode: prune.Mode{Initialised: true, History: wide, Blocks: wide},
 	})
 	ctx := t.Context()
-	tx, err := apis.eth.db.BeginTemporalRo(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
+	db := apis.eth.db
 	const blockNumber = uint64(7)
-	startTxNum, err := apis.eth._txNumReader.Min(ctx, tx, blockNumber+1)
-	require.NoError(t, err)
-	view := historyFloorTx{TemporalTx: tx, startTxNum: startTxNum + 1}
+	var endOfBlock uint64
+	require.NoError(t, db.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
+		endOfBlock, err = apis.eth._txNumReader.Min(ctx, tx, blockNumber+1)
+		return err
+	}))
+	at := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber))
+	args := pruneGatingCallArgs()
+	calls := map[string]func() error{
+		"eth_call":             func() error { _, err := ethCall(apis.eth, ctx, args, &at, nil, nil); return err },
+		"eth_estimateGas":      func() error { _, err := apis.eth.EstimateGas(ctx, &args, &at, nil, nil); return err },
+		"eth_createAccessList": func() error { _, err := apis.eth.CreateAccessList(ctx, args, &at, nil, nil); return err },
+		"eth_callBundle": func() error {
+			_, err := apis.eth.CallBundle(ctx, []common.Hash{chainInfo.recent.txHash}, at, nil)
+			return err
+		},
+		"graphql_call":   func() error { _, err := apis.graphql.Call(ctx, at, args); return err },
+		"eth_getBalance": func() error { _, err := apis.eth.GetBalance(ctx, testAddr, &at); return err },
+	}
 
-	require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, view, blockNumber))
-	require.ErrorIs(t, apis.eth.checkPruneStateAfterSystemTx(ctx, view, blockNumber-1), state.ErrPruned)
-	reader, err := rpchelper.CreateUncachedStateReaderFromBlockNumber(ctx, view, blockNumber, false, 0, apis.eth._txNumReader)
-	require.NoError(t, err)
-	account, err := reader.ReadAccountData(accounts.InternAddress(testAddr))
-	require.NoError(t, err)
-	require.NotNil(t, account)
-
-	apis.eth.db = historyFloorDB{TemporalRoDB: apis.eth.db, startTxNum: startTxNum + 1}
-	block := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber))
-	_, err = apis.eth.Call(ctx, pruneGatingCallArgs(), &block, nil, nil)
-	require.NoError(t, err, "the call reader starts after the initial system transaction")
-	_, err = apis.eth.GetBalance(ctx, testAddr, &block)
-	require.ErrorIs(t, err, state.ErrPruned, "account queries read before the initial system transaction")
-	block = rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(blockNumber - 1))
-	_, err = apis.eth.Call(ctx, pruneGatingCallArgs(), &block, nil, nil)
-	require.ErrorIs(t, err, state.ErrPruned, "the preceding call position is below retained history")
-	require.Contains(t, err.Error(), fmt.Sprintf("requested block %d, history is available from block %d", blockNumber-1, blockNumber))
+	setHistoryStart := func(txNum uint64) {
+		apis.eth.db = historyFloorDB{TemporalRoDB: db, startTxNum: txNum}
+		apis.graphql.db = apis.eth.db
+	}
+	setHistoryStart(endOfBlock)
+	for name, call := range calls {
+		require.NoError(t, call(), name)
+	}
+	setHistoryStart(endOfBlock + 1)
+	for name, call := range calls {
+		err := call()
+		require.ErrorIs(t, err, state.ErrPruned, name)
+		require.ErrorContains(t, err, fmt.Sprintf("requested block %d, history is available from block %d", blockNumber, blockNumber+1), name)
+	}
 }
 
 func TestExecutionWitnessNeedsInitialSystemHistory(t *testing.T) {
@@ -936,6 +1035,7 @@ func TestComputedReceiptsNeedCommitmentHistory(t *testing.T) {
 	}{
 		{"block_start", 8, 0, true, 8},
 		{"inside_block", 8, 1, true, 9},
+		{"inside_genesis", 0, 1, true, 0},
 		{"beyond_byzantium", pruneGatingByzantiumHeight + 1, 0, true, pruneGatingByzantiumHeight},
 		{"not_retired", 0, 0, true, 0},
 		{"disabled", 8, 1, false, 0},
@@ -997,6 +1097,46 @@ func TestComputedReceiptsNeedCommitmentHistory(t *testing.T) {
 			require.NoError(t, apis.eth.checkReceiptsAvailable(ctx, view, pruneGatingByzantiumHeight))
 		})
 	}
+}
+
+// TestGenesisReceiptsWithCommitmentHistory pins the receipt endpoints at genesis when
+// commitment history starts at the genesis write, inside block 0.
+func TestGenesisReceiptsWithCommitmentHistory(t *testing.T) {
+	t.Parallel()
+
+	mode := prune.ArchiveMode
+	mode.CommitmentHistory = prune.Distance(5)
+	apis, _ := setupPruneGating(t, pruneGatingConfig{
+		mode:        mode,
+		chainConfig: byzantiumChainConfig(pruneGatingByzantiumHeight),
+	})
+	ctx := t.Context()
+	rwTx, err := apis.rwDB.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(rwTx, true))
+	require.NoError(t, rwTx.Commit())
+
+	tx, err := apis.eth.db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	genesisStart, err := apis.eth._txNumReader.Min(ctx, tx, 0)
+	require.NoError(t, err)
+	starts := map[kv.Domain]uint64{kv.CommitmentDomain: genesisStart + 1}
+	apis.eth.db = historyFloorDB{TemporalRoDB: apis.eth.db, starts: starts}
+	apis.debug.db = historyFloorDB{TemporalRoDB: apis.debug.db, starts: starts}
+
+	genesis := rpc.BlockNumberOrHashWithNumber(rpc.EarliestBlockNumber)
+
+	receipts, err := apis.eth.GetBlockReceipts(ctx, genesis)
+	require.NoError(t, err)
+	require.NotNil(t, receipts)
+	require.Empty(t, receipts)
+
+	raw, err := apis.debug.GetRawReceipts(ctx, genesis)
+	require.NoError(t, err)
+	require.NotNil(t, raw)
+	require.Empty(t, raw)
 }
 
 func TestLogsGateSkipsInitialSystemHistory(t *testing.T) {
@@ -1107,8 +1247,6 @@ func TestHistoryGateKeepsLatestWithoutHistoricalState(t *testing.T) {
 	require.ErrorIs(t, apis.eth.checkPruneHistory(ctx, view, chainInfo.head-1), state.ErrPruned)
 	require.NoError(t, apis.eth.checkPruneState(ctx, view, chainInfo.head))
 	require.ErrorIs(t, apis.eth.checkPruneState(ctx, view, chainInfo.head-1), state.ErrPruned)
-	require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, view, chainInfo.head))
-	require.ErrorIs(t, apis.eth.checkPruneStateAfterSystemTx(ctx, view, chainInfo.head-1), state.ErrPruned)
 	require.NoError(t, apis.eth.checkPruneTransactionHistory(ctx, view, chainInfo.head))
 	require.ErrorIs(t, apis.eth.checkPruneTransactionHistory(ctx, view, chainInfo.head-1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneTransactionHistoryAtIndex(ctx, view, chainInfo.head-1, 1), state.ErrPruned)
@@ -1238,7 +1376,7 @@ func TestGenesisRangesRequireContiguousBlocks(t *testing.T) {
 				ToBlock:   new(rpc.BlockNumber(to)),
 			}
 			return streamedResult(func(stream *jsonstream.Stream) error {
-				return apis.trace.Filter(ctx, req, new(bool), nil, stream)
+				return apis.trace.Filter(ctx, req, nil, stream)
 			})
 		}},
 	} {
@@ -1251,6 +1389,136 @@ func TestGenesisRangesRequireContiguousBlocks(t *testing.T) {
 			require.NoError(t, err, "the contiguous retained range remains readable")
 		})
 	}
+}
+
+func TestEarliestIsTheLowestAvailableBlock(t *testing.T) {
+	t.Parallel()
+	apis, _ := setupPruneGating(t, pruneGatingConfig{mode: prune.ArchiveMode})
+	const floorBlock = uint64(9)
+	dropBodies(t, apis.rwDB, 1, floorBlock)
+	ctx := t.Context()
+
+	block, err := apis.eth.GetBlockByNumber(ctx, rpc.EarliestBlockNumber, false)
+	require.NoError(t, err)
+	require.Equal(t, floorBlock, block.Number.Uint64())
+	genesis, err := apis.eth.GetBlockByNumber(ctx, rpc.BlockNumber(0), false)
+	require.NoError(t, err)
+	require.Zero(t, genesis.Number.Uint64(), "an explicit block 0 is still genesis")
+
+	var crit filters.FilterCriteria
+	require.NoError(t, json.Unmarshal([]byte(`{"fromBlock":"earliest","toBlock":"0x9"}`), &crit))
+	_, err = apis.eth.GetLogs(ctx, crit)
+	require.NoError(t, err)
+	_, err = apis.erigon.GetLogs(ctx, crit)
+	require.NoError(t, err)
+	_, err = apis.erigon.GetLatestLogs(ctx, crit, filters.LogFilterOptions{LogCount: 10})
+	require.NoError(t, err)
+	// The fixture has no logs, so the range is checked where it is resolved.
+	requireLogRangesBeginAt(t, apis, crit, floorBlock)
+
+	earliest := rpc.EarliestBlockNumber
+	res, err := streamedResult(func(stream *jsonstream.Stream) error {
+		return apis.trace.Filter(ctx, TraceFilterRequest{FromBlock: &earliest}, nil, stream)
+	})
+	require.NoError(t, err)
+	var traces []struct {
+		BlockNumber uint64 `json:"blockNumber"`
+	}
+	require.NoError(t, json.Unmarshal(res.([]byte), &traces))
+	require.NotEmpty(t, traces)
+	require.Equal(t, floorBlock, traces[0].BlockNumber)
+}
+
+// requireLogRangesBeginAt checks the first block of the ranges that eth_getLogs and
+// erigon_getLogs/erigon_getLatestLogs resolve for crit.
+func requireLogRangesBeginAt(t *testing.T, apis pruneGatingAPIs, crit filters.FilterCriteria, want uint64) {
+	t.Helper()
+	tx, err := apis.rwDB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	begin, _, _, err := apis.eth.resolveLogsRange(t.Context(), tx, crit, true)
+	require.NoError(t, err)
+	require.Equal(t, want, begin, "eth_getLogs")
+	begin, _, err = logRangeLatestOrEarliest(t.Context(), tx, apis.erigon._blockReader, crit)
+	require.NoError(t, err)
+	require.Equal(t, want, begin, "erigon_getLogs")
+}
+
+// TestEarliestHistoryMethodsFollowCapabilities pins what "earliest" does when history
+// is pruned further than blocks: the tag stays on the blocks floor, so a method that
+// reads logs or receipts there returns the pruning error exactly when eth_capabilities
+// reports that data from a later block.
+func TestEarliestHistoryMethodsFollowCapabilities(t *testing.T) {
+	t.Parallel()
+	var crit filters.FilterCriteria
+	require.NoError(t, json.Unmarshal([]byte(`{"fromBlock":"earliest"}`), &crit))
+	crit.Addresses = []common.Address{testAddr} // an address filter reads the log index, as capabilities' logs field assumes
+	for _, cfg := range pruneGatingConfigs {
+		t.Run(cfg.name, func(t *testing.T) {
+			t.Parallel()
+			apis, _ := setupPruneGating(t, cfg)
+			ctx := t.Context()
+			caps, err := apis.eth.Capabilities(ctx)
+			require.NoError(t, err)
+			earliest := uint64(*caps.Blocks.OldestBlock)
+
+			_, err = apis.eth.GetLogs(ctx, crit)
+			requirePrunedIff(t, uint64(*caps.Logs.OldestBlock) > earliest, err, "eth_getLogs")
+			_, err = apis.eth.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(rpc.EarliestBlockNumber))
+			requirePrunedIff(t, uint64(*caps.Receipts.OldestBlock) > earliest, err, "eth_getBlockReceipts")
+		})
+	}
+}
+
+func requirePrunedIff(t *testing.T, pruned bool, err error, method string) {
+	t.Helper()
+	if pruned {
+		require.ErrorIs(t, err, state.ErrPruned, method)
+		return
+	}
+	require.NoError(t, err, method)
+}
+
+func TestEarliestFollowsTheBlockRetention(t *testing.T) {
+	t.Parallel()
+	apis, _ := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: pruneGatingDistance},
+	})
+	ctx := t.Context()
+
+	caps, err := apis.eth.Capabilities(ctx)
+	require.NoError(t, err)
+	oldest := uint64(*caps.Blocks.OldestBlock)
+	require.NotZero(t, oldest)
+
+	block, err := apis.eth.GetBlockByNumber(ctx, rpc.EarliestBlockNumber, false)
+	require.NoError(t, err)
+	require.Equal(t, oldest, block.Number.Uint64(), "earliest is the oldest block eth_capabilities reports")
+	number, err := apis.erigon.BlockNumber(ctx, new(rpc.EarliestBlockNumber))
+	require.NoError(t, err)
+	require.Equal(t, oldest, uint64(number))
+	slots := &readSlotCountingDB{TemporalRoDB: apis.rwDB}
+	_, err = NewErigonAPI(apis.erigon.BaseAPI, slots, nil).BlockNumber(ctx, new(rpc.EarliestBlockNumber))
+	require.NoError(t, err)
+	require.Equal(t, 1, slots.maxOpen, "erigon_blockNumber(\"earliest\") holds one read slot")
+	fees, err := apis.eth.FeeHistory(ctx, 1, rpc.EarliestBlockNumber, nil)
+	require.NoError(t, err)
+	require.Equal(t, oldest, uint64(fees.OldestBlock))
+
+	var crit filters.FilterCriteria
+	require.NoError(t, json.Unmarshal([]byte(`{"fromBlock":"earliest"}`), &crit))
+	_, err = apis.erigon.GetLogs(ctx, crit)
+	require.NoError(t, err)
+	requireLogRangesBeginAt(t, apis, crit, oldest)
+
+	// debug_traceCall resolves its block through canonicalViewReader, which must not
+	// hide the retention-aware resolution behind the physical floor.
+	tx, err := apis.debug.db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	resolved, _, _, err := rpchelper.ResolveExecutedBlock(ctx, true, rpc.BlockNumberOrHashWithNumber(rpc.EarliestBlockNumber), tx, canonicalViewReader{apis.debug._blockReader})
+	require.NoError(t, err)
+	require.Equal(t, oldest, resolved, "earliest through canonicalViewReader is the oldest block eth_capabilities reports")
 }
 
 func TestGasPriceOracleBackendBlockAvailability(t *testing.T) {
@@ -1321,7 +1589,6 @@ func TestPruneGatesSkipPhysicalFloorsAtHead(t *testing.T) {
 
 	require.NoError(t, apis.eth.checkPruneHistory(ctx, historyTx, chainInfo.head))
 	require.NoError(t, apis.eth.checkPruneState(ctx, historyTx, chainInfo.head))
-	require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, historyTx, chainInfo.head))
 	require.NoError(t, apis.eth.checkPruneTransactionHistory(ctx, historyTx, chainInfo.head))
 	require.NoError(t, apis.eth.checkPruneTransactionHistoryAtIndex(ctx, historyTx, chainInfo.head, 1))
 	require.NoError(t, apis.eth.checkPruneBlocks(ctx, tx, chainInfo.head))
@@ -1348,7 +1615,6 @@ func TestPruneGatesSkipPhysicalFloorsBelowConfiguredCutoff(t *testing.T) {
 
 	require.ErrorIs(t, apis.eth.checkPruneHistory(ctx, historyTx, configuredFloor-1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneState(ctx, historyTx, configuredFloor-1), state.ErrPruned)
-	require.ErrorIs(t, apis.eth.checkPruneStateAfterSystemTx(ctx, historyTx, configuredFloor-1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneTransactionHistory(ctx, historyTx, configuredFloor-1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneTransactionHistoryAtIndex(ctx, historyTx, configuredFloor-1, 1), state.ErrPruned)
 	require.ErrorIs(t, apis.eth.checkPruneBlocks(ctx, tx, configuredFloor-1), state.ErrPruned)
@@ -1378,7 +1644,6 @@ func TestPruneGatesReusePhysicalFloorsAtSameHead(t *testing.T) {
 	for range 2 {
 		require.NoError(t, apis.eth.checkPruneHistory(ctx, historyTx, chainInfo.head-1))
 		require.NoError(t, apis.eth.checkPruneState(ctx, historyTx, chainInfo.head-1))
-		require.NoError(t, apis.eth.checkPruneStateAfterSystemTx(ctx, historyTx, chainInfo.head-1))
 		require.NoError(t, apis.eth.checkPruneTransactionHistory(ctx, historyTx, chainInfo.head-1))
 		require.NoError(t, apis.eth.checkPruneTransactionHistoryAtIndex(ctx, historyTx, chainInfo.head-1, 1))
 		require.NoError(t, apis.eth.checkPruneBlocks(ctx, tx, chainInfo.head-1))
@@ -2239,7 +2504,7 @@ func TestLogsByBlockHashNamesThePruneBoundary(t *testing.T) {
 			return apis.overlay.GetLogs(ctx, filters.FilterCriteria{BlockHash: &hash}, nil, nil)
 		}},
 		{"trace_filter", func() (any, error) {
-			return nil, apis.trace.Filter(ctx, TraceFilterRequest{BlockHash: &hash}, new(bool), nil, jsonstream.New(io.Discard))
+			return nil, apis.trace.Filter(ctx, TraceFilterRequest{BlockHash: &hash}, nil, jsonstream.New(io.Discard))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2556,30 +2821,38 @@ func TestCapabilitiesRenderAWindowThatHasNotStarted(t *testing.T) {
 	require.Equal(t, uint64(pruneGatingReceiptsUnstarted), uint64(caps.Receipts.DeleteStrategy.RetentionBlocks))
 }
 
-// TestCheckTxFee pins the fee cap: the fee is gasPrice*gas in wei, compared
-// against a cap expressed in ether, and a zero cap disables the check.
+// TestCheckTxFee checks the maximum fee in wei against the RPC cap in ether.
+// Ordinary transactions use gas limit times fee cap per gas, and frame
+// transactions use their signed MaxFee. A zero cap disables the check.
 func TestCheckTxFee(t *testing.T) {
 	t.Parallel()
 
-	oneEtherGasPrice := new(big.Int).Div(big.NewInt(common.Ether), big.NewInt(21000))
+	// One ether in wei is divisible by 25,000, so the at-cap case tests exact equality.
+	gasPrice := uint256.NewInt(common.Ether / 25_000)
+	oneEther := types.NewTransaction(0, common.Address{}, nil, 25_000, gasPrice, nil)
+	twoEther := types.NewTransaction(0, common.Address{}, nil, 50_000, gasPrice, nil)
+	wrappedFrame := &types.FrameTxWrapper{FrameTransaction: &types.FrameTransaction{
+		Fees: types.FrameFees{MaxFee: *uint256.NewInt(common.Ether + 1)},
+	}}
 	for _, tc := range []struct {
 		name     string
-		gasPrice *big.Int
-		gas      uint64
-		gasCap   float64
-		wantErr  bool
+		txn      types.Transaction
+		capEther float64
+		wantErr  string
 	}{
-		{"no_cap", oneEtherGasPrice, 21000, 0, false},
-		{"under_cap", oneEtherGasPrice, 21000, 2, false},
-		{"at_cap", oneEtherGasPrice, 21000, 1, false},
-		{"over_cap", oneEtherGasPrice, 42000, 1, true},
-		{"zero_fee", big.NewInt(0), 21000, 1, false},
+		{"no_cap", oneEther, 0, ""},
+		{"under_cap", oneEther, 2, ""},
+		{"at_cap", oneEther, 1, ""},
+		{"over_cap", twoEther, 1, "tx fee (2.00 ether) exceeds the configured cap (1.00 ether)"},
+		{"zero_fee", &types.LegacyTx{}, 1, ""},
+		{"wrapped_frame_rounds_to_cap", wrappedFrame, 1, ""},
+		{"wrapped_frame_over_cap", wrappedFrame, 0.5, "tx fee (1.00 ether) exceeds the configured cap (0.50 ether)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := checkTxFee(tc.gasPrice, tc.gas, tc.gasCap)
-			if tc.wantErr {
-				require.ErrorContains(t, err, "exceeds the configured cap")
+			err := checkTxFee(tc.txn, tc.capEther)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
 			} else {
 				require.NoError(t, err)
 			}
@@ -3341,7 +3614,7 @@ func TestFeeHistoryTruncationTakesTheOldestBlockOfTheRange(t *testing.T) {
 
 	res, err = apis.eth.FeeHistory(ctx, retained, rpc.BlockNumber(head), []float64{50})
 	require.NoError(t, err)
-	require.Equal(t, oldest, res.OldestBlock.ToInt().Uint64())
+	require.Equal(t, oldest, uint64(res.OldestBlock))
 }
 
 // TestReceiptCacheServesBlocksWhoseHistoryIsRetired pins that a keep-all receipt retention
@@ -3398,4 +3671,143 @@ func TestReceiptsWithoutCacheStopAtRetiredHistory(t *testing.T) {
 			require.ErrorIs(t, err, state.ErrPruned)
 		})
 	}
+}
+
+// Not parallel: it changes the process-wide schema so that the cache has history files.
+func TestReceiptsBelowTheCacheAreReexecuted(t *testing.T) {
+	enableHistoricalRCache(t)
+
+	topic := common.Hash{0x11}
+	logOnCreate := append(append([]byte{0x7f}, topic[:]...), 0x60, 0x00, 0x60, 0x00, 0xa1, 0x00) // PUSH32 topic PUSH1 0 PUSH1 0 LOG1 STOP
+	mode := prune.ArchiveMode
+	mode.Receipts = prunedHistoryDistance
+	setup, chainInfo := setupPhysicallyPrunedHistory(t, prunedHistoryConfig{
+		mode:         mode,
+		receiptCache: true,
+		generateBlock: func(m *execmoduletester.ExecModuleTester, block *blockgen.BlockGen) {
+			for range 2 {
+				txn, err := types.SignTx(types.NewContractCreation(block.TxNonce(m.Address), uint256.NewInt(0), 1_000_000,
+					m.Genesis.BaseFee(), logOnCreate), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+				require.NoError(t, err)
+				block.AddTx(txn)
+			}
+		},
+	})
+	ctx := t.Context()
+	old := chainInfo.old
+
+	for _, ep := range receiptGatedEndpoints() {
+		t.Run(ep.name, func(t *testing.T) {
+			res, err := ep.call(ctx, newPruneGatingAPIs(setup.tester), old)
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			switch r := res.(type) {
+			case LogsResult:
+				res = r.Logs
+			case map[string]any:
+				if receipts, ok := r["receipts"]; ok {
+					res = receipts
+				}
+			}
+			if reflect.TypeOf(res).Kind() == reflect.Slice {
+				require.Len(t, res, 2, "one entry per transaction")
+			}
+		})
+	}
+
+	m := setup.tester
+	byTopic := blockFilter(old.num)
+	byTopic.Topics = [][]common.Hash{{topic}}
+	for name, crit := range map[string]filters.FilterCriteria{"all logs": blockFilter(old.num), "by topic": byTopic} {
+		requireLogs := func(t *testing.T, logs types.Logs, err error) {
+			t.Helper()
+			require.NoError(t, err)
+			require.Len(t, logs, 2)
+			for i, l := range logs {
+				require.Equal(t, old.hash, l.BlockHash)
+				require.EqualValues(t, i, l.TxIndex)
+				require.EqualValues(t, i, l.Index)
+			}
+			require.Equal(t, old.txHash, logs[0].TxHash)
+		}
+		t.Run("eth_getLogs "+name, func(t *testing.T) {
+			logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(ctx, crit))
+			requireLogs(t, logs, err)
+		})
+		t.Run("erigon_getLatestLogs "+name, func(t *testing.T) {
+			logs, err := NewErigonAPI(newBaseApiForTest(m), m.DB, nil).GetLatestLogs(ctx, crit, filters.LogFilterOptions{LogCount: 2})
+			slices.Reverse(logs)
+			requireLogs(t, logs, err)
+		})
+	}
+}
+
+// readSlotCountingDB records the most read txs open at once, plain and temporal,
+// as both take a slot of the same MDBX read limiter.
+type readSlotCountingDB struct {
+	kv.TemporalRoDB
+	open, maxOpen int
+}
+
+func (db *readSlotCountingDB) acquire() {
+	db.open++
+	db.maxOpen = max(db.maxOpen, db.open)
+}
+
+func (db *readSlotCountingDB) release(closed *bool) {
+	if !*closed {
+		*closed = true
+		db.open--
+	}
+}
+
+func (db *readSlotCountingDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // The caller owns the returned tx.
+	if err != nil {
+		return nil, err
+	}
+	db.acquire()
+	return &readSlotTemporalTx{TemporalTx: tx, HasBlockFilesRoTx: tx.(freezeblocks.HasBlockFilesRoTx), db: db}, nil
+}
+
+// InternalDB is where rpchelper.Filters.BeginRoWithOverlay opens a plain tx.
+func (db *readSlotCountingDB) InternalDB() kv.RwDB {
+	return readSlotRwDB{RwDB: db.TemporalRoDB.(interface{ InternalDB() kv.RwDB }).InternalDB(), db: db}
+}
+
+type readSlotRwDB struct {
+	kv.RwDB
+	db *readSlotCountingDB
+}
+
+func (r readSlotRwDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	tx, err := r.RwDB.BeginRo(ctx) //nolint:gocritic // The caller owns the returned tx.
+	if err != nil {
+		return nil, err
+	}
+	r.db.acquire()
+	return &readSlotTx{Tx: tx, db: r.db}, nil
+}
+
+type readSlotTx struct {
+	kv.Tx
+	db     *readSlotCountingDB
+	closed bool
+}
+
+func (tx *readSlotTx) Rollback() {
+	tx.db.release(&tx.closed)
+	tx.Tx.Rollback()
+}
+
+type readSlotTemporalTx struct {
+	kv.TemporalTx
+	freezeblocks.HasBlockFilesRoTx
+	db     *readSlotCountingDB
+	closed bool
+}
+
+func (tx *readSlotTemporalTx) Rollback() {
+	tx.db.release(&tx.closed)
+	tx.TemporalTx.Rollback()
 }

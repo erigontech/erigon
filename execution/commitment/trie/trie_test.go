@@ -485,18 +485,10 @@ func TestShortNode(t *testing.T) {
 	valNode := ValueNode(accRlp)
 
 	shortNode := &ShortNode{Key: extensionKeyNibbles, Val: valNode}
-	trie := NewInMemoryTrieRLPEncoded(shortNode)
-	trie.valueNodesRLPEncoded = true
-	rootHash := trie.Root()
-
-	expectedHashStr := "fa7297cfa8b2d445e356e9f752e23b018ae8717fdf117cbe4fcef1b16217d3c2"
-	expectedHashBytes, err := hex.DecodeString(expectedHashStr)
-	if err != nil {
-		t.Fatalf("unable to decode expected hash %v", err)
-	}
-	if !bytes.Equal(rootHash, expectedHashBytes) {
-		t.Fatalf("rootHash(%x) != expectedHash(%x)", rootHash, expectedHashBytes)
-	}
+	trie := NewTestRLPTrie(common.Hash{})
+	trie.RootNode = shortNode
+	want := common.HexToHash("fa7297cfa8b2d445e356e9f752e23b018ae8717fdf117cbe4fcef1b16217d3c2")
+	require.Equal(t, want, trie.Hash())
 }
 
 func TestRLPEncodeDecodeWithAccountsAndStorage(t *testing.T) {
@@ -712,4 +704,30 @@ func TestWitnessPruneKeepsSmallRoot(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, fromNodes, 1)
 	require.Equal(t, rootRLP, []byte(fromNodes[0]))
+}
+
+func TestWitnessPruneStopsAtExtensionPrefix(t *testing.T) {
+	branch := &FullNode{}
+	account := &accounts.Account{Nonce: 1, Root: empty.RootHash, CodeHash: accounts.EmptyCodeHash}
+	leafKey := append(bytes.Repeat([]byte{1}, 60), 16)
+	branch.Children[0] = &ShortNode{Key: leafKey, Val: &AccountNode{Account: *account, RootCorrect: true}}
+	branch.Children[1] = &ShortNode{Key: leafKey, Val: &AccountNode{Account: *account, RootCorrect: true}}
+	tr := New(common.Hash{})
+	tr.RootNode = &ShortNode{Key: []byte{1, 2, 3}, Val: branch}
+	nodes, err := tr.RLPEncode()
+	require.NoError(t, err)
+	byHash := make(map[string][]byte)
+	for _, node := range nodes {
+		hash := crypto.Keccak256Hash(node)
+		byHash[string(hash[:])] = node
+	}
+	root := crypto.Keccak256Hash(nodes[0])
+	for _, key := range [][]byte{{1, 2, 3}, {1, 2}, {}, {1, 9}} {
+		canonical, err := WitnessNodesForKeysByHash(byHash, root[:], [][]byte{key}, false)
+		require.NoError(t, err)
+		require.Len(t, canonical, 1)
+		legacy, err := WitnessNodesForKeysByHash(byHash, root[:], [][]byte{key}, true)
+		require.NoError(t, err)
+		require.Len(t, legacy, 2)
+	}
 }

@@ -22,12 +22,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/membatchwithdb"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -43,45 +43,47 @@ var errNotFound = errors.New("notfound")
 // getters never share MDBX internal state.
 // The caller must call the returned cleanup function when done.
 func (e *ExecModule) beginOverlayOrRo(ctx context.Context) (kv.TemporalTx, func(), error) {
-	if view, cleanup, err := e.beginOverlayView(ctx); cleanup != nil || err != nil {
-		return view, cleanup, err
+	for {
+		overlay := e.readOverlay()
+		tx, err := e.db.BeginTemporalRo(ctx) //nolint:gocritic
+		if err != nil {
+			return nil, nil, err
+		}
+		if overlay == nil {
+			return tx, tx.Rollback, nil
+		}
+		if view, stable := e.pinOverlay(tx, overlay); stable {
+			return view, tx.Rollback, nil
+		}
 	}
-
-	tx, err := e.db.BeginTemporalRo(ctx) //nolint:gocritic
-	if err != nil {
-		return nil, nil, err
-	}
-	return tx, func() { tx.Rollback() }, nil
 }
 
-// beginOverlayView returns a nil cleanup when no overlay is active.
-func (e *ExecModule) beginOverlayView(ctx context.Context) (kv.TemporalTx, func(), error) {
+func (e *ExecModule) readOverlay() *membatchwithdb.MemoryMutation {
 	e.lock.RLock()
 	defer e.lock.RUnlock()
+	return e.overlayLocked()
+}
+
+func (e *ExecModule) overlayLocked() *membatchwithdb.MemoryMutation {
 	sd := e.currentContext
 	// Fall back to published SD while an FCU commits.
 	if sd == nil && e.publishedSD != nil {
 		sd = e.publishedSD()
 	}
 	if sd == nil {
-		return nil, nil, nil
+		return nil
 	}
-	overlay := sd.BlockOverlay()
-	if overlay == nil {
-		return nil, nil, nil
+	return sd.BlockOverlay()
+}
+
+func (e *ExecModule) pinOverlay(tx kv.TemporalTx, overlay *membatchwithdb.MemoryMutation) (view kv.TemporalTx, stable bool) {
+	defer kv.RollbackUnless(&stable, tx)
+	e.lock.RLock()
+	defer e.lock.RUnlock()
+	if e.overlayLocked() != overlay {
+		return nil, false
 	}
-	// Open a fresh RO tx while still holding the read lock so that
-	// the overlay cannot be closed between our check and the
-	// NewReadView call (TOCTOU avoidance).
-	roTx, err := e.db.BeginTemporalRo(ctx) //nolint:gocritic
-	if err != nil {
-		return nil, nil, err
-	}
-	ok := false
-	defer kv.RollbackUnless(&ok, roTx)
-	view := overlay.NewReadView(roTx)
-	ok = true
-	return view, func() { roTx.Rollback() }, nil
+	return overlay.NewReadView(tx), true
 }
 
 // resolveSegment converts optional (blockHash, blockNumber) to a concrete
@@ -253,15 +255,6 @@ func (e *ExecModule) GetBodiesByRange(ctx context.Context, start, count uint64) 
 		}
 		bodies = append(bodies, body)
 	}
-	// Remove trailing nil values as per spec
-	// See point 4 in https://github.com/ethereum/execution-apis/blob/main/src/engine/shanghai.md#specification-4
-	for i, body := range slices.Backward(bodies) {
-		if body == nil {
-			bodies = bodies[:i]
-		} else {
-			break
-		}
-	}
 	return bodies, nil
 }
 
@@ -356,14 +349,6 @@ func (e *ExecModule) GetPayloadBodiesByRange(ctx context.Context, start, count u
 			BlockAccessList: balBytes,
 		})
 	}
-	// Remove trailing nil values
-	for i, body := range slices.Backward(bodies) {
-		if body == nil {
-			bodies = bodies[:i]
-		} else {
-			break
-		}
-	}
 	return bodies, nil
 }
 
@@ -410,18 +395,21 @@ func (e *ExecModule) isCanonicalHash(ctx context.Context, tx kv.Tx, hash common.
 		return false, nil
 	}
 
-	expectedHash, err := e.canonicalHash(ctx, tx, *blockNumber)
+	// The TD of a frozen block can be pruned.
+	if *blockNumber > e.blockReader.FrozenBlocksInView(tx) {
+		td, err := rawdb.ReadTd(tx, hash, *blockNumber)
+		if err != nil {
+			return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: ReadTd error %w", err)
+		}
+		if td == nil {
+			return false, nil
+		}
+	}
+	canonical, err := e.blockReader.IsCanonical(ctx, tx, hash, *blockNumber)
 	if err != nil {
 		return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: could not read canonical hash %w", err)
 	}
-	td, err := rawdb.ReadTd(tx, hash, *blockNumber)
-	if err != nil {
-		return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: ReadTd error %w", err)
-	}
-	if td == nil {
-		return false, nil
-	}
-	return expectedHash == hash, nil
+	return canonical, nil
 }
 
 func (e *ExecModule) IsValidated(blockHash common.Hash) bool {

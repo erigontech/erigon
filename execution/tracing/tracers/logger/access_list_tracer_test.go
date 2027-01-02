@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -270,43 +271,28 @@ func TestAccessListTracerCreatedContractsWritable(t *testing.T) {
 	require.Contains(t, tracer.createdContracts, addr)
 }
 
-// TestAccessListTracerSeedNew pins that seeding directly from the accumulated maps
-// is observationally the same as the types.AccessList round-trip it replaces, and
-// that the two tracers share nothing.
+// TestAccessListTracerSeedNew pins that seeding copies the accumulated list,
+// storage slots of excluded addresses included, and that the two tracers share nothing.
 func TestAccessListTracerSeedNew(t *testing.T) {
 	excluded := common.BytesToAddress([]byte{0x09})
 	excl := map[common.Address]struct{}{excluded: {}}
 
 	prev := NewAccessListTracer(nil, excl, nil)
+	prev.list.addSlot(excluded, slot1)
 	prev.list.addSlot(addr, slot1)
 	prev.list.addSlot(addr, slot2)
 	prev.list.addAddress(common.BytesToAddress([]byte{0x02, 0x72}))
+	want := prev.AccessList()
 
 	seeded := prev.SeedNew(nil)
-	roundTripped := NewAccessListTracer(prev.AccessList(), excl, nil)
 
-	require.Equal(t, roundTripped.AccessList(), seeded.AccessList())
+	require.Equal(t, want, seeded.AccessList())
 	require.True(t, seeded.Equal(prev))
 
 	seeded.list.addSlot(addr, slot3)
-	seeded.list.addAddress(excluded)
+	seeded.list.addSlot(excluded, slot2)
 	require.False(t, seeded.Equal(prev), "the seeded tracer must not write through to its source")
-	require.Equal(t, roundTripped.AccessList(), prev.AccessList())
-}
-
-// TestAccessListTracerSeedNewDropsExcluded pins the filtering cloneExcluding
-// documents: an excluded address can reach the list, and must not survive.
-func TestAccessListTracerSeedNewDropsExcluded(t *testing.T) {
-	excluded := common.BytesToAddress([]byte{0x77})
-	excl := map[common.Address]struct{}{excluded: {}}
-
-	prev := NewAccessListTracer(nil, excl, nil)
-	prev.list.addSlot(excluded, slot1)
-	prev.list.addSlot(addr, slot2)
-
-	seeded := prev.SeedNew(nil)
-	require.Equal(t, NewAccessListTracer(prev.AccessList(), excl, nil).AccessList(), seeded.AccessList())
-	require.Equal(t, types.AccessList{{Address: addr, StorageKeys: []common.Hash{slot2}}}, seeded.AccessList())
+	require.Equal(t, want, prev.AccessList())
 }
 
 // TestAccessListTracerSeedNewTracesOpcodes drives a seeded tracer through the
@@ -326,4 +312,38 @@ func TestAccessListTracerSeedNewTracesOpcodes(t *testing.T) {
 	require.Equal(t, types.AccessList{{Address: addr, StorageKeys: []common.Hash{slot1, slot2}}}, seeded.AccessList())
 	require.True(t, seeded.UsedBeforeCreation(addr))
 	require.Empty(t, seeded.CreatedContracts())
+}
+
+func TestAccessListTracerSkipsAFaultedCreate2(t *testing.T) {
+	tracer := NewAccessListTracer(nil, nil, nil)
+	scope := &testOpContext{
+		address: accounts.InternAddress(addr),
+		// salt, size, offset, value: 1 byte of init code 2 MiB past the empty memory
+		stack: []uint256.Int{{}, *uint256.NewInt(1), *uint256.NewInt(2 << 20), {}},
+	}
+	tracer.OnOpcodeV2(0, byte(vm.CREATE2), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 32000}, scope, nil, 1, vm.ErrOutOfGas)
+	require.Empty(t, tracer.CreatedContracts())
+}
+
+func TestAccessListTracerSkipsAFaultedCreate(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	tracer := NewAccessListTracer(nil, nil, ts)
+	scope := &testOpContext{address: accounts.InternAddress(addr), stack: []uint256.Int{{}, {}, {}}}
+	tracer.OnOpcodeV2(0, byte(vm.CREATE), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 32000}, scope, nil, 1, vm.ErrOutOfGas)
+	require.Empty(t, tracer.CreatedContracts())
+	tracer.OnOpcodeV2(0, byte(vm.CREATE), mdgas.MdGas{Execution: 100_000}, mdgas.MdGasCost{Execution: 32000}, scope, nil, 1, nil)
+	require.Contains(t, tracer.CreatedContracts(), types.CreateAddress(addr, 0))
+}
+
+func TestAccessListTracerEmptyCreate2AtOffset2Pow63(t *testing.T) {
+	tracer := NewAccessListTracer(nil, nil, nil)
+	salt := uint256.NewInt(7)
+	scope := &testOpContext{
+		address: accounts.InternAddress(addr),
+		// salt, size, offset, value
+		stack: []uint256.Int{*salt, {}, *new(uint256.Int).Lsh(uint256.NewInt(1), 63), {}},
+	}
+	tracer.OnOpcodeV2(0, byte(vm.CREATE2), mdgas.MdGas{Execution: 100_000}, mdgas.MdGasCost{Execution: 32000}, scope, nil, 1, nil)
+	require.Contains(t, tracer.CreatedContracts(), types.CreateAddress2(addr, salt.Bytes32(), accounts.EmptyCodeHash))
 }

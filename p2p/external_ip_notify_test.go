@@ -17,24 +17,52 @@
 package p2p
 
 import (
+	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/p2p/nat"
 )
 
 func TestNoopNotifierNeverFires(t *testing.T) {
 	t.Parallel()
-	n := noopNotifier{}
-	select {
-	case <-n.Events():
-		t.Fatal("noop notifier must never fire")
-	case <-time.After(50 * time.Millisecond):
-	}
-	if err := n.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		n := noopNotifier{}
+		select {
+		case <-n.Events():
+			t.Fatal("noop notifier must never fire")
+		case <-time.After(50 * time.Millisecond):
+		}
+		if err := n.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+}
+
+func TestExternalIPTrackerRetriesSoonAfterFailure(t *testing.T) {
+	t.Parallel()
+	down := fakeResult{err: errors.New("down")}
+	for failures, want := range map[int]time.Duration{0: 0, 1: 30 * time.Second, 3: 210 * time.Second, 6: 1530 * time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			applied := make(chan time.Duration, 1)
+			tr := &externalIPTracker{
+				nat:    &fakeNAT{results: append(slices.Repeat([]fakeResult{down}, failures), fakeResult{ip: net.ParseIP("203.0.113.7")})},
+				set:    func(net.IP) bool { applied <- time.Since(start); return true },
+				logger: log.New(),
+			}
+			stop := make(chan struct{})
+			defer close(stop)
+			go tr.runWithNotifier(stop, noopNotifier{}, externalIPRefreshInterval, defaultEventDebounce)
+			require.Equal(t, want, <-applied, "%d failures", failures)
+		})
 	}
 }
 
@@ -45,6 +73,7 @@ func (f *fakeNotifier) Close() error            { return nil }
 
 // countingNAT is concurrency-safe and counts ExternalIP calls.
 type countingNAT struct {
+	nat.ExtIP
 	mu    sync.Mutex
 	ips   []net.IP
 	calls int
@@ -67,85 +96,67 @@ func (c *countingNAT) callCount() int {
 	return c.calls
 }
 
-func (c *countingNAT) AddMapping(string, int, int, string, time.Duration) error { return nil }
-func (c *countingNAT) DeleteMapping(string, int, int) error                     { return nil }
-func (c *countingNAT) SupportsMapping() bool                                    { return false }
-func (c *countingNAT) String() string                                           { return "countingNAT" }
-
 func TestNetworkChangeEventTriggersRefresh(t *testing.T) {
 	t.Parallel()
-	ip1 := net.ParseIP("203.0.113.7")
-	ip2 := net.ParseIP("198.51.100.9")
-	applied := make(chan net.IP, 4)
-	tr := &externalIPTracker{
-		nat:    &countingNAT{ips: []net.IP{ip1, ip2}},
-		set:    func(ip net.IP) { applied <- ip },
-		logger: log.New(),
-	}
-	fn := &fakeNotifier{ch: make(chan struct{}, 1)}
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		tr.runWithNotifier(stop, fn, time.Hour, 10*time.Millisecond)
-		close(done)
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		ip1 := net.ParseIP("203.0.113.7")
+		ip2 := net.ParseIP("198.51.100.9")
+		applied := make(chan net.IP, 4)
+		tr := &externalIPTracker{
+			nat:    &countingNAT{ips: []net.IP{ip1, ip2}},
+			set:    func(ip net.IP) bool { applied <- ip; return true },
+			logger: log.New(),
+		}
+		fn := &fakeNotifier{ch: make(chan struct{}, 1)}
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			tr.runWithNotifier(stop, fn, time.Hour, 10*time.Millisecond)
+			close(done)
+		}()
+		defer expectClosed(t, done)
+		defer close(stop)
 
-	expectApplied(t, applied, ip1) // initial resolve
-	fn.ch <- struct{}{}
-	expectApplied(t, applied, ip2) // event-driven resolve, after debounce
-
-	close(stop)
-	expectClosed(t, done)
+		expectApplied(t, applied, ip1) // initial resolve
+		fn.ch <- struct{}{}
+		expectApplied(t, applied, ip2) // event-driven resolve, after debounce
+	})
 }
 
 func TestNetworkChangeEventsCoalesce(t *testing.T) {
 	t.Parallel()
-	ip1 := net.ParseIP("203.0.113.7")
-	nat := &countingNAT{ips: []net.IP{ip1}}
-	applied := make(chan net.IP, 1)
-	tr := &externalIPTracker{
-		nat:    nat,
-		set:    func(ip net.IP) { applied <- ip },
-		logger: log.New(),
-	}
-	fn := &fakeNotifier{ch: make(chan struct{}, 16)}
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		tr.runWithNotifier(stop, fn, time.Hour, 250*time.Millisecond)
-		close(done)
-	}()
-
-	expectApplied(t, applied, ip1) // initial resolve -> 1 call
-
-	for range 8 { // burst, buffered, no inter-event sleeps
-		fn.ch <- struct{}{}
-	}
-	waitForCount(t, nat, 2) // the burst coalesces into a single extra resolve
-
-	// No further events arrive, so the count must stay at 2 (coalesced, not per-event).
-	time.Sleep(80 * time.Millisecond)
-	if got := nat.callCount(); got != 2 {
-		t.Fatalf("expected a burst to coalesce into 1 extra resolve (2 calls total), got %d", got)
-	}
-
-	close(stop)
-	expectClosed(t, done)
-}
-
-func waitForCount(t *testing.T, nat *countingNAT, want int) {
-	t.Helper()
-	deadline := time.After(2 * time.Second)
-	for {
-		if nat.callCount() >= want {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		ip1 := net.ParseIP("203.0.113.7")
+		nat := &countingNAT{ips: []net.IP{ip1}}
+		applied := make(chan net.IP, 1)
+		tr := &externalIPTracker{
+			nat:    nat,
+			set:    func(ip net.IP) bool { applied <- ip; return true },
+			logger: log.New(),
 		}
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for %d resolves, got %d", want, nat.callCount())
-		case <-time.After(time.Millisecond):
+		fn := &fakeNotifier{ch: make(chan struct{}, 16)}
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			tr.runWithNotifier(stop, fn, time.Hour, 250*time.Millisecond)
+			close(done)
+		}()
+		defer expectClosed(t, done)
+		defer close(stop)
+
+		expectApplied(t, applied, ip1) // initial resolve -> 1 call
+
+		for range 8 { // burst, buffered, no inter-event sleeps
+			fn.ch <- struct{}{}
 		}
-	}
+		for _, wait := range []time.Duration{250 * time.Millisecond, time.Minute} {
+			time.Sleep(wait)
+			synctest.Wait()
+			if got := nat.callCount(); got != 2 {
+				t.Fatalf("expected a burst to coalesce into 1 extra resolve (2 calls total), got %d", got)
+			}
+		}
+	})
 }
 
 func expectApplied(t *testing.T, ch <-chan net.IP, want net.IP) {

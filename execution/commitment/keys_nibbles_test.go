@@ -1,17 +1,11 @@
 package commitment
 
 import (
-	"context"
-	"encoding/binary"
-	"encoding/hex"
-	"fmt"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 )
@@ -40,29 +34,29 @@ func TestKeyToHexNibbleHashCached_MatchesUncached(t *testing.T) {
 	t.Parallel()
 
 	t.Run("account_keys", func(t *testing.T) {
-		var c addrHashCache
+		var c AddrHashCache
 		for i := range 100 {
 			addr := make([]byte, length.Addr)
 			addr[0] = byte(i)
 			addr[19] = byte(i * 7)
-			assert.Equal(t, KeyToHexNibbleHash(addr), keyToHexNibbleHashCached(addr, &c), "account key %d", i)
+			assert.Equal(t, KeyToHexNibbleHash(addr), KeyToHexNibbleHashCached(addr, &c), "account key %d", i)
 		}
 	})
 
 	t.Run("storage_keys", func(t *testing.T) {
-		var c addrHashCache
+		var c AddrHashCache
 		for i := range 100 {
 			key := make([]byte, 52)
 			key[0] = byte(i % 30)
 			key[19] = byte(i)
 			key[20] = byte(i)
 			key[51] = byte(i * 3)
-			assert.Equal(t, KeyToHexNibbleHash(key), keyToHexNibbleHashCached(key, &c), "storage key %d", i)
+			assert.Equal(t, KeyToHexNibbleHash(key), KeyToHexNibbleHashCached(key, &c), "storage key %d", i)
 		}
 	})
 
 	t.Run("whale_storage", func(t *testing.T) {
-		var c addrHashCache
+		var c AddrHashCache
 		addr := make([]byte, length.Addr)
 		addr[0], addr[1], addr[19] = 0xDE, 0xAD, 0xBE
 		for slot := range 1000 {
@@ -70,30 +64,30 @@ func TestKeyToHexNibbleHashCached_MatchesUncached(t *testing.T) {
 			copy(key[:20], addr)
 			key[20] = byte(slot >> 8)
 			key[51] = byte(slot)
-			assert.Equal(t, KeyToHexNibbleHash(key), keyToHexNibbleHashCached(key, &c), "whale slot %d", slot)
+			assert.Equal(t, KeyToHexNibbleHash(key), KeyToHexNibbleHashCached(key, &c), "whale slot %d", slot)
 		}
 	})
 
 	t.Run("interleaved", func(t *testing.T) {
-		var c addrHashCache
+		var c AddrHashCache
 		for i := range 200 {
 			addr := make([]byte, length.Addr)
 			addr[0] = byte(i % 4)
 			addr[19] = byte(i % 4)
-			assert.Equal(t, KeyToHexNibbleHash(addr), keyToHexNibbleHashCached(addr, &c), "acct %d", i)
+			assert.Equal(t, KeyToHexNibbleHash(addr), KeyToHexNibbleHashCached(addr, &c), "acct %d", i)
 
 			key := make([]byte, 52)
 			copy(key[:20], addr)
 			key[20] = byte(i)
 			key[51] = byte(i)
-			assert.Equal(t, KeyToHexNibbleHash(key), keyToHexNibbleHashCached(key, &c), "storage %d", i)
+			assert.Equal(t, KeyToHexNibbleHash(key), KeyToHexNibbleHashCached(key, &c), "storage %d", i)
 		}
 	})
 }
 
 func TestAddrHashCache_ReuseAndInvalidation(t *testing.T) {
 	t.Parallel()
-	var c addrHashCache
+	var c AddrHashCache
 	require.False(t, c.valid)
 
 	mkKey := func(addrByte, slot byte) []byte {
@@ -103,20 +97,20 @@ func TestAddrHashCache_ReuseAndInvalidation(t *testing.T) {
 		return key
 	}
 
-	keyToHexNibbleHashCached(mkKey(0xAA, 0), &c)
+	KeyToHexNibbleHashCached(mkKey(0xAA, 0), &c)
 	require.True(t, c.valid)
 	require.Equal(t, byte(0xAA), c.addr[0])
 	firstNibs := c.nibs
 
-	keyToHexNibbleHashCached(mkKey(0xAA, 1), &c)
+	KeyToHexNibbleHashCached(mkKey(0xAA, 1), &c)
 	require.Equal(t, firstNibs, c.nibs)
 
-	keyToHexNibbleHashCached(mkKey(0xBB, 0), &c)
+	KeyToHexNibbleHashCached(mkKey(0xBB, 0), &c)
 	require.Equal(t, byte(0xBB), c.addr[0])
 	require.NotEqual(t, firstNibs, c.nibs)
 
 	acctBefore := c.addr
-	keyToHexNibbleHashCached(make([]byte, length.Addr), &c)
+	KeyToHexNibbleHashCached(make([]byte, length.Addr), &c)
 	require.Equal(t, acctBefore, c.addr)
 
 	c.reset()
@@ -143,94 +137,4 @@ func TestHasherReusesAddrPrefix(t *testing.T) {
 	t.Parallel()
 	assert.True(t, hasherReusesAddrPrefix(KeyToHexNibbleHash))
 	assert.False(t, hasherReusesAddrPrefix(keyHasherNoop))
-}
-
-// maxAddrSearchIters bounds the brute-force address search helpers below so a
-// broken search space (e.g. hash function change) produces a descriptive panic
-// instead of an infinite hang. 1M iterations is well above the expected work:
-// a single-nibble hit averages ~16 iters; a 16-bit shared-prefix hit averages
-// ~65k, both comfortably under the cap.
-const maxAddrSearchIters = 1 << 20
-
-type nibbleSeedKey struct{ nibble, seed int }
-
-var (
-	nibbleAddressCacheMu sync.Mutex
-	nibbleAddressCache   = make(map[nibbleSeedKey][]byte)
-)
-
-func findAddressForNibble(targetNibble int, seed int) []byte {
-	if targetNibble < 0 || targetNibble > 0xf {
-		panic(fmt.Sprintf("findAddressForNibble: nibble %d out of range [0,15]", targetNibble))
-	}
-	key := nibbleSeedKey{targetNibble, seed}
-
-	nibbleAddressCacheMu.Lock()
-	if cached, ok := nibbleAddressCache[key]; ok {
-		nibbleAddressCacheMu.Unlock()
-		return append([]byte(nil), cached...) // copy so callers can't mutate the shared cache
-	}
-	nibbleAddressCacheMu.Unlock()
-
-	var addr [20]byte
-	counter := uint64(seed) * 1_000_003
-	for range maxAddrSearchIters {
-		binary.BigEndian.PutUint64(addr[:8], counter)
-		h := crypto.Keccak256(addr[:])
-		if int(h[0]>>4) == targetNibble {
-			result := make([]byte, 20)
-			copy(result, addr[:])
-
-			nibbleAddressCacheMu.Lock()
-			nibbleAddressCache[key] = result
-			nibbleAddressCacheMu.Unlock()
-			return append([]byte(nil), result...)
-		}
-		counter++
-	}
-	panic(fmt.Sprintf("findAddressForNibble(nibble=%d, seed=%d): exceeded %d iterations", targetNibble, seed, maxAddrSearchIters))
-}
-
-func findAddressForHexPrefix(nibblePrefix []byte, seed int) []byte {
-	for i, n := range nibblePrefix {
-		if n > 0xf {
-			panic(fmt.Sprintf("findAddressForHexPrefix: nibble %d at %d out of range [0,15]", n, i))
-		}
-	}
-	var addr [20]byte
-	counter := uint64(seed)*2_654_435_761 + 1
-	for range maxAddrSearchIters {
-		binary.BigEndian.PutUint64(addr[:8], counter)
-		h := crypto.Keccak256(addr[:])
-		match := true
-		for i, n := range nibblePrefix {
-			var hn byte
-			if i%2 == 0 {
-				hn = h[i/2] >> 4
-			} else {
-				hn = h[i/2] & 0xf
-			}
-			if hn != n {
-				match = false
-				break
-			}
-		}
-		if match {
-			result := make([]byte, 20)
-			copy(result, addr[:])
-			return result
-		}
-		counter++
-	}
-	panic(fmt.Sprintf("findAddressForHexPrefix(%v, seed=%d): exceeded %d iterations", nibblePrefix, seed, maxAddrSearchIters))
-}
-
-func mockTrieCtxFactory(ms *MockState) TrieContextFactory {
-	return func(context.Context) (PatriciaContext, func()) {
-		return ms, func() {}
-	}
-}
-
-func addrHex(addr []byte) string {
-	return hex.EncodeToString(addr)
 }

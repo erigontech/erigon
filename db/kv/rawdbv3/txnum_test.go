@@ -336,3 +336,21 @@ func TestTxNums2BlockNumsFrom(t *testing.T) {
 		})
 	}
 }
+
+func TestFindBlockNumAllocsDoNotGrowWithBlocks(t *testing.T) {
+	allocs := func(blocks int) float64 {
+		db, spans := newTxNumsDB(t, blocks)
+		tx, err := db.BeginRo(t.Context())
+		require.NoError(t, err)
+		defer tx.Rollback()
+		want := uint64(blocks / 2)
+		txNum := spans[want].min
+		return testing.AllocsPerRun(10, func() {
+			n, ok, err := TxNums.FindBlockNum(t.Context(), tx, txNum)
+			if err != nil || !ok || n != want {
+				t.Fatalf("FindBlockNum(%d) = %d, %t, %v; want %d", txNum, n, ok, err, want)
+			}
+		})
+	}
+	require.Equal(t, allocs(8), allocs(4096), "the search must not allocate per step")
+}

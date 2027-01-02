@@ -26,7 +26,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
-	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -85,7 +84,8 @@ func (api *ErigonImpl) GetHeaderByHash(ctx context.Context, hash common.Hash) (*
 	return header, nil
 }
 
-func (api *ErigonImpl) GetBlockByTimestamp(ctx context.Context, timeStamp rpc.Timestamp, fullTx bool) (*ethapi.RPCBlock, error) {
+func (api *ErigonImpl) GetBlockByTimestamp(ctx context.Context, timeStamp rpc.Timestamp, fullTx bool) (_ *ethapi.RPCBlock, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
@@ -102,7 +102,7 @@ func (api *ErigonImpl) GetBlockByTimestamp(ctx context.Context, timeStamp rpc.Ti
 		return nil, err
 	}
 
-	return buildBlockResponse(ctx, api._blockReader, tx, blockNum, fullTx)
+	return api.buildBlockResponse(ctx, tx, blockNum, fullTx)
 }
 
 func (api *ErigonImpl) blockNumByTimestamp(ctx context.Context, tx kv.Tx, uintTimestamp uint64) (uint64, error) {
@@ -168,8 +168,8 @@ func (api *ErigonImpl) blockNumByTimestamp(ctx context.Context, tx kv.Tx, uintTi
 	return uint64(blockNum), nil
 }
 
-func buildBlockResponse(ctx context.Context, br dbservices.FullBlockReader, db kv.Tx, blockNum uint64, fullTx bool) (*ethapi.RPCBlock, error) {
-	header, err := br.HeaderByNumber(ctx, db, blockNum)
+func (api *ErigonImpl) buildBlockResponse(ctx context.Context, db kv.TemporalTx, blockNum uint64, fullTx bool) (*ethapi.RPCBlock, error) {
+	header, err := api._blockReader.HeaderByNumber(ctx, db, blockNum)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func buildBlockResponse(ctx context.Context, br dbservices.FullBlockReader, db k
 		return nil, nil
 	}
 
-	block, _, err := br.BlockWithSenders(ctx, db, header.Hash(), blockNum)
+	block, _, err := api._blockReader.BlockWithSenders(ctx, db, header.Hash(), blockNum)
 	if err != nil {
 		return nil, err
 	}
@@ -185,14 +185,18 @@ func buildBlockResponse(ctx context.Context, br dbservices.FullBlockReader, db k
 		return nil, nil
 	}
 
-	response := ethapi.RPCMarshalBlock(block, true, fullTx)
+	response, err := api.marshalBlock(ctx, db, block, fullTx, true)
+	if err != nil {
+		return nil, err
+	}
 	if rpc.BlockNumber(block.NumberU64()) == rpc.PendingBlockNumber {
 		response.MarkPending()
 	}
 	return response, nil
 }
 
-func (api *ErigonImpl) GetBalanceChangesInBlock(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (map[common.Address]*hexutil.U256, error) {
+func (api *ErigonImpl) GetBalanceChangesInBlock(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (_ map[common.Address]*hexutil.U256, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -201,17 +205,12 @@ func (api *ErigonImpl) GetBalanceChangesInBlock(ctx context.Context, blockNrOrHa
 
 	balancesMapping := make(map[common.Address]*hexutil.U256)
 
-	blockNumber, _, latest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	blockNumber, _, latest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
 		return nil, err
 	}
 
 	err = api.BaseAPI.checkPruneHistory(ctx, tx, blockNumber)
-	if err != nil {
-		return nil, err
-	}
-
-	err = rpchelper.CheckBlockExecuted(tx, blockNumber)
 	if err != nil {
 		return nil, err
 	}

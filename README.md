@@ -92,7 +92,7 @@ For developers
 
 ### Building
 
-Toolchain: [Go >= 1.26](https://golang.org/doc/install), GCC 11+ or Clang 13+, 64-bit architecture. On Linux, kernel > v4.
+Toolchain: [Go >= 1.27.4](https://golang.org/doc/install), GCC 12+ or Clang 17+, 64-bit architecture. On Linux, kernel > v4.
 
 On x86-64 the build targets the `x86-64-v2` baseline (requires SSE4.2, POPCNT). Intel Nehalem (2008) and AMD
 Bulldozer (2011) or newer qualify; older hardware is not supported.
@@ -109,8 +109,8 @@ per-platform install steps are on the
 check out its tag.
 
 On Windows, build natively (Chocolatey, MinGW, and the MinGW anti-virus false-positive workaround) or under WSL2:
-[Native compilation](https://docs.erigon.tech/get-started/installation/#install-native) and
-[WSL](https://docs.erigon.tech/get-started/installation/#install-wsl).
+[Native compilation](https://docs.erigon.tech/get-started/installation#install-native) and
+[WSL](https://docs.erigon.tech/get-started/installation#install-wsl).
 
 ### Executables
 

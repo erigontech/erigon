@@ -103,6 +103,13 @@ func (b *Filter) ContainsHash(hashedKey uint64) bool {
 	return b.filter.ContainsHash(hashedKey)
 }
 
+func (b *Filter) ContainsLookup(l fusefilter.Lookup) bool {
+	if b.fuseReaderSharded != nil {
+		return b.fuseReaderSharded.ContainsLookup(l)
+	}
+	return b.ContainsHash(l.Key())
+}
+
 func (b *Filter) Contains(v hash.Hash64) bool {
 	if b.empty || b.filter == nil {
 		return true
@@ -142,7 +149,7 @@ func isBloomMagic(peek []byte) bool {
 
 // OpenFilter opens a .kvei existence filter file
 // the format is auto-detected from the file content (bloom vs fuse v0/v1).
-func OpenFilter(filePath string, _ bool) (idx *Filter, err error) {
+func OpenFilter(filePath string) (idx *Filter, err error) {
 	_, fileName := filepath.Split(filePath)
 	idx = &Filter{FilePath: filePath, FileName: fileName}
 	validationPassed := false

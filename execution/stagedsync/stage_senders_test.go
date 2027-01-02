@@ -19,6 +19,7 @@ package stagedsync_test
 import (
 	"crypto/ecdsa"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func TestSenders(t *testing.T) {
@@ -220,7 +222,7 @@ func TestSendersRegisteredRecovery(t *testing.T) {
 	require.NoError(stages.SaveStageProgress(tx, stages.Bodies, 1))
 
 	readAheader := exec.NewBlockReadAheader()
-	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, signer, signed(recoveredKey)))
+	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, nil, signer, signed(recoveredKey)))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, "", m.BlockReader, readAheader)
 	require.NoError(stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 1, m.Ctx, log.New()))
@@ -258,7 +260,7 @@ func TestSendersAttachesSendersToCachedBody(t *testing.T) {
 	hash, body := writeSignedBlock(t, tx, header, key)
 	readAheader := exec.NewBlockReadAheader()
 	readAheader.AddHeaderAndBody(m.Ctx, nil, nil, header, body)
-	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), body.Transactions))
+	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, nil, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), body.Transactions))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, readAheader)
 	require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 1, m.Ctx, log.New()))
@@ -296,7 +298,7 @@ func TestSendersWritesBALBlockSenders(t *testing.T) {
 	readAheader := exec.NewBlockReadAheader()
 	readAheader.AddHeaderAndBody(m.Ctx, nil, nil, header, body)
 	readAheader.AddBlockAccessList(hash, types.NewBlockAccessListSidecar(types.BlockAccessList{{Address: common.Address{0x02}}}))
-	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), body.Transactions))
+	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, nil, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), body.Transactions))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, readAheader)
 	require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 1, m.Ctx, log.New()))
@@ -317,7 +319,7 @@ func TestSendersRecoversWhenRegisteredRecoveryFails(t *testing.T) {
 	hash, _ := writeSignedBlock(t, tx, header, key)
 	unsigned := types.Transactions{&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 21_000}, GasPrice: u256.Num1}}
 	readAheader := exec.NewBlockReadAheader()
-	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), unsigned))
+	readAheader.AddSendersRecovery(hash, exec.StartSendersRecovery(m.Ctx, nil, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), unsigned))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, readAheader)
 	require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 1, m.Ctx, log.New()))
@@ -379,6 +381,10 @@ func TestSendersUnwindsToTheBlockBeforeABadSignature(t *testing.T) {
 	require.Equal(t, uint64(3), u.point)
 	require.NotNil(t, u.reason.Block)
 	require.Equal(t, hashes[3], *u.reason.Block)
+	var rejected *stagedsync.RejectedBlockError
+	require.ErrorAs(t, u.reason.ErrBadBlock, &rejected)
+	require.Equal(t, uint64(4), rejected.Number)
+	require.Equal(t, hashes[3], rejected.Hash)
 }
 
 func TestSendersBatchUsesEachBlocksSigner(t *testing.T) {
@@ -462,7 +468,7 @@ func TestSendersMixesRegisteredAndRecoveredBlocks(t *testing.T) {
 	require.NoError(stages.SaveStageProgress(tx, stages.Bodies, 2))
 
 	readAheader := exec.NewBlockReadAheader()
-	readAheader.AddSendersRecovery(hashes[1], exec.StartSendersRecovery(m.Ctx, signer, registered))
+	readAheader.AddSendersRecovery(hashes[1], exec.StartSendersRecovery(m.Ctx, nil, signer, registered))
 
 	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, "", m.BlockReader, readAheader)
 	require.NoError(stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{ID: stages.Senders}, nil, tx, 2, m.Ctx, log.New()))
@@ -517,8 +523,44 @@ func recoverSendersOfBlock(t *testing.T, m *execmoduletester.ExecModuleTester, b
 	}()
 	select {
 	case err := <-done:
-		require.Error(t, err)
+		var rejected *stagedsync.RejectedBlockError
+		require.ErrorAs(t, err, &rejected)
+		require.Equal(t, header.Number.Uint64(), rejected.Number)
+		require.Equal(t, hash, rejected.Hash)
 	case <-time.After(10 * time.Second):
 		t.Fatal("senders stage hung after a sender recovery error")
+	}
+}
+
+func TestSendersRecoveryDoneIsTraceDuringForkValidation(t *testing.T) {
+	for _, tc := range []struct {
+		mode stages.Mode
+		want log.Lvl
+	}{{stages.ModeForkValidation, log.LvlTrace}, {stages.ModeApplyingBlocks, log.LvlDebug}} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			m := execmoduletester.New(t)
+			tx, err := m.DB.BeginRw(m.Ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+			writeSignedBlock(t, tx, &types.Header{Number: *common.Num1}, key)
+			records := make(chan *log.Record, 64)
+			logger := log.New()
+			logger.SetHandler(log.ChannelHandler(records))
+			stageSync := stagedsync.New(ethconfig.Defaults.Sync, []*stagedsync.Stage{{ID: stages.Senders}}, nil, nil, logger, tc.mode)
+
+			cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, exec.NewBlockReadAheader())
+			require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{State: stageSync, ID: stages.Senders}, nil, tx, 1, m.Ctx, logger))
+
+			close(records)
+			var lvls []log.Lvl
+			for r := range records {
+				if strings.Contains(r.Msg, "Recovery done") {
+					lvls = append(lvls, r.Lvl)
+				}
+			}
+			require.Equal(t, []log.Lvl{tc.want}, lvls)
+		})
 	}
 }

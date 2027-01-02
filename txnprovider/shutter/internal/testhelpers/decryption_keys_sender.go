@@ -18,16 +18,14 @@ package testhelpers
 
 import (
 	"context"
+	"fmt"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/multiformats/go-multiaddr"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/txnprovider/shutter"
@@ -40,25 +38,25 @@ type DecryptionKeysSender struct {
 	topic  *pubsub.Topic
 }
 
-func DialDecryptionKeysSender(ctx context.Context, logger log.Logger, port int, key libp2pcrypto.PrivKey) (DecryptionKeysSender, error) {
+func DialDecryptionKeysSender(ctx context.Context, logger log.Logger) (_ DecryptionKeysSender, err error) {
 	logger = logger.New("component", "decryption-key-sender")
 
-	addr, err := multiaddr.NewMultiaddr("/ip4/127.0.0.1/tcp/" + strconv.FormatInt(int64(port), 10))
-	if err != nil {
-		return DecryptionKeysSender{}, err
-	}
-
 	p2pHost, err := libp2p.New(
-		libp2p.Identity(key),
-		libp2p.ListenAddrs(addr),
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		libp2p.DisableRelay(),
 		libp2p.UserAgent("test/decryption-key-sender"),
 		libp2p.ProtocolVersion(shutter.ProtocolVersion),
 	)
 	if err != nil {
 		return DecryptionKeysSender{}, err
 	}
+	defer func() {
+		if err != nil {
+			p2pHost.Close()
+		}
+	}()
 
-	logger.Debug("p2p host initialised", "addr", addr, "id", p2pHost.ID())
+	logger.Debug("p2p host initialised", "addrs", p2pHost.Network().ListenAddresses(), "id", p2pHost.ID())
 	gossipSub, err := pubsub.NewGossipSub(ctx, p2pHost)
 	if err != nil {
 		return DecryptionKeysSender{}, err
@@ -70,6 +68,10 @@ func DialDecryptionKeysSender(ctx context.Context, logger log.Logger, port int, 
 	}
 
 	return DecryptionKeysSender{logger: logger, host: p2pHost, topic: topic}, nil
+}
+
+func (dks DecryptionKeysSender) PeerAddr() string {
+	return fmt.Sprintf("%s/p2p/%s", dks.host.Network().ListenAddresses()[0], dks.host.ID())
 }
 
 func (dks DecryptionKeysSender) WaitExternalPeerConnection(ctx context.Context, peerId peer.ID) error {

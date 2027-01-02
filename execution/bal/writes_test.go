@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 func TestFinalChange(t *testing.T) {
@@ -79,5 +80,34 @@ func TestFinalChangeUpTo(t *testing.T) {
 
 	if _, ok := finalChangeUpTo([]*types.BalanceChange(nil), 100); ok {
 		t.Fatal("finalChangeUpTo on an empty list returned ok=true")
+	}
+}
+
+func TestChangedKeysAfterYieldsAccountBeforeItsSlots(t *testing.T) {
+	first, second := accounts.InternAddress([20]byte{1}), accounts.InternAddress([20]byte{2})
+	changes := []*types.StorageChange{{Index: 2}}
+	list := types.BlockAccessList{
+		{Address: first.Value(), NonceChanges: []*types.NonceChange{{Index: 1}, {Index: 2}}},
+		{Address: second.Value(), StorageChanges: []types.SlotChanges{{Slot: accounts.ZeroKey, Changes: changes}}},
+	}
+	var addrs []accounts.Address
+	var keys []*accounts.StorageKey
+	for a, k := range ChangedKeysAfter(list, 1, 2) {
+		addrs = append(addrs, a)
+		keys = append(keys, k)
+	}
+	require.Equal(t, []accounts.Address{first, second, second}, addrs)
+	require.Equal(t, []*accounts.StorageKey{nil, nil, &accounts.ZeroKey}, keys)
+	for stop := range keys {
+		i := 0
+		for a, k := range ChangedKeysAfter(list, 1, 2) {
+			require.Equal(t, addrs[i], a)
+			require.Equal(t, keys[i], k)
+			if i == stop {
+				break
+			}
+			i++
+		}
+		require.Equal(t, stop, i)
 	}
 }

@@ -160,6 +160,18 @@ func (r *memBlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, has
 	return nil, nil, nil
 }
 
+func (r *memBlockReader) BlockWithSendersAndTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (*types.Block, []common.Address, error) {
+	return r.BlockWithSenders(ctx, tx, hash, blockNum)
+}
+
+func (r *memBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockNum uint64) (*types.Block, []common.Hash, uint64, error) {
+	if !r.has(blockNum) {
+		return nil, nil, 0, nil
+	}
+	block, txnHashes, size := types.SplitTxnHashes(r.blocks[blockNum])
+	return block, txnHashes, size, nil
+}
+
 func (r *memBlockReader) BlockByNumber(ctx context.Context, db kv.Tx, number uint64) (*types.Block, error) {
 	if r.has(number) {
 		return r.blocks[number], nil
@@ -224,7 +236,7 @@ func (r *memBlockReader) BlockForTxNum(ctx context.Context, tx kv.Tx, txNum uint
 
 // --- TxnReader ---
 
-func (r *memBlockReader) TxnLookup(ctx context.Context, tx kv.Getter, txnHash common.Hash) (uint64, uint64, bool, error) {
+func (r *memBlockReader) TxnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (uint64, uint64, bool, error) {
 	return 0, 0, false, nil
 }
 
@@ -278,6 +290,8 @@ func (r *memBlockReader) CanPruneTo(currentBlockInDB uint64) uint64 { return 0 }
 func (r *memBlockReader) Snapshots() dbservices.BlockSnapshots      { return nil }
 func (r *memBlockReader) AllTypes() []snaptype.Type                 { return nil }
 func (r *memBlockReader) TxnumReader() rawdbv3.TxNumsReader         { return rawdbv3.TxNums }
+
+func (r *memBlockReader) IsFrozen(context.Context, uint64) (bool, error) { return false, nil }
 
 func (r *memBlockReader) Ready(ctx context.Context) <-chan error {
 	ch := make(chan error, 1)

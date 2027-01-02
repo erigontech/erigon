@@ -17,20 +17,149 @@
 package stages
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
+
+type historyRetryErrorDB struct {
+	kv.RwDB
+	fail func() error
+}
+
+func (d historyRetryErrorDB) BeginRw(context.Context) (kv.RwTx, error) {
+	return nil, d.fail()
+}
+
+func TestDownloadHistoricalBlocksWaitsAfterDownloaderError(t *testing.T) {
+	_, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	blocks, _, head := tests.GetPhase0Random()
+	block := blocks[len(blocks)-1]
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, beaconCfg)
+	digest, err := clock.ComputeForkDigest(block.Block.Slot / beaconCfg.SlotsPerEpoch)
+	require.NoError(t, err)
+	var response bytes.Buffer
+	require.NoError(t, ssz_snappy.EncodeAndWrite(&response, block, digest[:]...))
+
+	for _, tc := range []struct {
+		name       string
+		cancelWait bool
+		wait       time.Duration
+	}{
+		{name: "retry", wait: time.Second},
+		{name: "shutdown", cancelWait: true, wait: 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				wantErr := errors.New("history index write transaction unavailable")
+				var failedAt time.Time
+				sentinel := &forwardSyncTipSentinel{firstBlocks: response.Bytes()}
+				cfg := &Cfg{
+					state:     head,
+					beaconCfg: beaconCfg,
+					ethClock:  clock,
+					rpc:       rpc.NewBeaconRpcP2P(ctx, sentinel, beaconCfg, clock),
+					indiciesDB: historyRetryErrorDB{fail: func() error {
+						failedAt = time.Now()
+						if tc.cancelWait {
+							time.AfterFunc(tc.wait, cancel)
+						}
+						return wantErr
+					}},
+				}
+
+				action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
+				err := action(ctx, log.New(), cfg, Args{})
+				require.ErrorIs(t, err, wantErr)
+				require.False(t, cfg.hasDownloaded)
+				require.Equal(t, tc.wait, time.Since(failedAt))
+				if tc.cancelWait {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			})
+		})
+	}
+}
+
+type hostRecorder struct {
+	mu    sync.Mutex
+	hosts []string
+}
+
+func (r *hostRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hosts = append(r.hosts, req.URL.Host)
+	return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+}
+
+func TestDownloadHistoricalBlocksHTTPFallbackUsesOnlyCustomURLs(t *testing.T) {
+	_, beaconCfg := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	_, _, head := tests.GetPhase0Random()
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, beaconCfg)
+
+	for _, tc := range []struct {
+		name string
+		urls []string
+		want []string
+	}{
+		{name: "no custom URL"},
+		{name: "custom URL", urls: []string{"http://checkpoint.invalid"}, want: []string{"checkpoint.invalid"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &hostRecorder{}
+				previous, urls := http.DefaultTransport, clparams.ConfigurableCheckpointsURLs
+				defer func() {
+					http.DefaultTransport, clparams.ConfigurableCheckpointsURLs = previous, urls
+				}()
+				http.DefaultTransport, clparams.ConfigurableCheckpointsURLs = transport, tc.urls
+				// Longer than the downloader's P2P deadline.
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				cfg := &Cfg{
+					state:        head,
+					beaconCfg:    beaconCfg,
+					caplinConfig: clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID},
+					ethClock:     clock,
+					rpc:          rpc.NewBeaconRpcP2P(ctx, &forwardSyncTipSentinel{}, beaconCfg, clock),
+				}
+
+				action := ConsensusClStages().Stages[DownloadHistoricalBlocks].ActionFunc
+				require.ErrorIs(t, action(ctx, log.New(), cfg, Args{}), context.DeadlineExceeded)
+				slices.Sort(transport.hosts)
+				require.Equal(t, tc.want, slices.Compact(transport.hosts))
+			})
+		})
+	}
+}
 
 func TestProcessBlockPreservesStateRootForUnacceptedBlock(t *testing.T) {
 	for _, tc := range []struct {

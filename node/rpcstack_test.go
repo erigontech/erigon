@@ -51,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
@@ -70,7 +71,7 @@ func TestCorsHandler(t *testing.T) {
 
 // TestVhosts makes sure vhosts is properly handled on the http server.
 func TestVhosts(t *testing.T) {
-	url := startHTTPServer(t, nil, nil, []string{"test"})
+	url := startHTTPServer(t, nil, nil, []string{"test", "192.0.2.1"})
 
 	resp := rpcRequest(t, url, "host", "test")
 	defer resp.Body.Close()
@@ -83,6 +84,13 @@ func TestVhosts(t *testing.T) {
 	resp2 := rpcRequest(t, url, "host", "bad")
 	defer resp2.Body.Close()
 	assert.Equal(t, http.StatusForbidden, resp2.StatusCode)
+
+	// An IP address is served whether or not it is listed.
+	for _, host := range []string{"192.0.2.1", "127.0.0.1", "127.0.0.1:8545", "[::1]:8545"} {
+		resp := rpcRequest(t, url, "host", host)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode, host)
+	}
 }
 
 // TestVhostsAny makes sure vhosts any is properly handled on the http server.
@@ -472,7 +480,11 @@ func TestRPCAdmissionHandler(t *testing.T) {
 	})
 
 	t.Run("allows requests under the limit", func(t *testing.T) {
-		h := newRPCAdmissionHandler(5, okHandler)
+		h := newRPCAdmissionHandler(5, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.True(t, kv.IsRequestAcquire(r.Context()))
+			assert.False(t, kv.IsNonBlockingAcquire(r.Context()), "a remote database would refuse the request")
+			okHandler(w, r)
+		}))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil))
 		assert.Equal(t, http.StatusOK, rec.Code)

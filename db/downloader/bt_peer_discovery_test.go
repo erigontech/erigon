@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/anacrolix/torrent"
-	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -133,6 +132,25 @@ func TestBTPeerDiscovery_AddPeersFromENR(t *testing.T) {
 	assert.Empty(t, entries)
 }
 
+// A peer can advertise the same chain.toml the node seeds itself; reading it must not drop the seeded torrent.
+func TestDownloadChainTomlKeepsSeededTorrent(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, SaveChainToml(dir, []byte("local manifest")))
+	cfg := newTestClientConfig(t, dir)
+	cfg.Seed = true
+	client, err := torrent.NewClient(cfg)
+	require.NoError(t, err)
+	defer client.Close()
+	mi := buildTestMetainfo(t, dir, ChainTomlFileName)
+	_, err = client.AddTorrent(&mi)
+	require.NoError(t, err)
+
+	_, err = DownloadChainTomlByInfoHash(t.Context(), client, mi.HashInfoBytes(), dir, t.TempDir(), nil)
+	require.NoError(t, err)
+	_, ok := client.Torrent(mi.HashInfoBytes())
+	require.True(t, ok)
+}
+
 // TestBTPeerDiscovery_NoBTPort verifies that when a peer doesn't advertise
 // a BT port, addTorrentPeerFromENR is a no-op (no panic, no peers added).
 func TestBTPeerDiscovery_NoBTPort(t *testing.T) {
@@ -165,21 +183,15 @@ func newTestClientConfig(t *testing.T, dataDir string) *torrent.ClientConfig {
 	cfg.NoDHT = true
 	cfg.DisableTrackers = true
 	cfg.DisableUTP = true
+	cfg.NoDefaultPortForwarding = true
 	return cfg
 }
 
 func buildTestMetainfo(t *testing.T, dir, filename string) metainfo.MetaInfo {
 	t.Helper()
-	info := metainfo.Info{
-		PieceLength: 256 * 1024,
-	}
-	err := info.BuildFromFilePath(filepath.Join(dir, filename))
+	mi, err := newMetaInfoFromFile(filepath.Join(dir, filename), filename, false, downloadercfg.PieceSize)
 	require.NoError(t, err)
-
-	var mi metainfo.MetaInfo
-	mi.InfoBytes, err = bencode.Marshal(info)
-	require.NoError(t, err)
-	return mi
+	return *mi
 }
 
 func makeNodeWithBT(t *testing.T, key *ecdsa.PrivateKey, ip net.IP, ct *enr.ChainToml, bt enr.BT) *enode.Node {

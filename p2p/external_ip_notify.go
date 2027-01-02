@@ -51,9 +51,18 @@ func (noopNotifier) Close() error            { return nil }
 // triggers a re-resolution; the committed address is always the resolver's
 // validated answer, never anything carried by the event.
 func (t *externalIPTracker) runWithNotifier(stop <-chan struct{}, notifier netChangeNotifier, interval, debounce time.Duration) {
-	t.refresh()
-
-	tick := time.NewTimer(interval)
+	retry := min(interval, externalIPRetryInterval)
+	refresh := func() time.Duration {
+		t.refresh()
+		if !t.failing {
+			retry = min(interval, externalIPRetryInterval)
+			return interval
+		}
+		wait := retry
+		retry = min(interval, 2*retry)
+		return wait
+	}
+	tick := time.NewTimer(refresh())
 	defer tick.Stop()
 
 	settle := time.NewTimer(debounce)
@@ -65,13 +74,12 @@ func (t *externalIPTracker) runWithNotifier(stop <-chan struct{}, notifier netCh
 		case <-stop:
 			return
 		case <-tick.C:
-			t.refresh()
-			tick.Reset(interval)
+			tick.Reset(refresh())
 		case <-notifier.Events():
 			stopAndDrain(settle)
 			settle.Reset(debounce)
 		case <-settle.C:
-			t.refresh()
+			tick.Reset(refresh())
 		}
 	}
 }

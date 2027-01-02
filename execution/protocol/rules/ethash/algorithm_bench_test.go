@@ -93,18 +93,6 @@ func BenchmarkSeedHash(b *testing.B) {
 	}
 }
 
-func BenchmarkSeedHashOld(b *testing.B) {
-	var res []byte
-	for i := uint64(0); b.Loop(); i++ {
-		res = seedHashOld(i*epochLength + 1)
-	}
-
-	_, err := io.Copy(io.Discard, bytes.NewBuffer(res))
-	if err != nil {
-		b.Error(err)
-	}
-}
-
 func benchmarkHashimotoFullMmap(b *testing.B, name string, lock bool) {
 	b.Run(name, func(b *testing.B) {
 		tmpdir := b.TempDir()

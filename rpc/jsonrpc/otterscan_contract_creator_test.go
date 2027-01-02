@@ -33,6 +33,8 @@ import (
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/rpc"
 )
 
@@ -63,7 +65,7 @@ func TestGetContractCreator(t *testing.T) {
 			api := NewOtterscanAPI(base, m.DB, 25)
 
 			result, err := api.GetContractCreator(m.Ctx, addr)
-			require.ErrorIs(t, err, state.ErrPruned)
+			requirePrunedHistoryCode(t, err)
 			require.Nil(t, result)
 		})
 	}
@@ -81,7 +83,90 @@ func TestGetContractCreator(t *testing.T) {
 	})
 }
 
+func TestGetContractCreatorGenesisAlloc(t *testing.T) {
+	contract := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(&types.Genesis{
+			Config: chain.TestChainBerlinConfig,
+			Alloc: types.GenesisAlloc{
+				testAddr: {Balance: big.NewInt(1_000_000_000_000)},
+				contract: {Balance: big.NewInt(7), Code: []byte{0x00}},
+			},
+		}),
+		execmoduletester.WithKey(testKey),
+	)
+	signer := types.LatestSignerForChainID(nil)
+	c, err := m.GenerateChain(2, func(i int, block *blockgen.BlockGen) {
+		txn, err := types.SignTx(types.NewTransaction(block.TxNonce(testAddr), contract, uint256.NewInt(1), 100_000, uint256.NewInt(1), nil), *signer, testKey)
+		require.NoError(t, err)
+		block.AddTx(txn)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(c))
+
+	api := NewOtterscanAPI(newBaseApiForTest(m), m.DB, 25)
+	creator, err := api.GetContractCreator(m.Ctx, contract)
+	require.NoError(t, err)
+	require.Nil(t, creator)
+
+	t.Run("pruned history", func(t *testing.T) {
+		base := newBaseApiForTest(m)
+		base._pruneMode.Store(&prune.Mode{Initialised: true, History: prune.Distance(1), Blocks: prune.ArchiveMode.Blocks})
+		api := NewOtterscanAPI(base, m.DB, 25)
+
+		creator, err := api.GetContractCreator(m.Ctx, contract)
+		requirePrunedHistoryCode(t, err)
+		require.Nil(t, creator)
+	})
+}
+
+// A recreated genesis contract is not reported as genesis. The right answer is the CREATE2 transaction, which is not found yet.
+func TestGetContractCreatorRecreatedGenesisContractIsNotGenesis(t *testing.T) {
+	initCode := []byte{0x60, 0x00, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xf3}
+	factoryCode := append(append([]byte{0x69}, initCode...), 0x60, 0x00, 0x52, 0x60, 0x00, 0x60, 0x0a, 0x60, 0x16, 0x60, 0x00, 0xf5, 0x00)
+	factory := common.HexToAddress("0x00000000000000000000000000000000000000fa")
+	target := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
+	m := execmoduletester.New(t,
+		execmoduletester.WithGenesisSpec(&types.Genesis{
+			Config: chain.TestChainBerlinConfig,
+			Alloc: types.GenesisAlloc{
+				testAddr: {Balance: big.NewInt(1_000_000_000_000)},
+				factory:  {Code: factoryCode},
+				target:   {Balance: big.NewInt(7), Code: []byte{0x33, 0xff}},
+			},
+		}),
+		execmoduletester.WithKey(testKey),
+	)
+	signer := types.LatestSignerForChainID(nil)
+	c, err := m.GenerateChain(2, func(i int, block *blockgen.BlockGen) {
+		to := target
+		if i == 1 {
+			to = factory
+		}
+		txn, err := types.SignTx(types.NewTransaction(block.TxNonce(testAddr), to, uint256.NewInt(0), 100_000, uint256.NewInt(1), nil), *signer, testKey)
+		require.NoError(t, err)
+		block.AddTx(txn)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(c))
+
+	api := NewOtterscanAPI(newBaseApiForTest(m), m.DB, 25)
+	creator, err := api.GetContractCreator(m.Ctx, target)
+	require.ErrorContains(t, err, "binary search")
+	require.Nil(t, creator)
+}
+
 func TestGetContractCreatorDelegatedEOA(t *testing.T) {
+	prague := chain.TestChainOsakaConfig.Copy()
+	prague.OsakaTime = nil
+	hegota := chain.AllProtocolChanges.Copy()
+	hegota.BogotaTime = new(uint64)
+	t.Run("ECDSA enabled", func(t *testing.T) { testDelegatedEOACreator(t, prague, false) })
+	t.Run("ECDSA disabled", func(t *testing.T) { testDelegatedEOACreator(t, hegota, true) })
+}
+
+func testDelegatedEOACreator(t *testing.T, config *chain.Config, retireKey bool) {
+	t.Helper()
 	senderKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	authorityKey, err := crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
@@ -90,24 +175,30 @@ func TestGetContractCreatorDelegatedEOA(t *testing.T) {
 	authority := crypto.PubkeyToAddress(authorityKey.PublicKey)
 	delegate := common.HexToAddress("0x000000000000000000000000000000000000cafe")
 
-	pragueConfig := chain.TestChainOsakaConfig.Copy()
-	pragueConfig.OsakaTime = nil
-	auth, err := types.SignAuthorization(authorityKey, *pragueConfig.ChainID, delegate, 0)
+	to := common.HexToAddress("0xbeef")
+	wantCode := types.AddressToDelegation(accounts.InternAddress(delegate))
+	alloc := types.GenesisAlloc{sender: {Balance: big.NewInt(1_000_000_000_000_000_000)}}
+	if retireKey {
+		next := accounts.InternAddress(common.HexToAddress("0xc0de"))
+		alloc[delegate] = types.GenesisAccount{Code: program.New().Push(next.Value()).Op(vm.SETSELFDELEGATE).Bytes()}
+		to = authority
+		wantCode = types.AddressToECDSADisabledDelegation(next)
+	}
+	auth, err := types.SignAuthorization(authorityKey, *config.ChainID, delegate, 0)
 	require.NoError(t, err)
 	m := execmoduletester.New(t,
 		execmoduletester.WithGenesisSpec(&types.Genesis{
-			Config: pragueConfig,
-			Alloc:  types.GenesisAlloc{sender: {Balance: big.NewInt(1_000_000_000_000_000_000)}},
+			Config: config,
+			Alloc:  alloc,
 		}),
 		execmoduletester.WithKey(senderKey),
 	)
-	signer := types.LatestSignerForChainID(pragueConfig.ChainID)
+	signer := types.LatestSignerForChainID(config.ChainID)
 	c, err := m.GenerateChain(1, func(i int, b *blockgen.BlockGen) {
-		to := common.HexToAddress("0x000000000000000000000000000000000000beef")
 		txn, err := types.SignTx(&types.SetCodeTransaction{
 			DynamicFeeTransaction: types.DynamicFeeTransaction{
 				CommonTx: types.CommonTx{Nonce: b.TxNonce(sender), GasLimit: 500_000, To: &to},
-				ChainID:  *pragueConfig.ChainID,
+				ChainID:  *config.ChainID,
 				TipCap:   *uint256.NewInt(1_000_000_000),
 				FeeCap:   *uint256.NewInt(10_000_000_000),
 			},
@@ -119,11 +210,13 @@ func TestGetContractCreatorDelegatedEOA(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(c))
 
-	api := NewOtterscanAPI(newBaseApiForTest(m), m.DB, 25)
-	hasCode, err := api.HasCode(m.Ctx, authority, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	base := newBaseApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	code, err := ethGetCode(newEthApiForTest(base, m.DB, nil, nil), m.Ctx, authority, &latest)
 	require.NoError(t, err)
-	require.True(t, hasCode, "authorization must have been applied")
+	require.Equal(t, wantCode, []byte(code))
 
+	api := NewOtterscanAPI(base, m.DB, 25)
 	creator, err := api.GetContractCreator(m.Ctx, authority)
 	require.NoError(t, err)
 	require.Nil(t, creator)

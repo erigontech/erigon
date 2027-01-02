@@ -1,18 +1,26 @@
 package checkpoint_sync
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
@@ -23,6 +31,8 @@ const (
 	// Users commonly provide just the checkpoint base URL (e.g. https://checkpoint-sync.example.io)
 	// without this suffix, which results in fetching an HTML page instead of SSZ data.
 	beaconStatePath = "/eth/v2/debug/beacon/states/finalized"
+
+	checkpointProbeTimeout = 10 * time.Second
 )
 
 // RemoteCheckpointSync is a CheckpointSyncer that fetches the checkpoint state from a remote endpoint.
@@ -30,13 +40,15 @@ type RemoteCheckpointSync struct {
 	beaconConfig *clparams.BeaconChainConfig
 	net          clparams.NetworkType
 	timeout      time.Duration
+	expectedRoot common.Hash
 }
 
-func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clparams.NetworkType) CheckpointSyncer {
+func NewRemoteCheckpointSync(beaconConfig *clparams.BeaconChainConfig, net clparams.NetworkType, expectedRoot common.Hash) CheckpointSyncer {
 	return &RemoteCheckpointSync{
 		beaconConfig: beaconConfig,
 		net:          net,
 		timeout:      CheckpointHttpTimeout,
+		expectedRoot: expectedRoot,
 	}
 }
 
@@ -79,6 +91,9 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
 		}
+		if err := raw.ValidateGenesisValidatorsRootSSZ(r.expectedRoot, marshaled, uri); err != nil {
+			return nil, fmt.Errorf("checkpoint sync read failed: %w", err)
+		}
 
 		slot, err := utils.ExtractSlotFromSerializedBeaconState(marshaled)
 		if err != nil {
@@ -91,8 +106,12 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		// Prefer the Eth-Consensus-Version header from the checkpoint server when
 		// available. This is more reliable than deriving the version from the slot
 		// when running against devnets whose custom config may not be fully loaded.
-		if hdr := resp.Header.Get("Eth-Consensus-Version"); hdr != "" {
-			if hdrVersion := cycleDetectVersion(hdr); hdrVersion != stateVersion {
+		if hdr := resp.Header.Get("Eth-Consensus-Version"); hdr != "" && stateVersion <= clparams.HighestStateVersion {
+			hdrVersion, ok := cycleDetectVersion(hdr)
+			if !ok {
+				return nil, fmt.Errorf("checkpoint sync: unsupported fork version %s", hdr)
+			}
+			if hdrVersion != stateVersion {
 				log.Info("[Checkpoint Sync] Overriding config-derived version with Eth-Consensus-Version header",
 					"configVersion", stateVersion, "headerVersion", hdrVersion)
 				stateVersion = hdrVersion
@@ -107,54 +126,140 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint sync decode failed %w", err)
 		}
+		clock := eth_clock.NewEthereumClock(beaconState.GenesisTime(), beaconState.GenesisValidatorsRoot(), r.beaconConfig)
+		if currentSlot := clock.GetCurrentSlot(); slot > currentSlot {
+			return nil, fmt.Errorf("checkpoint sync state is from future slot %d, current slot %d: check the local clock", slot, currentSlot)
+		}
 		log.Info("[Checkpoint Sync] Beacon state retrieved", "slot", slot)
 		return beaconState, nil
 	}
 
-	// Try all uris until one succeeds
-	var err error
-	var beaconState *state.CachingBeaconState
-	for _, uri := range uris {
-		beaconState, err = fetchBeaconState(uri)
+	var lastErr, mismatch error
+	var best *state.CachingBeaconState
+	for _, endpoint := range r.freshestFirst(ctx, uris) {
+		candidate, err := fetchBeaconState(endpoint.uri)
 		if err == nil {
-			return beaconState, nil
+			if best == nil || candidate.Slot() > best.Slot() {
+				best = candidate
+			}
+			epoch := state.Epoch(candidate)
+			if epoch >= endpoint.finalizedEpoch {
+				return best, nil
+			}
+			log.Warn("[Checkpoint Sync] Beacon state is older than reported", "uri", endpoint.uri,
+				"stateEpoch", epoch, "finalizedEpoch", endpoint.finalizedEpoch)
+			continue
 		}
 		if errors.Is(err, context.Canceled) {
 			return nil, err
 		}
-		log.Warn("[Checkpoint Sync] Failed to fetch beacon state", "uri", uri, "err", err)
+		if _, ok := errors.AsType[*raw.GenesisValidatorsRootMismatchError](err); ok {
+			mismatch = err
+		}
+		lastErr = err
+		log.Warn("[Checkpoint Sync] Failed to fetch beacon state", "uri", endpoint.uri, "err", err)
 	}
-	return nil, err
+	if best != nil {
+		return best, nil
+	}
+	if mismatch != nil {
+		return nil, mismatch
+	}
+	return nil, lastErr
 }
 
-// FetchFinalizedEnvelope fetches the finalized execution payload envelope from the checkpoint sync endpoint.
-func (r *RemoteCheckpointSync) FetchFinalizedEnvelope(ctx context.Context) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	uris := clparams.GetAllCheckpointSyncEndpoints(r.net)
-	for _, uri := range uris {
-		env, err := r.fetchEnvelope(ctx, uri)
+type checkpointEndpoint struct {
+	uri            string
+	finalizedEpoch uint64
+}
+
+func (r *RemoteCheckpointSync) freshestFirst(ctx context.Context, uris []string) []checkpointEndpoint {
+	if len(uris) == 1 {
+		return []checkpointEndpoint{{uri: uris[0]}}
+	}
+	endpoints := make([]checkpointEndpoint, len(uris))
+	var wg sync.WaitGroup
+	for i, uri := range uris {
+		endpoints[i].uri = uri
+		wg.Go(func() {
+			epoch, err := r.fetchFinalizedEpoch(ctx, uri)
+			if err != nil {
+				log.Warn("[Checkpoint Sync] Failed to read finality checkpoints", "uri", uri, "err", err)
+				return
+			}
+			log.Debug("[Checkpoint Sync] Endpoint finalized checkpoint", "uri", uri, "finalizedEpoch", epoch)
+			endpoints[i].finalizedEpoch = epoch
+		})
+	}
+	wg.Wait()
+
+	slices.SortStableFunc(endpoints, func(a, b checkpointEndpoint) int {
+		return cmp.Compare(b.finalizedEpoch, a.finalizedEpoch)
+	})
+	return endpoints
+}
+
+func (r *RemoteCheckpointSync) fetchFinalizedEpoch(ctx context.Context, stateURI string) (uint64, error) {
+	base, stateId, query := splitCheckpointURL(stateURI)
+	ctx, cancel := context.WithTimeout(ctx, min(r.timeout, checkpointProbeTimeout))
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/eth/v1/beacon/states/"+stateId+"/finality_checkpoints"+query, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("finality checkpoints request failed, status %d", resp.StatusCode)
+	}
+
+	var checkpoints struct {
+		Data struct {
+			Finalized struct {
+				Epoch string `json:"epoch"`
+			} `json:"finalized"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&checkpoints); err != nil {
+		return 0, fmt.Errorf("finality checkpoints decode failed: %w", err)
+	}
+	epoch, err := strconv.ParseUint(checkpoints.Data.Finalized.Epoch, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("finality checkpoints have no valid finalized epoch: %w", err)
+	}
+	return epoch, nil
+}
+
+// FetchAnchorEnvelope returns the first envelope that validate accepts from the custom checkpoint
+// sync endpoints, or nil. validate must check that the envelope is for root; this method does not.
+func (r *RemoteCheckpointSync) FetchAnchorEnvelope(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) *cltypes.SignedExecutionPayloadEnvelope {
+	for _, uri := range clparams.GetCustomCheckpointSyncEndpoints() {
+		env, err := r.fetchEnvelope(ctx, uri, root)
+		if err == nil {
+			err = validate(env)
+		}
 		if err != nil {
-			log.Debug("[Checkpoint Sync] Failed to fetch finalized envelope", "uri", uri, "err", err)
+			log.Info("[Checkpoint Sync] Failed to fetch anchor envelope", "uri", uri, "err", err)
 			continue
 		}
-		return env, nil
+		return env
 	}
-	return nil, nil // Non-fatal: anchor envelope is best-effort
+	return nil
 }
 
-func (r *RemoteCheckpointSync) fetchEnvelope(ctx context.Context, stateURI string) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-	stateURI = normalizeCheckpointURL(stateURI)
-
-	before, _, found := strings.Cut(stateURI, "/eth/")
-	if !found {
-		return nil, fmt.Errorf("cannot derive envelope URL from %s", stateURI)
-	}
-	stateId := stateURI[strings.LastIndex(stateURI, "/")+1:]
-	envelopeURI := before + "/eth/v1/beacon/execution_payload_envelopes/" + stateId
+func (r *RemoteCheckpointSync) fetchEnvelope(ctx context.Context, stateURI string, root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	before, _, query := splitCheckpointURL(stateURI)
+	envelopeURI := before + "/eth/v1/beacon/execution_payload_envelopes/" + root.Hex() + query
 
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 
-	log.Info("[Checkpoint Sync] Requesting finalized envelope", "uri", envelopeURI)
+	log.Info("[Checkpoint Sync] Requesting anchor envelope", "uri", envelopeURI)
 	req, err := http.NewRequestWithContext(ctxWithTimeout, http.MethodGet, envelopeURI, nil)
 	if err != nil {
 		return nil, err
@@ -167,34 +272,28 @@ func (r *RemoteCheckpointSync) fetchEnvelope(ctx context.Context, stateURI strin
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusNotFound {
-		// 404 means the finalized block was EMPTY (no envelope exists) — this is normal
-		log.Info("[Checkpoint Sync] Finalized envelope not found (block may be EMPTY)")
-		return nil, nil
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("finalized envelope fetch failed, status %d", resp.StatusCode)
+		return nil, fmt.Errorf("anchor envelope fetch failed, status %d", resp.StatusCode)
 	}
 
 	marshaled, err := readEnvelopeHTTPBody(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("finalized envelope read failed: %w", err)
+		return nil, fmt.Errorf("anchor envelope read failed: %w", err)
 	}
 	version, err := cltypes.ParseExecutionPayloadEnvelopeVersion(resp.Header.Get("Eth-Consensus-Version"))
 	if err != nil {
-		return nil, fmt.Errorf("finalized envelope consensus version: %w", err)
+		return nil, fmt.Errorf("anchor envelope consensus version: %w", err)
 	}
 
 	envelope := &cltypes.SignedExecutionPayloadEnvelope{
 		Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(r.beaconConfig, version),
 	}
 	if err := envelope.DecodeSSZStrict(marshaled, int(version)); err != nil {
-		return nil, fmt.Errorf("finalized envelope decode failed: %w", err)
+		return nil, fmt.Errorf("anchor envelope decode failed: %w", err)
 	}
 	if err := envelope.ValidateForConfig(r.beaconConfig); err != nil {
-		return nil, fmt.Errorf("finalized envelope validation failed: %w", err)
+		return nil, fmt.Errorf("anchor envelope validation failed: %w", err)
 	}
-	log.Info("[Checkpoint Sync] Finalized envelope retrieved", "beaconBlockRoot", envelope.Message.BeaconBlockRoot)
 	return envelope, nil
 }
 
@@ -219,26 +318,22 @@ func normalizeCheckpointURL(uri string) string {
 	return uri
 }
 
-// cycleDetectVersion maps the Eth-Consensus-Version header to a clparams version.
-func cycleDetectVersion(header string) clparams.StateVersion {
-	switch strings.ToLower(header) {
-	case "phase0":
-		return clparams.Phase0Version
-	case "altair":
-		return clparams.AltairVersion
-	case "bellatrix":
-		return clparams.BellatrixVersion
-	case "capella":
-		return clparams.CapellaVersion
-	case "deneb":
-		return clparams.DenebVersion
-	case "electra":
-		return clparams.ElectraVersion
-	case "fulu":
-		return clparams.FuluVersion
-	case "gloas", "glamsterdam":
-		return clparams.GloasVersion
-	default:
-		return clparams.GloasVersion // Assume latest
+func splitCheckpointURL(stateURI string) (base, stateId, query string) {
+	stateURI, rawQuery, hasQuery := strings.Cut(normalizeCheckpointURL(stateURI), "?")
+	if hasQuery {
+		query = "?" + rawQuery
 	}
+	stateURI = strings.TrimRight(stateURI, "/")
+	base, _, _ = strings.CutLast(stateURI, "/eth/")
+	return base, stateURI[strings.LastIndex(stateURI, "/")+1:], query
+}
+
+// cycleDetectVersion maps the Eth-Consensus-Version header to a clparams version.
+func cycleDetectVersion(header string) (clparams.StateVersion, bool) {
+	name := strings.ToLower(header)
+	if name == "glamsterdam" {
+		return clparams.GloasVersion, true
+	}
+	version, err := clparams.StringToClVersion(name)
+	return version, err == nil
 }

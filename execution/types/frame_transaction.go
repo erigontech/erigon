@@ -18,20 +18,18 @@ package types
 
 import (
 	"bytes"
-	"crypto/elliptic"
+	"crypto/sha3"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"math/big"
-	"slices"
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/crypto/secp256r1"
+	"github.com/erigontech/erigon/common/length"
 	libmath "github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -44,6 +42,7 @@ const (
 	FrameDefault = iota
 	FrameVerify
 	FrameSender
+	FrameProof
 )
 
 const (
@@ -51,19 +50,21 @@ const (
 	FrameApproveExecution = 2
 	FrameApproveBoth      = 3
 	FrameAtomicBatch      = 4
+	FrameElided           = 0x40
 	FrameMaxCount         = 64
-	FrameMaxNonceKeys     = 16
 )
 
-const (
-	FrameSignatureArbitrary = iota
-	FrameSignatureSecp256k1
-	FrameSignatureP256
-)
+func validModeAndFlags(mode, flags uint8) bool {
+	if mode == FrameProof {
+		return flags == 0
+	}
+	return mode <= FrameSender && flags&^(FrameApproveBoth|FrameAtomicBatch) == 0
+}
+
+// FrameTxPayloadFields is the number of RLP fields in a bare frame transaction.
+const FrameTxPayloadFields = 7
 
 var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
-
-var FrameNonceManager = common.HexToAddress("0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7")
 
 // Frame is a call with its own caller mode, approval scope and gas budgets.
 // A nil target denotes the transaction sender; creation happens inside a frame call.
@@ -76,39 +77,136 @@ type Frame struct {
 	Data   []byte
 }
 
-// FrameSignature supplies a verified signature claim, or opaque data for contract
-// validation. Verifying a signature alone does not authorize execution or payment.
-type FrameSignature struct {
-	Scheme    uint8
-	Signer    []byte
-	Message   []byte
-	Signature []byte
+type FrameFees struct {
+	MaxFee uint256.Int
+	TipCap uint256.Int
 }
 
-type FrameFees struct {
-	TipCap     uint256.Int
-	FeeCap     uint256.Int
-	BlobFeeCap uint256.Int
+type FrameFeeBudget struct {
+	MaxCost  uint256.Int
+	BlobCost uint256.Int
+	GasPrice uint256.Int
+}
+
+var ErrFrameFeeBudget = errors.New("frame fee budget below base fees")
+
+// ExecutionFeeCap uses the combined execution and state gas limit to price the
+// budget left after paying for blobs.
+func (fees *FrameFees) ExecutionFeeCap(gasLimit, blobGas uint64, blobBaseFee *uint256.Int) *uint256.Int {
+	var blobCost uint256.Int
+	if _, overflow := blobCost.MulOverflow(uint256.NewInt(blobGas), blobBaseFee); overflow || blobCost.Gt(&fees.MaxFee) {
+		return new(uint256.Int)
+	}
+	return new(uint256.Int).Div(new(uint256.Int).Sub(&fees.MaxFee, &blobCost), uint256.NewInt(gasLimit))
+}
+
+// RequiredCost returns the total base-fee charge at the declared gas limit and
+// the portion spent on blobs. MaxFee must cover the total.
+func (fees *FrameFees) RequiredCost(gasLimit, blobGas uint64, baseFee, blobBaseFee *uint256.Int) (required, blobCost uint256.Int, err error) {
+	if _, overflow := blobCost.MulOverflow(uint256.NewInt(blobGas), blobBaseFee); overflow {
+		return required, blobCost, ErrFrameFeeBudget
+	}
+	if _, overflow := required.MulOverflow(uint256.NewInt(gasLimit), baseFee); overflow {
+		return required, blobCost, ErrFrameFeeBudget
+	}
+	if _, overflow := required.AddOverflow(&required, &blobCost); overflow || required.Gt(&fees.MaxFee) {
+		return required, blobCost, ErrFrameFeeBudget
+	}
+	return required, blobCost, nil
+}
+
+// Budget reserves base fees and as much of the priority fee as MaxFee permits.
+// GASPRICE rounds the reserved priority fee down; settlement uses the remaining
+// budget directly rather than multiplying that rounded price by gas used.
+func (fees *FrameFees) Budget(gasLimit, blobGas uint64, baseFee, blobBaseFee *uint256.Int) (budget FrameFeeBudget, err error) {
+	var required uint256.Int
+	required, budget.BlobCost, err = fees.RequiredCost(gasLimit, blobGas, baseFee, blobBaseFee)
+	if err != nil {
+		return budget, err
+	}
+	available := new(uint256.Int).Sub(&fees.MaxFee, &required)
+	priority := framePriorityCost(gasLimit, &fees.TipCap, available)
+	budget.MaxCost.Add(&required, &priority)
+	budget.GasPrice.Div(&priority, uint256.NewInt(gasLimit))
+	budget.GasPrice.Add(&budget.GasPrice, baseFee)
+	return budget, nil
+}
+
+// Settle returns the fee for the gas actually charged and the proposer's share,
+// both in wei. The blob fee is accounted for separately in BlobCost.
+func (budget *FrameFeeBudget) Settle(gasUsed uint64, baseFee, tipCap *uint256.Int) (gasFee, tip uint256.Int) {
+	gasFee.Mul(uint256.NewInt(gasUsed), baseFee)
+	var available uint256.Int
+	available.Sub(&budget.MaxCost, &budget.BlobCost).Sub(&available, &gasFee)
+	tip = framePriorityCost(gasUsed, tipCap, &available)
+	gasFee.Add(&gasFee, &tip)
+	return gasFee, tip
+}
+
+func framePriorityCost(gas uint64, tipCap, available *uint256.Int) uint256.Int {
+	var priority uint256.Int
+	if _, overflow := priority.MulOverflow(tipCap, uint256.NewInt(gas)); overflow || priority.Gt(available) {
+		return *available
+	}
+	return priority
 }
 
 // FrameTransaction carries an explicit sender and a sequence of calls that
 // authorize execution, select a payer and perform the requested work.
-// Its format combines EIP-8141 frames with EIP-8250 nonce keys:
-// https://eips.ethereum.org/EIPS/eip-8141 and https://eips.ethereum.org/EIPS/eip-8250.
 type FrameTransaction struct {
 	TransactionMisc     `rlp:"-"`
 	ChainID             uint256.Int
-	NonceKeys           []uint256.Int
+	NonceKeys           FrameNonceKeys
 	Nonce               uint64
 	SenderAddress       common.Address
 	Frames              []Frame
-	Signatures          []FrameSignature
 	Fees                FrameFees
 	BlobVersionedHashes []common.Hash
-	verifiedSignatures  atomic.Pointer[common.Hash] `rlp:"-"`
+	verifiedProofs      atomic.Pointer[[]nativeProofKey] `rlp:"-"`
 }
 
 type frameTransactionRLP FrameTransaction
+
+// FrameNonceKeys is a reserved list. Its zero value encodes the required empty
+// list. Keep a non-empty list intact so the fetcher can verify the transaction
+// root before execution rejects the block.
+type FrameNonceKeys struct {
+	raw *rlp.RawValue
+}
+
+var (
+	emptyFrameNonceKeys = rlp.RawValue{rlp.EmptyListCode}
+	errFrameNonceKeys   = errors.New("frame nonce keys must be empty")
+)
+
+func (keys *FrameNonceKeys) DecodeRLP(s *rlp.Stream) error {
+	kind, size, err := s.Kind()
+	if err != nil {
+		return err
+	}
+	if kind == rlp.List && size > 0 {
+		keys.raw = new(rlp.RawValue)
+		return s.Decode(keys.raw)
+	}
+	// Consume the valid empty list without allocating a copy.
+	if _, err := s.List(); err != nil {
+		return err
+	}
+	keys.raw = nil
+	return s.ListEnd()
+}
+
+func (keys FrameNonceKeys) encoding() []byte {
+	if keys.raw == nil {
+		return emptyFrameNonceKeys
+	}
+	return *keys.raw
+}
+
+func (keys FrameNonceKeys) EncodeRLP(w io.Writer) error {
+	_, err := w.Write(keys.encoding())
+	return err
+}
 
 func (frame *Frame) ResolvedTarget(sender common.Address) common.Address {
 	if frame.Target == nil {
@@ -117,97 +215,67 @@ func (frame *Frame) ResolvedTarget(sender common.Address) common.Address {
 	return *frame.Target
 }
 
+// VERIFY runs in static context with APPROVE enabled. PROOF runs in pure context.
+func (frame *Frame) IsStatic() bool {
+	return frame.Mode == FrameVerify || frame.Mode == FrameProof
+}
+
 func (frame *Frame) IsExpiryVerifier() bool {
 	return frame.Mode == FrameVerify && frame.Target != nil && *frame.Target == FrameExpiryVerifier
 }
 
-func (sig *FrameSignature) VerificationGas() uint64 {
-	switch sig.Scheme {
-	case FrameSignatureArbitrary:
-		return params.FrameSignatureArbitraryGas
-	case FrameSignatureSecp256k1:
-		return params.FrameSignatureSecp256k1Gas
-	case FrameSignatureP256:
-		return params.FrameSignatureP256Gas
-	default:
-		return 0
-	}
-}
-
-func (sig *FrameSignature) ResolvedSigner(sender common.Address) common.Address {
-	if len(sig.Signer) == 0 {
-		return sender
-	}
-	return common.BytesToAddress(sig.Signer)
-}
-
-func (sig *FrameSignature) validate(sender common.Address, hash common.Hash) error {
-	if len(sig.Signer) != 0 && len(sig.Signer) != 20 {
-		return errors.New("invalid signer length")
-	}
-	if len(sig.Message) != 0 {
-		if len(sig.Message) != 32 {
-			return errors.New("invalid message length")
+// ExpiryFrame returns the expiry verifier if it is the first non-PROOF frame.
+func (tx *FrameTransaction) ExpiryFrame() *Frame {
+	for i := range tx.Frames {
+		f := &tx.Frames[i]
+		if f.IsExpiryVerifier() {
+			return f
 		}
-		if common.BytesToHash(sig.Message) == (common.Hash{}) {
-			return errors.New("zero message digest")
+		if f.Mode != FrameProof {
+			break
 		}
-		hash = common.BytesToHash(sig.Message)
-	}
-	switch sig.Scheme {
-	case FrameSignatureArbitrary:
-		if len(sig.Signer) != 0 {
-			return errors.New("arbitrary signature has signer")
-		}
-	case FrameSignatureSecp256k1:
-		if len(sig.Signature) != 65 {
-			return errors.New("invalid signature length")
-		}
-		var r, s uint256.Int
-		r.SetBytes(sig.Signature[1:33])
-		s.SetBytes(sig.Signature[33:])
-		recovered, err := recoverSignerFromHash(hash, sig.Signature[0], r, s)
-		if err != nil {
-			return errors.New("signature verification failed")
-		}
-		if recovered != sig.ResolvedSigner(sender) {
-			return errors.New("signer mismatch")
-		}
-	case FrameSignatureP256:
-		if len(sig.Signature) != 128 {
-			return errors.New("invalid signature length")
-		}
-		r := new(big.Int).SetBytes(sig.Signature[:32])
-		s := new(big.Int).SetBytes(sig.Signature[32:64])
-		n := elliptic.P256().Params().N
-		if r.Sign() == 0 || r.Cmp(n) >= 0 || s.Sign() == 0 || s.Cmp(new(big.Int).Rsh(new(big.Int).Set(n), 1)) > 0 {
-			return errors.New("signature verification failed")
-		}
-		if common.BytesToAddress(crypto.Keccak256(sig.Signature[64:])[12:]) != sig.ResolvedSigner(sender) {
-			return errors.New("signer mismatch")
-		}
-		x := new(big.Int).SetBytes(sig.Signature[64:96])
-		y := new(big.Int).SetBytes(sig.Signature[96:])
-		if !secp256r1.Verify(hash[:], r, s, x, y) {
-			return errors.New("signature verification failed")
-		}
-	default:
-		return errors.New("unknown scheme")
 	}
 	return nil
 }
 
-// Validate checks structure, gas limits and cryptographic signatures without state.
+// Validate checks structure, gas limits and native proofs without reading state.
 // Authorization, nonce consumption and payment are checked during frame execution.
 func (tx *FrameTransaction) Validate() error {
-	if err := tx.validateNonceKeys(); err != nil {
+	_, err := tx.ValidatedGasLimits()
+	return err
+}
+
+// ValidatedGasLimits performs the same checks as Validate and returns the
+// execution and state limits without scanning the frame data a second time.
+func (tx *FrameTransaction) ValidatedGasLimits() (mdgas.MdGas, error) {
+	if err := tx.validateStructure(); err != nil {
+		return mdgas.MdGas{}, err
+	}
+	_, _, limits, err := tx.GasLimits()
+	if err != nil {
+		return mdgas.MdGas{}, err
+	}
+	if limits.Execution > params.MaxTxnGasLimit {
+		return mdgas.MdGas{}, errors.New("frame transaction exceeds execution gas cap")
+	}
+	if limits.Total() > params.MaxTxnTotalGasLimit {
+		return mdgas.MdGas{}, errors.New("frame transaction exceeds total gas cap")
+	}
+	return limits, tx.validateProtocolProofs()
+}
+
+func (tx *FrameTransaction) validateStructure() error {
+	if err := tx.ValidateNonce(); err != nil {
 		return err
+	}
+	if tx.Fees.MaxFee.BitLen() > 128 {
+		return errors.New("frame transaction max fee exceeds 128 bits")
+	}
+	if tx.Fees.TipCap.BitLen() > 128 {
+		return errors.New("frame transaction max priority fee exceeds 128 bits")
 	}
 	if len(tx.Frames) == 0 || len(tx.Frames) > FrameMaxCount {
 		return errors.New("invalid frame count")
-	}
-	if len(tx.BlobVersionedHashes) == 0 && !tx.Fees.BlobFeeCap.IsZero() {
-		return errors.New("blob fee without blobs")
 	}
 	if len(tx.BlobVersionedHashes) > params.MaxBlobsPerTxn {
 		return errors.New("too many frame transaction blobs")
@@ -220,8 +288,16 @@ func (tx *FrameTransaction) Validate() error {
 	var expirySeen bool
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
-		if frame.Mode > FrameSender || frame.Flags >= 8 {
+		if !validModeAndFlags(frame.Mode, frame.Flags) {
 			return fmt.Errorf("invalid frame %d mode or flags", i)
+		}
+		if frame.Mode == FrameProof {
+			if i > 0 && tx.Frames[i-1].Mode != FrameProof {
+				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
+			}
+			if _, ok := FrameClaimLength(frame.Data); !ok || frame.Limits.State != 0 {
+				return fmt.Errorf("invalid frame %d mode or flags: PROOF requires a valid claim with a nonzero key and zero state gas", i)
+			}
 		}
 		if frame.Mode != FrameSender && !frame.Value.IsZero() {
 			return fmt.Errorf("frame %d value requires sender mode", i)
@@ -230,7 +306,7 @@ func (tx *FrameTransaction) Validate() error {
 			return fmt.Errorf("frame %d execution approval requires sender target", i)
 		}
 		atomic := frame.Flags&FrameAtomicBatch != 0
-		if atomic && (frame.Mode == FrameVerify || i+1 == len(tx.Frames) || tx.Frames[i+1].Mode == FrameVerify) {
+		if atomic && (frame.IsStatic() || i+1 == len(tx.Frames) || tx.Frames[i+1].IsStatic()) {
 			return fmt.Errorf("invalid atomic batch at frame %d", i)
 		}
 		if (atomic || i > 0 && tx.Frames[i-1].Flags&FrameAtomicBatch != 0) && frame.Flags&FrameApproveBoth != 0 {
@@ -243,29 +319,6 @@ func (tx *FrameTransaction) Validate() error {
 			expirySeen = true
 		}
 	}
-	_, _, limits, err := tx.GasLimits()
-	if err != nil {
-		return err
-	}
-	if limits.Execution > params.MaxTxnGasLimit {
-		return errors.New("frame transaction exceeds execution gas cap")
-	}
-	if len(tx.Signatures) == 0 {
-		return nil
-	}
-	// Use fresh contents, including signature bytes: Hash can be cached before
-	// a mutation, and SigningHash omits signatures over the transaction itself.
-	validationHash := prefixedRlpHash(FrameTxType, (*frameTransactionRLP)(tx))
-	if verified := tx.verifiedSignatures.Load(); verified != nil && *verified == validationHash {
-		return nil
-	}
-	hash := tx.SigningHash(nil)
-	for i := range tx.Signatures {
-		if err := tx.Signatures[i].validate(tx.SenderAddress, hash); err != nil {
-			return fmt.Errorf("invalid frame signature %d: %w", i, err)
-		}
-	}
-	tx.verifiedSignatures.Store(&validationHash)
 	return nil
 }
 
@@ -277,7 +330,14 @@ func (tx *FrameTransaction) GetNonce() uint64 { return tx.Nonce }
 
 func (tx *FrameTransaction) GetTipCap() *uint256.Int { return &tx.Fees.TipCap }
 
-func (tx *FrameTransaction) GetFeeCap() *uint256.Int { return &tx.Fees.FeeCap }
+func (tx *FrameTransaction) GetFeeCap() *uint256.Int {
+	return tx.ExecutionFeeCap(new(uint256.Int))
+}
+
+// ExecutionFeeCap converts the total fee budget to a per-gas bound after blobs.
+func (tx *FrameTransaction) ExecutionFeeCap(blobBaseFee *uint256.Int) *uint256.Int {
+	return tx.Fees.ExecutionFeeCap(tx.GetGasLimit(), tx.GetBlobGas(), blobBaseFee)
+}
 
 func (tx *FrameTransaction) GetEffectiveGasTip(baseFee *uint256.Int) uint256.Int {
 	return CalcEffectiveGasTip(baseFee, tx.GetTipCap, tx.GetFeeCap)
@@ -305,23 +365,10 @@ func (tx *FrameTransaction) GetGasLimit() uint64 {
 }
 
 // GasLimits includes transaction overhead in the execution limit and sums state
-// limits separately. The calldata floor raises only the execution limit; neither
-// dimension can borrow capacity from the other.
+// limits separately. The floor on encoded frame bytes raises only the execution
+// limit. Each dimension has its own budget.
 func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.MdGas, err error) {
 	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames))}
-	if !tx.UsesLegacyNonce() {
-		args.KeyedNoncesLen = uint64(len(tx.NonceKeys))
-	}
-	addData := func(data []byte) {
-		args.DataLen += uint64(len(data))
-		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
-	}
-	nonceData, err := rlp.EncodeToBytes(tx.NonceKeys)
-	if err != nil {
-		return 0, 0, limits, err
-	}
-	// EIP-8250 prices the full nonce encodings as calldata, including RLP prefixes.
-	addData(rlp.AppendUint64(nonceData, tx.Nonce))
 	var total uint64
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
@@ -334,17 +381,21 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		}
 		limits.Execution += frame.Limits.Execution
 		limits.State += frame.Limits.State
+		args.EncodedFramesLen += uint64(frame.encodingSize())
 		if !frame.Value.IsZero() && frame.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
 			args.ValueTransfersLen++
 		}
-		addData(frame.Data)
-	}
-	for i := range tx.Signatures {
-		sig := &tx.Signatures[i]
-		args.SignatureGas += sig.VerificationGas()
-		addData(sig.Signer)
-		addData(sig.Message)
-		addData(sig.Signature)
+		data := frame.Data
+		args.DataLen += uint64(len(data))
+		if claim, proof, ok := frame.proofParts(); ok {
+			// Only the claim gets the zero-byte discount: every proof byte counts as nonzero.
+			data = claim
+			args.DataNonZeroLen += uint64(len(proof))
+			if IsProtocolVerifier(accounts.InternAddress(frame.ResolvedTarget(tx.SenderAddress))) {
+				args.ProtocolProofsLen += uint64(len(proof))
+			}
+		}
+		args.DataNonZeroLen += uint64(mdgas.CountNonZeroBytes(data))
 	}
 	intrinsicGas := mdgas.CalcFrameIntrinsicGas(args)
 	intrinsic, floor = intrinsicGas.ExecutionGas, intrinsicGas.FloorGasCost
@@ -404,70 +455,42 @@ func (tx *FrameTransaction) AsMessage(_ Signer, baseFee *uint256.Int, rules *cha
 	if rules.ChainID != nil && !tx.ChainID.Eq(rules.ChainID) {
 		return nil, ErrInvalidChainId
 	}
-	if err := tx.Validate(); err != nil {
+	limits, err := tx.ValidatedGasLimits()
+	if err != nil {
 		return nil, err
 	}
+	gasLimit := limits.Total()
+	feeCap := *tx.Fees.ExecutionFeeCap(gasLimit, tx.GetBlobGas(), new(uint256.Int))
 	msg := &Message{
 		from: accounts.InternAddress(tx.SenderAddress), nonce: tx.Nonce,
-		gasLimit: tx.GetGasLimit(), gasPrice: tx.Fees.FeeCap, feeCap: tx.Fees.FeeCap, tipCap: tx.Fees.TipCap,
-		maxFeePerBlobGas: tx.Fees.BlobFeeCap, blobHashes: tx.BlobVersionedHashes,
+		gasLimit: gasLimit, gasPrice: feeCap, feeCap: feeCap, tipCap: tx.Fees.TipCap,
+		blobHashes: tx.BlobVersionedHashes,
 		checkNonce: true, checkTransaction: true, checkGas: true,
 		frameTransaction: tx,
 	}
 	if baseFee != nil {
-		tip := tx.GetEffectiveGasTip(baseFee)
+		tip := CalcEffectiveGasTip(baseFee, msg.TipCap, msg.FeeCap)
 		msg.gasPrice.Add(baseFee, &tip)
-		if msg.gasPrice.Gt(&tx.Fees.FeeCap) {
-			msg.gasPrice.Set(&tx.Fees.FeeCap)
+		if msg.gasPrice.Gt(&msg.feeCap) {
+			msg.gasPrice.Set(&msg.feeCap)
 		}
 	}
 	return msg, nil
 }
 
 func (tx *FrameTransaction) DecodeRLP(s *rlp.Stream) error {
-	if err := s.Decode((*frameTransactionRLP)(tx)); err != nil {
-		return err
-	}
-	return tx.validateNonceKeys()
+	return s.Decode((*frameTransactionRLP)(tx))
 }
 
-func (tx *FrameTransaction) validateNonceKeys() error {
-	if len(tx.NonceKeys) == 0 || len(tx.NonceKeys) > FrameMaxNonceKeys {
-		return errors.New("invalid nonce key count")
+// ValidateNonce checks the reserved list and whether the sender nonce can be incremented.
+func (tx *FrameTransaction) ValidateNonce() error {
+	if tx.NonceKeys.raw != nil {
+		return errFrameNonceKeys
 	}
-	if len(tx.NonceKeys) > 1 && tx.NonceKeys[0].IsZero() {
-		return errors.New("zero nonce key alongside other keys")
-	}
-	for i := 1; i < len(tx.NonceKeys); i++ {
-		if !tx.NonceKeys[i-1].Lt(&tx.NonceKeys[i]) {
-			return errors.New("nonce keys not strictly increasing")
-		}
+	if tx.Nonce == math.MaxUint64 {
+		return errors.New("nonce has max value")
 	}
 	return nil
-}
-
-// UsesLegacyNonce identifies the [0] key set, which consumes the sender's account
-// nonce. Other key sets share Nonce as their sequence in FrameNonceManager storage.
-func (tx *FrameTransaction) UsesLegacyNonce() bool {
-	return len(tx.NonceKeys) == 1 && tx.NonceKeys[0].IsZero()
-}
-
-func FrameNonceSlot(sender common.Address, key uint256.Int) common.Hash {
-	var input [64]byte
-	copy(input[12:32], sender[:])
-	key.PutUint256(input[32:])
-	return crypto.Keccak256Hash(input[:])
-}
-
-// NonceKeysHash uses fixed-width words for the count and keys, as required by
-// transaction introspection. This commitment is distinct from the RLP encoding.
-func (tx *FrameTransaction) NonceKeysHash() common.Hash {
-	input := make([]byte, 32*(1+len(tx.NonceKeys)))
-	uint256.NewInt(uint64(len(tx.NonceKeys))).PutUint256(input[:32])
-	for i := range tx.NonceKeys {
-		tx.NonceKeys[i].PutUint256(input[32*(i+1):])
-	}
-	return crypto.Keccak256Hash(input)
 }
 
 func (tx *FrameTransaction) MarshalBinary(w io.Writer) error {
@@ -485,34 +508,97 @@ func (tx *FrameTransaction) EncodeRLP(w io.Writer) error {
 	return rlp.Encode(w, payload.Bytes())
 }
 
-func (tx *FrameTransaction) EncodingSize() int {
-	payload, err := rlp.EncodeToBytes((*frameTransactionRLP)(tx))
-	if err != nil {
-		panic(err)
+func (frame *Frame) encodingSize() int {
+	targetSize := 1
+	if frame.Target != nil {
+		targetSize += len(*frame.Target)
 	}
-	return 1 + len(payload)
+	size := rlp.U64Len(uint64(frame.Mode)) + rlp.U64Len(uint64(frame.Flags)) + targetSize
+	size += rlp.ListLen(rlp.U64Len(frame.Limits.Execution) + rlp.U64Len(frame.Limits.State))
+	size += rlp.Uint256Len(frame.Value) + rlp.StringLen(frame.Data)
+	return rlp.ListLen(size)
 }
 
+func (tx *FrameTransaction) EncodingSize() int {
+	payloadSize := rlp.Uint256Len(tx.ChainID) + len(tx.NonceKeys.encoding())
+	payloadSize += rlp.U64Len(tx.Nonce) + rlp.StringLen(tx.SenderAddress[:])
+
+	framesSize := 0
+	for i := range tx.Frames {
+		framesSize += tx.Frames[i].encodingSize()
+	}
+	payloadSize += rlp.ListLen(framesSize)
+
+	payloadSize += rlp.ListLen(rlp.Uint256Len(tx.Fees.MaxFee) + rlp.Uint256Len(tx.Fees.TipCap))
+	payloadSize += rlp.ListLen(blobVersionedHashesSize(tx.BlobVersionedHashes))
+	return 1 + rlp.ListLen(payloadSize)
+}
+
+// Hash returns the transaction hash, which is the signature hash. Transactions
+// that differ only in the bytes of proofs of the same length share it.
 func (tx *FrameTransaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash
 	}
-	hash := prefixedRlpHash(FrameTxType, (*frameTransactionRLP)(tx))
+	hash := tx.SigningHash(nil)
 	tx.hash.Store(&hash)
 	return hash
 }
 
-func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
-	// Empty-message entries sign this transaction, so omit their signatures to
-	// avoid self-reference. Signatures over explicit messages stay in the hash.
-	signatures := slices.Clone(tx.Signatures)
-	for i := range signatures {
-		if len(signatures[i].Message) == 0 {
-			signatures[i].Signature = nil
-		}
+// elided returns the frame as the signature hash preimage commits to it. A
+// PROOF frame keeps its claim, with its msg not resolved, and
+// replaces its proof with uint32be(len(proof)), with FrameElided set. Every
+// other frame, and a frame that is already elided, is hashed unchanged.
+func (frame *Frame) elided() Frame {
+	if frame.Mode != FrameProof || frame.Flags&FrameElided != 0 {
+		return *frame
 	}
-	return prefixedRlpHash(FrameTxType, []any{
-		tx.ChainID, tx.NonceKeys, tx.Nonce, tx.SenderAddress, tx.Frames,
-		signatures, tx.Fees, tx.BlobVersionedHashes,
-	})
+	claim, proof, _ := frame.proofParts()
+	data := make([]byte, len(claim)+4)
+	copy(data, claim)
+	binary.BigEndian.PutUint32(data[len(claim):], uint32(len(proof)))
+	elided := *frame
+	elided.Flags |= FrameElided
+	elided.Data = data
+	return elided
+}
+
+// encodeSigningPreimage writes FRAME_TX_TYPE || rlp(tx) with each proof elided.
+// Without proof frames it is the full typed transaction.
+func (tx *FrameTransaction) encodeSigningPreimage(w io.Writer) {
+	frames := make([]Frame, len(tx.Frames))
+	for i := range tx.Frames {
+		frames[i] = tx.Frames[i].elided()
+	}
+	w.Write(prefixSlices[FrameTxType]) //nolint:errcheck
+	if err := rlp.Encode(w, &frameTransactionRLP{
+		ChainID:             tx.ChainID,
+		NonceKeys:           tx.NonceKeys,
+		Nonce:               tx.Nonce,
+		SenderAddress:       tx.SenderAddress,
+		Frames:              frames,
+		Fees:                tx.Fees,
+		BlobVersionedHashes: tx.BlobVersionedHashes,
+	}); err != nil {
+		panic(err) // encoding in-memory values cannot fail
+	}
+}
+
+// WideSigningHash returns the 40-byte signature hash, compute_sig_hash_40 in
+// EIP-8141: SHAKE256 of the signing preimage with a 320-bit output. A prover
+// can compute it before generating a proof over it, since it commits to each
+// proof's length but not its bytes.
+func (tx *FrameTransaction) WideSigningHash() [FrameWideSigHashSize]byte {
+	shake := sha3.NewSHAKE256()
+	tx.encodeSigningPreimage(shake)
+	var hash [FrameWideSigHashSize]byte
+	shake.Read(hash[:]) //nolint:errcheck
+	return hash
+}
+
+// SigningHash returns the canonical 32-byte signature hash, the first 32 bytes
+// of WideSigningHash. It is not Keccak-256 of the preimage.
+func (tx *FrameTransaction) SigningHash(*uint256.Int) common.Hash {
+	hash := tx.WideSigningHash()
+	return common.Hash(hash[:length.Hash])
 }

@@ -63,7 +63,6 @@ func TestInitializeAssemblesPool(t *testing.T) {
 		NotifyNewTxns: func() {},
 		Logger:        log.New(),
 		Options: []txpool.Option{
-			txpool.WithFeeCalculator(nil),
 			txpool.WithPoolDBInitializer(func(context.Context, txpoolcfg.Config, log.Logger) (kv.RwDB, error) {
 				return mdbxtest.NewTestPoolDB(t), nil
 			}),

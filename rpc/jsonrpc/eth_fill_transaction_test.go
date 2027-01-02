@@ -38,13 +38,6 @@ import (
 	"github.com/erigontech/erigon/rpc/ethapi"
 )
 
-// errPoolClient simulates a txpool gRPC call failure.
-type errPoolClient struct{ stubTxPoolClient }
-
-func (errPoolClient) Nonce(_ context.Context, _ *txpoolproto.NonceRequest, _ ...grpc.CallOption) (*txpoolproto.NonceReply, error) {
-	return nil, errors.New("pool unavailable")
-}
-
 // fixedNoncePoolClient always reports a specific pending nonce for the sender.
 type fixedNoncePoolClient struct {
 	stubTxPoolClient
@@ -104,7 +97,8 @@ func TestFillTransactionFillsDefaults(t *testing.T) {
 	require.NotEmpty(t, result.Raw)
 	require.NotNil(t, result.Tx)
 	require.Greater(t, uint64(result.Tx.Gas), uint64(0))
-	require.True(t, !(*uint256.Int)(&result.Tx.GasPrice).IsZero() || result.Tx.MaxFeePerGas != nil)
+	require.NotNil(t, result.Tx.GasPrice)
+	require.True(t, !(*uint256.Int)(result.Tx.GasPrice).IsZero() || result.Tx.MaxFeePerGas != nil)
 }
 
 func TestFillTransactionConflictingFees(t *testing.T) {
@@ -267,7 +261,7 @@ func TestFillTransactionBlobPreCancunExplicitBlobFee(t *testing.T) {
 
 func TestFillTransactionPoolErrorPropagates(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	api := newEthApiForTest(newBaseApiForTest(m), m.DB, errPoolClient{}, nil)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, failingTxPool{err: errors.New("pool unavailable")}, nil)
 
 	from := common.HexToAddress("0x71562b71999873db5b286df957af199ec94617f7")
 	to := common.HexToAddress("0x0d3ab14bbad3d99f4203bd7a11acb94882050e7e")
@@ -308,6 +302,23 @@ func TestFillTransactionGasPriceWithAuthorizationList(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "both gasPrice and authorizationList specified")
+}
+
+func TestFillTransactionGasPriceWithBlobs(t *testing.T) {
+	api, _ := newBlobApiForTest(t, false, 0)
+	withBlobs := testBlobCallArgs()
+	withHashes := testBlobCallArgs()
+	withHashes.Blobs = nil
+	withHashes.BlobVersionedHashes = []common.Hash{{1}}
+
+	for name, args := range map[string]ethapi.CallArgs{"blobs": withBlobs, "hashes": withHashes} {
+		t.Run(name, func(t *testing.T) {
+			args.MaxFeePerGas, args.MaxPriorityFeePerGas = nil, nil
+			args.GasPrice = (*hexutil.U256)(uint256.NewInt(10_000_000_000))
+			_, err := api.FillTransaction(context.Background(), args)
+			require.ErrorContains(t, err, "both gasPrice and blobVersionedHashes specified")
+		})
+	}
 }
 
 // The gasPrice guard must not reject an authorizationList paired with 1559 fees.

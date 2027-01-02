@@ -30,6 +30,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	libcrypto "github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/chain"
@@ -91,6 +92,7 @@ type Transaction interface {
 	// not match the signer used in the current call.
 	Sender(Signer) (accounts.Address, error)
 	cachedSender() (accounts.Address, bool)
+	setCachedHash(*common.Hash)
 	GetSender() (accounts.Address, bool)
 	SetSender(accounts.Address)
 	IsContractDeploy() bool
@@ -114,6 +116,11 @@ func (t *TransactionMisc) cachedSender() (sender accounts.Address, ok bool) {
 		return sender, false
 	}
 	return s, true
+}
+
+// setCachedHash stores a hash known to match the transaction, so Hash() skips the keccak.
+func (t *TransactionMisc) setCachedHash(h *common.Hash) {
+	t.hash.Store(h)
 }
 
 func (t *TransactionMisc) GetSender() (accounts.Address, bool) {
@@ -238,6 +245,9 @@ func UnmarshalTransactionFromBinary(data []byte, blobTxnsAreWrappedWithBlobs boo
 	if len(data) <= 1 {
 		return nil, fmt.Errorf("short input: %v", len(data))
 	}
+	if data[0] >= 0x80 {
+		return DecodeTransaction(data)
+	}
 	s := rlp.NewBytesStream(data[1:])
 	defer rlp.PutStream(s)
 	var t Transaction
@@ -269,10 +279,6 @@ func UnmarshalTransactionFromBinary(data []byte, blobTxnsAreWrappedWithBlobs boo
 		if spec, ok := registeredTxType(data[0]); ok {
 			t = spec.New()
 			break
-		}
-		if data[0] >= 0x80 {
-			// txn is type legacy which is RLP encoded
-			return DecodeTransaction(data)
 		}
 		return nil, ErrTxTypeNotSupported
 	}
@@ -349,6 +355,66 @@ func DecodeTransactions(txs [][]byte) ([]Transaction, error) {
 		}
 	}
 	return result, nil
+}
+
+func BlobHashesFromTransactionsBinary(txs [][]byte) ([]common.Hash, error) {
+	var hashes []common.Hash
+	for _, raw := range txs {
+		// Skip decoding transaction types whose valid encodings cannot carry blob hashes.
+		if len(raw) > 0 {
+			if raw[0] >= rlp.EmptyListCode {
+				continue
+			}
+			switch raw[0] {
+			case AccessListTxType, DynamicFeeTxType, SetCodeTxType:
+				continue
+			case BlobTxType:
+				var err error
+				if hashes, err = appendBlobTxHashes(hashes, raw[1:]); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		tx, err := UnmarshalTransactionFromBinary(raw, false)
+		if err != nil {
+			return nil, err
+		}
+		hashes = append(hashes, tx.GetBlobHashes()...)
+	}
+	return hashes, nil
+}
+
+// appendBlobTxHashes reads only the blob hashes of a BlobTx payload. It must not reject
+// anything BlobTx.DecodeRLP accepts; the other fields are left to the EL.
+func appendBlobTxHashes(hashes []common.Hash, payload []byte) ([]common.Hash, error) {
+	fields, rest, err := rlp.SplitList(payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(rest) != 0 {
+		return nil, errTrailingBytes
+	}
+	for range 10 { // chainID, nonce, tip, feeCap, gas, to, value, data, accessList, maxFeePerBlobGas
+		if _, _, fields, err = rlp.Split(fields); err != nil {
+			return nil, err
+		}
+	}
+	list, _, err := rlp.SplitList(fields)
+	if err != nil {
+		return nil, fmt.Errorf("read BlobVersionedHashes: %w", err)
+	}
+	for len(list) > 0 {
+		var h []byte
+		if h, list, err = rlp.SplitString(list); err != nil {
+			return nil, err
+		}
+		if len(h) != length.Hash {
+			return nil, fmt.Errorf("wrong size for blob hash: %d", len(h))
+		}
+		hashes = append(hashes, common.Hash(h))
+	}
+	return hashes, nil
 }
 
 func TypedTransactionMarshalledAsRlpString(data []byte) bool {
@@ -511,6 +577,10 @@ func (m *Message) Authorities(chainID *uint256.Int) *RecoveredAuthorities {
 	return m.RecoveredAuthorities()
 }
 
+func (m *Message) SetData(data []byte) {
+	m.data = data
+}
+
 func (m *Message) SetBlobVersionedHashes(blobHashes []common.Hash) {
 	m.blobHashes = blobHashes
 }
@@ -573,5 +643,5 @@ func (m *Message) MaxFeePerBlobGas() *uint256.Int {
 func (m *Message) BlobHashes() []common.Hash { return m.blobHashes }
 
 // FrameTransaction retains the full envelope because the single-call message
-// fields cannot represent approval frames, signatures and per-frame gas budgets.
+// fields cannot represent proofs, approvals and per-frame gas budgets.
 func (m *Message) FrameTransaction() *FrameTransaction { return m.frameTransaction }

@@ -75,6 +75,7 @@ func TestGetHeadWithSyncedHeadStatePreservesPayloadStatus(t *testing.T) {
 				headHash:          want.Root,
 				headSlot:          12,
 				headPayloadStatus: want.PayloadStatus,
+				beaconCfg:         &clparams.MainnetBeaconConfig,
 				syncedDataManager: synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true),
 			}
 

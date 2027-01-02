@@ -22,20 +22,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/db/kv/remotedbserver"
+	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 )
 
 func TestRemoteFramePeerQueueLimit(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	for peer := byte(1); peer <= 2; peer++ {
 		var txns TxnSlots
 		for nonce := range uint64(5) {
@@ -53,7 +53,7 @@ func TestRemoteFramePeerQueueLimit(t *testing.T) {
 }
 
 func TestRemoteFrameQueueLimit(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.started.Store(true)
 	for i := range 65 {
 		var txns TxnSlots
@@ -67,7 +67,7 @@ func TestRemoteFrameQueueLimit(t *testing.T) {
 }
 
 func TestRemoteFramePeerRateLimit(t *testing.T) {
-	_, pool, sender := keyedFramePoolEnv(t)
+	_, pool, sender := framePoolEnv(t)
 	q := &pool.remoteFrames
 	source := remoteSource{peerID: gointerfaces.ConvertHashToH512([64]byte{1})}
 	now := time.Now()
@@ -93,7 +93,7 @@ func TestRemoteFrameAdmissionReleasesQueue(t *testing.T) {
 		{name: "timeout", err: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, pool, sender := keyedFramePoolEnv(t)
+			ctx, pool, sender := framePoolEnv(t)
 			pool.started.Store(true)
 			backend := pool.ethBackend.(*frameValidationBackend)
 			backend.valid, backend.err = tc.valid, tc.err
@@ -103,14 +103,14 @@ func TestRemoteFrameAdmissionReleasesQueue(t *testing.T) {
 			var txns TxnSlots
 			txns.Append(frame, sender[:], false)
 			pool.AddRemoteTxns(ctx, txns, peer, sentry)
-			_, _, hashes := pool.AppendAllAnnouncements(nil, nil, nil)
+			_, _, hashes, _ := pool.announcementsForNewPeers()
 			require.Empty(t, hashes, "frames must pass simulation before they are announced")
 			require.NoError(t, pool.processRemoteTxns(ctx))
 			backend.onValidate = func() {
 				known, err := pool.IdHashKnown(nil, frame.IDHash[:])
 				require.NoError(t, err)
 				require.True(t, known, "in-flight frames remain known after leaving the input queue")
-				_, _, announcedHashes := pool.AppendAllAnnouncements(nil, nil, nil)
+				_, _, announcedHashes, _ := pool.announcementsForNewPeers()
 				require.Empty(t, announcedHashes)
 				pool.AddRemoteTxns(ctx, txns, peer, sentry)
 				require.Empty(t, pool.unprocessedRemoteTxns.Txns, "a duplicate must not consume another queue slot")
@@ -121,7 +121,7 @@ func TestRemoteFrameAdmissionReleasesQueue(t *testing.T) {
 			require.Len(t, backend.calls, 1)
 			_, admitted := pool.byHash[string(frame.IDHash[:])]
 			require.Equal(t, tc.valid, admitted)
-			_, _, hashes = pool.AppendAllAnnouncements(nil, nil, nil)
+			_, _, hashes, _ = pool.announcementsForNewPeers()
 			if tc.valid {
 				require.Equal(t, frame.IDHash[:], hashes)
 			} else {
@@ -137,7 +137,7 @@ func TestRemoteFrameAdmissionReleasesQueue(t *testing.T) {
 }
 
 func TestRemoteFramePanicReleasesQueue(t *testing.T) {
-	ctx, pool, sender := keyedFramePoolEnv(t)
+	ctx, pool, sender := framePoolEnv(t)
 	pool.started.Store(true)
 	pool.ethBackend.(*frameValidationBackend).onValidate = func() { panic("validation panic") }
 	var txns TxnSlots
@@ -150,16 +150,18 @@ func TestRemoteFramePanicReleasesQueue(t *testing.T) {
 }
 
 func TestRemoteFrameSimulationDoesNotBlockOrdinaryPropagation(t *testing.T) {
-	parent, pool, sender := keyedFramePoolEnv(t)
+	parent, pool, sender := framePoolEnv(t)
 	ctx, cancel := context.WithCancel(parent)
 	pool.started.Store(true)
 	pool.cfg.ProcessRemoteTxnsEvery = time.Millisecond
 	pool.cfg.SyncToNewPeersEvery = time.Hour
 	pool.p2pFetcher.ctx = ctx
 	ctrl := gomock.NewController(t)
-	stateChanges := remoteproto.NewMockKVClient(ctrl)
-	stateChanges.EXPECT().StateChanges(gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(nil, status.Error(codes.Unavailable, "no core node in this test")).AnyTimes()
+	kvServer := remotedbserver.NewKvServer(ctx, nil, nil, nil, pool.logger)
+	kvServer.SetStateChangesSnapshot(func(context.Context) (*remoteproto.StateChangeBatch, error) {
+		return newBlockChangeForAccounts(common.Hash{}, 0, sender), nil
+	})
+	stateChanges := direct.NewStateDiffClientDirect(kvServer)
 	pool.p2pFetcher.stateChangesClient = stateChanges
 	propagated := make(chan struct{}, 2)
 	sentry := sentryproto.NewMockSentryClient(ctrl)
@@ -179,12 +181,12 @@ func TestRemoteFrameSimulationDoesNotBlockOrdinaryPropagation(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}}
-	frame := framePoolSlot(t, sender, 1, 2, uint256.Int{1})
+	frame := framePoolSlot(t, sender, 1, 2)
 	ordinary := newTestTxnSlot(0, 0, 1, 2, 21_000)
 	ordinary.IDHash[0], ordinary.Rlp, ordinary.Size = 2, []byte{0xc0}, 1
 	var txns TxnSlots
 	txns.Append(frame, sender[:], false)
-	txns.Append(framePoolSlotWithNonce(t, sender, 1, 1, 2, uint256.Int{1}), sender[:], false)
+	txns.Append(framePoolSlotWithNonce(t, sender, 1, 1, 2), sender[:], false)
 	txns.Append(ordinary, sender[:], false)
 	pool.AddRemoteTxns(ctx, txns, nil, nil)
 	done := make(chan error, 1)

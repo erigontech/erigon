@@ -24,29 +24,28 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/rand"
 	"net"
 	"slices"
 	"sort"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
-	"golang.org/x/sync/errgroup"
+	mapset "github.com/deckarep/golang-set/v3"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/diagnostics/diaglib"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/gointerfaces"
@@ -70,16 +69,21 @@ const (
 	// already listening but SetStatus hasn't propagated yet.
 	awaitStatusTimeout = 10 * time.Second
 	maxPermitsPerPeer  = 4 // How many outstanding requests per peer we may have
-	// peerTasksQueueSize and peerTasksByteLimit bound the outbound messages
-	// waiting in each peer's queue. The message being written is outside the
-	// byte budget, which is above the largest eth message.
+	// The outbound queue evicts its oldest tasks to stay within these limits.
+	// Replies waiting for bandwidth count toward both. The byte budget admits
+	// a maximum-size ETH message and excludes the write already in progress.
 	peerTasksQueueSize = 32
 	peerTasksByteLimit = 16 * 1024 * 1024
+
+	// The writer charges a pooled reply in full before sending it. The
+	// limiter's burst must therefore fit the largest reply ETH permits.
+	pooledTxReplyBytesPerSecond = 1024 * 1024
 )
 
 type peerTask struct {
-	run  func()
-	size int
+	run         func()
+	size        int
+	pooledReply bool
 }
 
 // PeerInfo collects various extra bits of information about the peer,
@@ -96,16 +100,17 @@ type PeerInfo struct {
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 
-	// this channel is closed on Remove()
-	removed      chan struct{}
-	removeReason *p2p.PeerError
+	// Remove cancels the peer context before publishing the reason. A write
+	// already in progress can still finish after the reason becomes visible.
+	removeReason atomic.Pointer[p2p.PeerError]
 	removeOnce   sync.Once
 
-	// each peer has own worker (goroutine) - all funcs from this queue will execute on this worker
-	// if this queue is full by count or bytes (means peer is slow) - old messages will be dropped
-	// channel closed on peer remove
-	tasks       chan peerTask
-	queuedBytes atomic.Int64
+	// The peer lock protects both the queue and its byte count. The single
+	// writer runs tasks outside the lock so callers can queue work during a slow write.
+	tasks            []peerTask
+	taskAdded        chan struct{}
+	queuedBytes      int
+	pooledReplyBytes *rate.Limiter
 }
 
 type PeerRef struct {
@@ -153,35 +158,21 @@ func NewPeerInfo(peer *p2p.Peer, rw p2p.MsgReadWriter) *PeerInfo {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	p := &PeerInfo{
-		peer:      peer,
-		rw:        rw,
-		removed:   make(chan struct{}),
-		tasks:     make(chan peerTask, peerTasksQueueSize),
-		ctx:       ctx,
-		ctxCancel: cancel,
+		peer:             peer,
+		rw:               rw,
+		tasks:            make([]peerTask, 0, peerTasksQueueSize),
+		taskAdded:        make(chan struct{}, 1),
+		ctx:              ctx,
+		ctxCancel:        cancel,
+		pooledReplyBytes: rate.NewLimiter(pooledTxReplyBytesPerSecond, eth.ProtocolMaxMsgSize),
 	}
 
-	p.lock.RLock()
-	t := p.tasks
-	p.lock.RUnlock()
-
-	go func() { // each peer has own worker, then slow
-		for task := range t {
-			p.queuedBytes.Add(-int64(task.size))
-			task.run()
-		}
-	}()
+	go p.runTasks()
 	return p
 }
 
 func (pi *PeerInfo) Close() {
-	pi.lock.Lock()
-	defer pi.lock.Unlock()
-	if pi.tasks != nil {
-		close(pi.tasks)
-		// Setting this to nil because other functions detect the closure of the channel by checking pi.tasks == nil
-		pi.tasks = nil
-	}
+	pi.ctxCancel()
 }
 
 func (pi *PeerInfo) ID() [64]byte {
@@ -206,20 +197,12 @@ func (pi *PeerInfo) Height() uint64 {
 
 // SetEthProtocol sets the negotiated ETH protocol version.
 func (pi *PeerInfo) SetEthProtocol(version uint) {
-	if version == 0 {
-		return
-	}
-
 	pi.lock.Lock()
 	pi.protocol = version
 	pi.lock.Unlock()
 }
 
-// EthProtocol returns the negotiated eth protocol version, or 0 if the eth
-// handshake hasn't completed for this peer yet. Synchronised — pi.protocol
-// is written under pi.lock by SetEthProtocol; bare reads from other
-// goroutines (handshake racing with admin_peers / SimplePeerCount / etc.)
-// would be a data race.
+// EthProtocol returns the version negotiated before the peer was published.
 func (pi *PeerInfo) EthProtocol() uint {
 	pi.lock.RLock()
 	defer pi.lock.RUnlock()
@@ -292,72 +275,119 @@ func (pi *PeerInfo) LatestDeadline() time.Time {
 
 func (pi *PeerInfo) Remove(reason *p2p.PeerError) {
 	pi.removeOnce.Do(func() {
-		pi.removeReason = reason
-		close(pi.removed)
-		pi.ctxCancel()
+		pi.Close()
+		pi.removeReason.Store(reason)
 		pi.peer.Disconnect(reason)
 	})
 }
 
-// Async queues f on the peer's worker. size is the number of payload bytes f
-// keeps alive until it has run.
-func (pi *PeerInfo) Async(f func(), size int, logger log.Logger) {
+func (pi *PeerInfo) enqueueTask(task peerTask, logger log.Logger) {
 	pi.lock.Lock()
 	defer pi.lock.Unlock()
-	if pi.tasks == nil {
-		// Too late, the task channel has been closed
+	if pi.ctx.Err() != nil {
 		return
 	}
-	if size > peerTasksByteLimit {
-		logger.Debug("[sentry] dropping outbound message above the peer queue byte limit", "name", pi.peer.Name(), "size", size)
+	if task.size > peerTasksByteLimit || (task.pooledReply && task.size > pi.pooledReplyBytes.Burst()) {
+		logger.Debug("[sentry] dropping oversized outbound message", "name", pi.peer.Name(), "size", task.size)
 		return
 	}
 	dropped := false
-	for pi.queuedBytes.Load()+int64(size) > peerTasksByteLimit && pi.dropOldestTask() {
+	for pi.queuedBytes+task.size > peerTasksByteLimit {
+		pi.removeTaskLocked(0)
 		dropped = true
 	}
-	pi.queuedBytes.Add(int64(size))
-	select {
-	case <-pi.removed: // noop if peer removed
-		pi.queuedBytes.Add(-int64(size))
-	case <-pi.ctx.Done():
-		pi.queuedBytes.Add(-int64(size))
-		if pi.tasks != nil {
-			close(pi.tasks)
-			// Setting this to nil because other functions detect the closure of the channel by checking pi.tasks == nil
-			pi.tasks = nil
+	pi.tasks = append(pi.tasks, task)
+	pi.queuedBytes += task.size
+	if len(pi.tasks) == peerTasksQueueSize {
+		for range peerTasksQueueSize / 2 {
+			pi.removeTaskLocked(0)
 		}
-	case pi.tasks <- peerTask{run: f, size: size}:
-		if len(pi.tasks) == cap(pi.tasks) { // if channel full - discard old messages
-			for i := 0; i < cap(pi.tasks)/2; i++ {
-				pi.dropOldestTask()
-			}
-			dropped = true
-		}
+		dropped = true
 	}
 	if dropped {
 		logger.Trace("[sentry] slow peer or too many requests, dropping its old requests", "name", pi.peer.Name())
 	}
+
+	// The writer rechecks the queue on wakeup, so one pending signal covers
+	// all tasks that arrive during a bandwidth wait.
+	select {
+	case pi.taskAdded <- struct{}{}:
+	default:
+	}
 }
 
-// dropOldestTask requires pi.lock to be held. It reports whether a queued task was dropped.
-func (pi *PeerInfo) dropOldestTask() bool {
-	select {
-	case task := <-pi.tasks:
-		pi.queuedBytes.Add(-int64(task.size))
-		return true
-	default:
-		return false
+func (pi *PeerInfo) removeTaskLocked(i int) peerTask {
+	task := pi.tasks[i]
+	pi.tasks = slices.Delete(pi.tasks, i, i+1)
+	pi.queuedBytes -= task.size
+	return task
+}
+
+// nextTask normally takes the oldest task. While a pooled reply waits for
+// bandwidth, other message types can pass it. Keeping pooled replies in order
+// keeps smaller replies from always passing a larger one.
+//
+// With no ready task, retryAfter is the wait for credit, or zero for an empty
+// queue. The writer is done once the peer context is canceled and the queue
+// is empty.
+func (pi *PeerInfo) nextTask() (run func(), retryAfter time.Duration, done bool) {
+	pi.lock.Lock()
+	defer pi.lock.Unlock()
+	if len(pi.tasks) == 0 {
+		return nil, 0, pi.ctx.Err() != nil
+	}
+	i := 0
+	if pi.tasks[0].pooledReply && pi.ctx.Err() == nil {
+		now := time.Now()
+		reservation := pi.pooledReplyBytes.ReserveN(now, pi.tasks[0].size)
+		if delay := reservation.DelayFrom(now); delay > 0 {
+			// Use the reservation to find the wakeup time. Release it so an
+			// evicted reply costs no credit and a later check cannot charge the
+			// same reply twice. After a slow socket write, the next reply must
+			// fit the credit available when the writer selects it.
+			reservation.CancelAt(now)
+			i = slices.IndexFunc(pi.tasks, func(task peerTask) bool { return !task.pooledReply })
+			if i < 0 {
+				return nil, delay, false
+			}
+		}
+	}
+	return pi.removeTaskLocked(i).run, 0, false
+}
+
+func (pi *PeerInfo) runTasks() {
+	var timer *time.Timer
+	for {
+		run, retryAfter, done := pi.nextTask()
+		if done {
+			return
+		}
+		if run != nil {
+			run()
+			continue
+		}
+		var credit <-chan time.Time
+		if retryAfter > 0 {
+			if timer == nil {
+				timer = time.NewTimer(retryAfter)
+			} else {
+				timer.Reset(retryAfter)
+			}
+			credit = timer.C
+		}
+		select {
+		case <-credit:
+		case <-pi.taskAdded:
+		case <-pi.ctx.Done():
+		}
+		if credit != nil {
+			timer.Stop()
+		}
 	}
 }
 
 func (pi *PeerInfo) RemoveReason() *p2p.PeerError {
-	select {
-	case <-pi.removed:
-		return pi.removeReason
-	default:
-		return nil
-	}
+	return pi.removeReason.Load()
 }
 
 // ConvertH512ToPeerID ensures the return type is [64]byte
@@ -398,6 +428,22 @@ const (
 
 	headerRequestsBurst            = 30
 	headerRequestsRate  rate.Limit = 10
+
+	// Some peers request all 4,096 hashes from one announcement at once.
+	// Bound the request before the txpool decodes the entire list. At this
+	// size RLP uses 33 bytes per hash, two 4-byte list prefixes and up to
+	// 9 bytes for the request ID.
+	maxPooledTxRequestBytes = 4096*33 + 2*4 + 9
+	// A new peer can request transactions from several announcements at once.
+	// The burst covers two 4,096-hash announcements at 256 hashes per request.
+	pooledTxRequestsBurst = 32
+	// The txpool processes remote transactions every 100 ms by default.
+	// Each batch can trigger another request from the same peer.
+	pooledTxRequestsRate rate.Limit = 10
+	// At this rate, a full queue plus one request held by the worker takes
+	// 1.7 seconds to drain. This leaves time to reply before go-ethereum's
+	// five-second fetch timeout.
+	pooledTxRequestsQueueSize = 16
 )
 
 // newBlockHashesExceedsCap reports whether the RLP NewBlockHashes payload holds more than maxBlockHashesPerMsg entries; malformed RLP returns false and is left to the decoding subscriber.
@@ -421,6 +467,53 @@ func newBlockHashesExceedsCap(payload []byte) bool {
 		}
 	}
 	return false
+}
+
+// pooledTxRequests forwards requests directly when the peer has credit and
+// the worker is idle. Otherwise the worker waits for credit and forwards
+// requests in order so the reader can keep handling other ETH messages.
+// It drops oversized requests and any request that would overflow the queue.
+type pooledTxRequests struct {
+	limiter     *rate.Limiter
+	send        func([]byte)
+	pending     chan []byte
+	outstanding atomic.Int32 // includes the worker's request until send returns
+	worker      sync.WaitGroup
+}
+
+func (q *pooledTxRequests) forward(ctx context.Context, data []byte) {
+	if len(data) > maxPooledTxRequestBytes {
+		return
+	}
+	if q.outstanding.Load() == 0 && q.limiter.Allow() {
+		q.send(bytes.Clone(data))
+		return
+	}
+	if q.pending == nil {
+		q.pending = make(chan []byte, pooledTxRequestsQueueSize)
+		q.worker.Go(func() { q.drain(ctx) })
+	}
+	// Only the peer reader enqueues, so an available slot stays free until the send.
+	if len(q.pending) == cap(q.pending) {
+		return
+	}
+	q.outstanding.Add(1)
+	q.pending <- bytes.Clone(data)
+}
+
+func (q *pooledTxRequests) drain(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case data := <-q.pending:
+			if err := q.limiter.Wait(ctx); err != nil {
+				return
+			}
+			q.send(data)
+			q.outstanding.Add(-1)
+		}
+	}
 }
 
 func runPeer(
@@ -451,8 +544,28 @@ func runPeer(
 	newBlockLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	blockRangeUpdateLimiter := rate.NewLimiter(blockAnnouncementsRate, blockAnnouncementsBurst)
 	headerRequestsLimiter := rate.NewLimiter(headerRequestsRate, headerRequestsBurst)
+	pooledRequestID := eth.ToProto[protocol][eth.GetPooledTransactionsMsg]
+	pooled := pooledTxRequests{
+		limiter: rate.NewLimiter(pooledTxRequestsRate, pooledTxRequestsBurst),
+		send:    func(data []byte) { send(pooledRequestID, peerID, data) },
+	}
+	// Peer removal or server shutdown must wake a worker waiting for credit,
+	// even while the reader is blocked in ReadMsg.
+	pooledCtx, cancelPooled := context.WithCancel(peerInfo.ctx)
+	stopOnShutdown := context.AfterFunc(ctx, cancelPooled)
+	defer func() {
+		stopOnShutdown()
+		cancelPooled()
+		pooled.worker.Wait()
+	}()
 
+	// ReadMsg may return a pooled buffer. Copy its payload before forwarding
+	// a message or queuing a request so the reader can release the original
+	// on the next iteration or when the loop returns.
+	var prev p2p.Msg
+	defer func() { prev.Release() }()
 	for {
+		prev.Release()
 		if !peerPrinted {
 			if time.Now().After(printTime) {
 				logger.Trace("Peer stable", "id", hex.EncodeToString(peerID[:]), "name", peerInfo.peer.Fullname())
@@ -470,222 +583,90 @@ func runPeer(
 		if err != nil {
 			return p2p.NewPeerError(p2p.PeerErrorMessageReceive, p2p.DiscNetworkError, err, "sentry.runPeer: ReadMsg error")
 		}
+		prev = msg
 
-		if msg.Size > eth.ProtocolMaxMsgSize {
-			msg.Discard()
-			return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: message is too large %d, limit %d", msg.Size, eth.ProtocolMaxMsgSize))
+		if len(msg.Data) > eth.ProtocolMaxMsgSize {
+			return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: message is too large %d, limit %d", len(msg.Data), eth.ProtocolMaxMsgSize))
+		}
+
+		if protocol >= direct.ETH69 && (msg.Code == eth.NewBlockHashesMsg || msg.Code == eth.NewBlockMsg) {
+			return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: deprecated block announcement (code %d) on eth/%d", msg.Code, protocol))
 		}
 
 		givePermit := false
 		switch msg.Code {
 		case eth.StatusMsg:
-			msg.Discard()
 			// Status messages should never arrive after the handshake
 			return p2p.NewPeerError(p2p.PeerErrorStatusUnexpected, p2p.DiscSubprotocolError, nil, "sentry.runPeer: unexpected status message")
 		case eth.GetBlockHeadersMsg:
 			// Fast sequential downloads can exceed the rate limit.
 			// Waiting keeps the connection open but also delays later ETH messages on it.
 			if err := headerRequestsLimiter.Wait(ctx); err != nil {
-				msg.Discard()
 				return p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscQuitting, err, "sentry.runPeer: waiting for header request allowance")
 			}
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.BlockHeadersMsg:
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
+		case eth.BlockHeadersMsg, eth.BlockBodiesMsg, eth.BlockAccessListsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 			givePermit = true
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
+		case eth.GetPooledTransactionsMsg:
+			if !hasSubscribers(pooledRequestID) {
+				continue
 			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.GetBlockBodiesMsg:
+			pooled.forward(pooledCtx, msg.Data)
+		case eth.GetBlockBodiesMsg, eth.GetBlockAccessListsMsg, eth.GetReceiptsMsg, eth.ReceiptsMsg,
+			eth.NewPooledTransactionHashesMsg, eth.TransactionsMsg, eth.PooledTransactionsMsg:
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.BlockBodiesMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			givePermit = true
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.GetBlockAccessListsMsg:
-			// eth/71 (EIP-8159) — inbound BAL request. Mirrors GetBlockBodiesMsg:
-			// read-only request, no permit change, forward to subscribers.
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.BlockAccessListsMsg:
-			// eth/71 (EIP-8159) — inbound BAL response. Mirrors BlockBodiesMsg:
-			// completes an in-flight request so release a request permit.
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			givePermit = true
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.GetReceiptsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-			//log.Info(fmt.Sprintf("[%s] GetReceiptsMsg", peerID))
-		case eth.ReceiptsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-			//log.Info(fmt.Sprintf("[%s] ReceiptsMsg", peerID))
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.NewBlockHashesMsg:
-			if msg.Size > maxNewBlockHashesBytes {
-				msg.Discard()
-				return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: oversized NewBlockHashes %d > %d", msg.Size, maxNewBlockHashesBytes))
+			if len(msg.Data) > maxNewBlockHashesBytes {
+				return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: oversized NewBlockHashes %d > %d", len(msg.Data), maxNewBlockHashesBytes))
 			}
 			if !newBlockHashesLimiter.Allow() {
-				msg.Discard()
 				return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, "sentry.runPeer: NewBlockHashes rate limit exceeded")
 			}
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
+			b := bytes.Clone(msg.Data)
 			if newBlockHashesExceedsCap(b) {
 				return p2p.NewPeerError(p2p.PeerErrorMessageSizeLimit, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: NewBlockHashes exceeds %d entries", maxBlockHashesPerMsg))
 			}
 			send(eth.ToProto[protocol][msg.Code], peerID, b)
 		case eth.NewBlockMsg:
 			if !newBlockLimiter.Allow() {
-				msg.Discard()
 				return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, "sentry.runPeer: NewBlock rate limit exceeded")
 			}
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
 			//log.Debug("NewBlockMsg from", "peerId", fmt.Sprintf("%x", peerID)[:20], "name", peerInfo.peer.Name())
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.NewPooledTransactionHashesMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.GetPooledTransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.TransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
-		case eth.PooledTransactionsMsg:
-			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
-				continue
-			}
-
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peer", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		case eth.BlockRangeUpdateMsg:
 			if !blockRangeUpdateLimiter.Allow() {
-				msg.Discard() // a later update carries the newer range
 				continue
 			}
 			if !hasSubscribers(eth.ToProto[protocol][msg.Code]) {
 				continue
 			}
 
-			b := make([]byte, msg.Size)
-			if _, err := io.ReadFull(msg.Payload, b); err != nil {
-				logger.Error("reading msg into bytes", "peerId", hex.EncodeToString(peerID[:]), "err", err)
-			}
-			send(eth.ToProto[protocol][msg.Code], peerID, b)
+			send(eth.ToProto[protocol][msg.Code], peerID, bytes.Clone(msg.Data))
 		default:
-			logger.Error("[p2p] Unknown message code", "code", msg.Code, "peer", hex.EncodeToString(peerID[:]))
+			if _, known := eth.ToProto[protocol][msg.Code]; known {
+				logger.Error("[p2p] Message code has no handler", "code", msg.Code, "protocol", protocol)
+			}
+			return p2p.NewPeerError(p2p.PeerErrorInvalidMessage, p2p.DiscSubprotocolError, nil, fmt.Sprintf("sentry.runPeer: unknown message code %d", msg.Code))
 		}
 
-		if diaglib.TypeOf(diaglib.PeerStatisticMsgUpdate{}).Enabled() {
-			msgType := eth.ToProto[protocol][msg.Code]
-			trackPeerStatistics(peerInfo.peer.Fullname(), peerInfo.peer.ID().String(), true, msgType.String(), cap.String(), int(msg.Size))
-		}
-
-		msg.Discard()
 		peerInfo.ClearDeadlines(time.Now(), givePermit)
-	}
-}
-
-func trackPeerStatistics(peerName string, peerID string, inbound bool, msgType string, msgCap string, bytes int) {
-	isDiagEnabled := diaglib.TypeOf(diaglib.PeerStatisticMsgUpdate{}).Enabled()
-	if isDiagEnabled {
-		stats := diaglib.PeerStatisticMsgUpdate{
-			PeerName: peerName,
-			PeerID:   peerID,
-			Inbound:  inbound,
-			MsgType:  msgType,
-			MsgCap:   msgCap,
-			Bytes:    bytes,
-			PeerType: "Sentry",
-		}
-
-		diaglib.Send(stats)
 	}
 }
 
@@ -710,14 +691,13 @@ func grpcSentryServer(ctx context.Context, sentryAddr string, ss *GrpcServer, he
 
 func NewGrpcServer(ctx context.Context, dialCandidates func() enode.Iterator, readNodeInfo func() *eth.NodeInfo, cfg *p2p.Config, protocol uint, logger log.Logger, bootnodes []string, dnsNetwork string) *GrpcServer {
 	ss := &GrpcServer{
-		ctx:          ctx,
-		p2p:          cfg,
-		peersStreams: NewPeersStreams(),
-		logger:       logger,
-		ethVersion:   protocol,
-		bootnodes:    bootnodes,
-		dnsNetwork:   dnsNetwork,
-		statusReady:  make(chan struct{}),
+		ctx:         ctx,
+		p2p:         cfg,
+		logger:      logger,
+		ethVersion:  protocol,
+		bootnodes:   bootnodes,
+		dnsNetwork:  dnsNetwork,
+		statusReady: make(chan struct{}),
 	}
 	ss.peers.Store(NewPeerStore())
 
@@ -771,24 +751,12 @@ func NewGrpcServer(ctx context.Context, dialCandidates func() enode.Iterator, re
 
 			// handshake is successful
 			logger.Trace("[p2p] Received status message OK", "peerId", printablePeerID, "name", peer.Name(), "caps", peer.Caps())
-			peerInfo, err := ss.getOrCreatePeer(peer, rw)
+			peerInfo, err := ss.connectPeer(peer, rw, minBlock, latestBlock)
 			if err != nil {
 				return err
 			}
-			peerInfo.SetEthProtocol(protocol)
-
-			if protocol >= direct.ETH69 {
-				peerInfo.SetBlockRange(minBlock, latestBlock)
-			}
-
-			// (Note: SetEthProtocol already stored protocol under pi.lock —
-			// the bare `peerInfo.protocol = protocol` that used to live here
-			// was a duplicate write outside the lock, removed.)
-			ss.sendNewPeerToClients(gointerfaces.ConvertHashToH512(peerID))
-			defer ss.sendGonePeerToClients(gointerfaces.ConvertHashToH512(peerID))
 			defer peerInfo.Close()
-			// note for consistency we want to delete the peer before send the disconnect event via sendGonePeerToClients
-			defer ss.deletePeer(peerID)
+			defer ss.deletePeerInfo(peerInfo)
 
 			cap := p2p.Cap{Name: eth.ProtocolName, Version: protocol}
 
@@ -845,13 +813,17 @@ func Sentry(ctx context.Context, dirs datadir.Dirs, sentryAddr string, discovery
 // the same p2p.Server. Each GrpcServer owns a store by default; the shared
 // server coordinator replaces it before accepting peers.
 type PeerStore struct {
-	mu    sync.RWMutex
-	peers map[[64]byte]*PeerInfo
+	mu          sync.RWMutex
+	peers       map[[64]byte]*PeerInfo
+	subscribers map[*peerSubscription]uint // negotiated ETH version
 }
 
 // NewPeerStore returns an empty PeerStore ready for sentries to share.
 func NewPeerStore() *PeerStore {
-	return &PeerStore{peers: make(map[[64]byte]*PeerInfo)}
+	return &PeerStore{
+		peers:       make(map[[64]byte]*PeerInfo),
+		subscribers: make(map[*peerSubscription]uint),
+	}
 }
 
 type GrpcServer struct {
@@ -885,7 +857,6 @@ type GrpcServer struct {
 	messageStreams       map[sentryproto.MessageId]map[uint64]*libsentry.SentryStreamS[*sentryproto.InboundMessage]
 	messagesSubscriberID uint64
 	messageStreamsLock   sync.RWMutex
-	peersStreams         *PeersStreams
 	p2p                  *p2p.Config
 	logger               log.Logger
 	bootnodes            []string // chain-specific bootnodes, used if p2pConfig has none
@@ -945,102 +916,70 @@ func (ss *GrpcServer) rangePeers(f func(peerInfo *PeerInfo) bool) {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	for _, peerInfo := range store.peers {
-		if peerInfo == nil {
-			continue
-		}
-		cont := f(peerInfo)
-		if !cont {
+		if !f(peerInfo) {
 			break
 		}
 	}
 }
 
-func (ss *GrpcServer) getPeer(peerID [64]byte) (peerInfo *PeerInfo) {
+func (ss *GrpcServer) getPeer(peerID [64]byte) *PeerInfo {
 	store := ss.peers.Load()
 	store.mu.RLock()
-	peerInfo, ok := store.peers[peerID]
-	store.mu.RUnlock()
-	if ok && peerInfo == nil {
-		go func() {
-			ss.deletePeer(peerID)
-		}()
-	}
-	return peerInfo
+	defer store.mu.RUnlock()
+	return store.peers[peerID]
 }
 
-// getOrCreatePeer gets or creates PeerInfo.
-func (ss *GrpcServer) getOrCreatePeer(peer *p2p.Peer, rw p2p.MsgReadWriter) (*PeerInfo, *p2p.PeerError) {
-	peerID := peer.Pubkey()
-
+func (ss *GrpcServer) connectPeer(peer *p2p.Peer, rw p2p.MsgReadWriter, minBlock, latestBlock uint64) (*PeerInfo, *p2p.PeerError) {
+	id := peer.Pubkey()
 	store := ss.peers.Load()
 	store.mu.Lock()
 	defer store.mu.Unlock()
 
-	existingPeerInfo := store.peers[peerID]
-	if existingPeerInfo == nil {
-		peerInfo := NewPeerInfo(peer, rw)
-		store.peers[peerID] = peerInfo
-		return peerInfo, nil
-	}
-
-	if existingPeerInfo.EthProtocol() != 0 {
+	if store.peers[id] != nil {
 		return nil, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscAlreadyConnected, nil, "peer already has connection")
 	}
-
-	return existingPeerInfo, nil
+	pi := NewPeerInfo(peer, rw)
+	pi.SetEthProtocol(ss.ethVersion)
+	pi.SetBlockRange(minBlock, latestBlock)
+	store.peers[id] = pi
+	store.notify(pi, sentryproto.PeerEvent_Connect)
+	return pi, nil
 }
 
-func (ss *GrpcServer) removePeer(peerID [64]byte, reason *p2p.PeerError) {
-	if peerInfo, ok := ss.loadAndDeletePeer(peerID); ok {
-		if peerInfo != nil {
-			peerInfo.Remove(reason)
-		}
-	}
+func (ss *GrpcServer) removePeerInfo(peerInfo *PeerInfo, reason *p2p.PeerError) {
+	ss.deletePeerInfo(peerInfo)
+	peerInfo.Remove(reason)
 }
 
-func (ss *GrpcServer) loadAndDeletePeer(peerID [64]byte) (*PeerInfo, bool) {
+// An old connection's deferred cleanup must not disconnect its replacement.
+func (ss *GrpcServer) deletePeerInfo(pi *PeerInfo) {
+	id := pi.ID()
 	store := ss.peers.Load()
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	peerInfo, ok := store.peers[peerID]
-	if ok {
-		delete(store.peers, peerID)
+	if store.peers[id] != pi {
+		return
 	}
-	return peerInfo, ok
+	delete(store.peers, id)
+	store.notify(pi, sentryproto.PeerEvent_Disconnect)
 }
 
-func (ss *GrpcServer) deletePeer(peerID [64]byte) {
-	store := ss.peers.Load()
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	delete(store.peers, peerID)
-}
-
-func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgID sentryproto.MessageId, msgcode uint64, data []byte, ttl time.Duration) {
-	peerInfo.Async(func() {
-		// Async enqueue can win the race against Remove closing pi.removed, so a
-		// queued task may be scheduled to run on a peer we have already asked
-		// p2p to disconnect. Without this check, one last frame would slip out
-		// after Disconnect — which Hive's devp2p BlobViolations asserts against.
-		// Matches go-ethereum, where Disconnect runs on the same goroutine as
-		// detection so nothing further can be sent.
-		select {
-		case <-peerInfo.removed:
+func (ss *GrpcServer) writePeer(logPrefix string, peerInfo *PeerInfo, msgcode uint64, data []byte, ttl time.Duration) {
+	write := func() {
+		// The worker drains queued tasks on shutdown. Recheck cancellation
+		// here because the peer can close even after the task leaves the queue.
+		if peerInfo.ctx.Err() != nil {
 			return
-		default:
 		}
 
-		if diaglib.TypeOf(diaglib.PeerStatisticMsgUpdate{}).Enabled() {
-			trackPeerStatistics(peerInfo.peer.Fullname(), peerInfo.peer.ID().String(), false, msgID.String(), eth.ProtocolName+"/"+strconv.FormatUint(uint64(peerInfo.EthProtocol()), 10), len(data))
-		}
-
-		err := peerInfo.rw.WriteMsg(p2p.Msg{Code: msgcode, Size: uint32(len(data)), Payload: bytes.NewReader(data)})
+		err := peerInfo.rw.WriteMsg(p2p.Msg{Code: msgcode, Data: data})
 		if err != nil {
-			ss.removePeer(peerInfo.ID(), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, err, fmt.Sprintf("%s writePeer msgcode=%d", logPrefix, msgcode)))
+			ss.removePeerInfo(peerInfo, p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, err, fmt.Sprintf("%s writePeer msgcode=%d", logPrefix, msgcode)))
 		} else if ttl > 0 {
 			peerInfo.AddDeadline(time.Now().Add(ttl))
 		}
-	}, len(data), ss.logger)
+	}
+	peerInfo.enqueueTask(peerTask{run: write, size: len(data), pooledReply: msgcode == eth.PooledTransactionsMsg}, ss.logger)
 }
 
 func (ss *GrpcServer) getBlockHeaders(ctx context.Context, bestHash common.Hash, peerID [64]byte) error {
@@ -1073,7 +1012,7 @@ func (ss *GrpcServer) PenalizePeer(_ context.Context, req *sentryproto.PenalizeP
 	peerID := ConvertH512ToPeerID(req.PeerId)
 	peerInfo := ss.getPeer(peerID)
 	if ss.GetStatus() != nil && peerInfo != nil && !peerInfo.peer.Info().Network.Static && !peerInfo.peer.Info().Network.Trusted {
-		ss.removePeer(peerID, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "penalized peer"))
+		ss.removePeerInfo(peerInfo, p2p.NewPeerError(p2p.PeerErrorDiscReason, p2p.DiscRequested, nil, "penalized peer"))
 	}
 	return &emptypb.Empty{}, nil
 }
@@ -1109,7 +1048,7 @@ func (ss *GrpcServer) findBestPeersWithPermit(peerCount int) []*PeerInfo {
 	var pokePeer *PeerInfo // Peer with the earliest dealine, to be "poked" by the request
 	var pokeDeadline time.Time
 	ss.rangePeers(func(peerInfo *PeerInfo) bool {
-		if pv := peerInfo.EthProtocol(); pv == 0 || pv != ss.ethVersion {
+		if peerInfo.EthProtocol() != ss.ethVersion {
 			return true
 		}
 		deadlines := peerInfo.ClearDeadlines(now, false /* givePermit */)
@@ -1148,7 +1087,7 @@ func (ss *GrpcServer) findPeerByMinBlock(minBlock uint64) (*PeerInfo, bool) {
 	var maxPermits int
 	now := time.Now()
 	ss.rangePeers(func(peerInfo *PeerInfo) bool {
-		if pv := peerInfo.EthProtocol(); pv == 0 || pv != ss.ethVersion {
+		if peerInfo.EthProtocol() != ss.ethVersion {
 			return true
 		}
 		if peerInfo.MinBlock() >= minBlock {
@@ -1178,7 +1117,7 @@ func (ss *GrpcServer) SendMessageByMinBlock(_ context.Context, inreq *sentryprot
 	if inreq.MaxPeers == 1 {
 		peerInfo, found := ss.findPeerByMinBlock(inreq.MinBlock)
 		if found {
-			ss.writePeer("[sentry] sendMessageByMinBlock", peerInfo, inreq.Data.Id, msgcode, inreq.Data.Data, 30*time.Second)
+			ss.writePeer("[sentry] sendMessageByMinBlock", peerInfo, msgcode, inreq.Data.Data, 30*time.Second)
 			reply.Peers = []*typesproto.H512{gointerfaces.ConvertHashToH512(peerInfo.ID())}
 			return reply, nil
 		}
@@ -1186,7 +1125,7 @@ func (ss *GrpcServer) SendMessageByMinBlock(_ context.Context, inreq *sentryprot
 	peerInfos := ss.findBestPeersWithPermit(int(inreq.MaxPeers))
 	reply.Peers = make([]*typesproto.H512, len(peerInfos))
 	for i, peerInfo := range peerInfos {
-		ss.writePeer("[sentry] sendMessageByMinBlock", peerInfo, inreq.Data.Id, msgcode, inreq.Data.Data, 15*time.Second)
+		ss.writePeer("[sentry] sendMessageByMinBlock", peerInfo, msgcode, inreq.Data.Data, 15*time.Second)
 		reply.Peers[i] = gointerfaces.ConvertHashToH512(peerInfo.ID())
 	}
 	return reply, nil
@@ -1215,7 +1154,7 @@ func (ss *GrpcServer) SendMessageById(_ context.Context, inreq *sentryproto.Send
 		return reply, nil
 	}
 
-	ss.writePeer("[sentry] sendMessageById", peerInfo, inreq.Data.Id, msgcode, inreq.Data.Data, 0)
+	ss.writePeer("[sentry] sendMessageById", peerInfo, msgcode, inreq.Data.Data, 0)
 	reply.Peers = []*typesproto.H512{inreq.PeerId}
 	return reply, nil
 }
@@ -1265,7 +1204,7 @@ func (ss *GrpcServer) SendMessageToRandomPeers(ctx context.Context, req *sentryp
 
 	// Send the block to a subset of our peers at random
 	for _, peerInfo := range peerInfos[:peersToSendCount] {
-		ss.writePeer("[sentry] sendMessageToRandomPeers", peerInfo, req.Data.Id, msgcode, req.Data.Data, 0)
+		ss.writePeer("[sentry] sendMessageToRandomPeers", peerInfo, msgcode, req.Data.Data, 0)
 		reply.Peers = append(reply.Peers, gointerfaces.ConvertHashToH512(peerInfo.ID()))
 	}
 	return reply, nil
@@ -1289,7 +1228,7 @@ func (ss *GrpcServer) SendMessageToAll(ctx context.Context, req *sentryproto.Out
 	var lastErr error
 	ss.rangePeers(func(peerInfo *PeerInfo) bool {
 		if protocolVersions.Contains(peerInfo.EthProtocol()) {
-			ss.writePeer("[sentry] SendMessageToAll", peerInfo, req.Id, msgcode, req.Data, 0)
+			ss.writePeer("[sentry] SendMessageToAll", peerInfo, msgcode, req.Data, 0)
 			reply.Peers = append(reply.Peers, gointerfaces.ConvertHashToH512(peerInfo.ID()))
 		}
 		return true
@@ -1391,21 +1330,10 @@ func (ss *GrpcServer) Peers(_ context.Context, _ *emptypb.Empty) (*sentryproto.P
 		return nil, errors.New("p2p server was not started")
 	}
 
-	// Report only peers this sentry actually owns for eth — i.e. the ones
-	// whose negotiated eth version matches this GrpcServer's own version.
-	// With the shared PeerStore (used in shared-Server mode), every sentry
-	// can see every PeerInfo; filtering here is what keeps node/eth
-	// Ethereum.Peers aggregation from N-fold-duplicating the result and
-	// what lets the multi-sentry router map each peer to the correct
-	// sentry's gRPC client. protocol==0 is also dropped for in-flight
-	// handshake entries.
+	// A shared store contains peers from every negotiated ETH version.
 	var reply sentryproto.PeersReply
 	ss.rangePeers(func(peerInfo *PeerInfo) bool {
-		// Read once via the locked accessor — pi.protocol is written under
-		// pi.lock by SetEthProtocol, so a bare read here would race with
-		// the handshake goroutine.
-		pv := peerInfo.EthProtocol()
-		if pv == 0 || pv != ss.ethVersion {
+		if peerInfo.EthProtocol() != ss.ethVersion {
 			return true
 		}
 		peer := peerInfo.peer.Info()
@@ -1437,7 +1365,7 @@ func (ss *GrpcServer) SimplePeerCount() map[uint]int {
 		// visible to all sentries). Snapshot via the locked accessor and
 		// use the local for both filter and increment.
 		pv := peerInfo.EthProtocol()
-		if pv == 0 || pv != ss.ethVersion {
+		if pv != ss.ethVersion {
 			return true
 		}
 		counts[pv]++
@@ -1630,48 +1558,102 @@ func (ss *GrpcServer) Close() {
 	}
 }
 
-func (ss *GrpcServer) sendNewPeerToClients(peerID *typesproto.H512) {
-	if err := ss.peersStreams.Broadcast(&sentryproto.PeerEvent{PeerId: peerID, EventId: sentryproto.PeerEvent_Connect}); err != nil {
-		ss.logger.Warn("Sending new peer notice to core P2P failed", "err", err)
-	}
+var (
+	peerEventOverflows   = metrics.GetOrCreateCounter("p2p_sentry_peer_event_overflows_total")
+	errPeerEventOverflow = status.Error(codes.ResourceExhausted, "sentry peer event queue overflow")
+)
+
+type peerSubscription struct {
+	events chan *sentryproto.PeerEvent
+	cancel context.CancelCauseFunc
 }
 
-func (ss *GrpcServer) sendGonePeerToClients(peerID *typesproto.H512) {
-	if err := ss.peersStreams.Broadcast(&sentryproto.PeerEvent{PeerId: peerID, EventId: sentryproto.PeerEvent_Disconnect}); err != nil {
-		ss.logger.Warn("Sending gone peer notice to core P2P failed", "err", err)
+// notify runs under store.mu with the membership change. Only enqueue here.
+// Each subscription has one transport writer.
+func (store *PeerStore) notify(pi *PeerInfo, kind sentryproto.PeerEvent_PeerEventId) {
+	version := pi.EthProtocol()
+	if len(store.subscribers) == 0 {
+		return
 	}
-}
-
-func (ss *GrpcServer) PeerEvents(req *sentryproto.PeerEventsRequest, server sentryproto.Sentry_PeerEventsServer) error {
-	clean := ss.peersStreams.Add(server)
-	defer clean()
-	// replay currently connected peers
-	eg, ctx := errgroup.WithContext(server.Context())
-	ss.rangePeers(func(peerInfo *PeerInfo) bool {
-		if pv := peerInfo.EthProtocol(); pv == 0 || pv != ss.ethVersion {
-			return true
+	event := &sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(pi.ID()), EventId: kind}
+	for stream, v := range store.subscribers {
+		if v != version {
+			continue
 		}
-		eg.Go(func() error {
-			return server.Send(&sentryproto.PeerEvent{
-				PeerId:  gointerfaces.ConvertHashToH512(peerInfo.ID()),
-				EventId: sentryproto.PeerEvent_Connect,
-			})
-		})
+		select {
+		case stream.events <- event:
+		default:
+			delete(store.subscribers, stream)
+			stream.cancel(errPeerEventOverflow)
+			peerEventOverflows.Inc()
+		}
+	}
+}
+
+func (ss *GrpcServer) PeerEvents(_ *sentryproto.PeerEventsRequest, server sentryproto.Sentry_PeerEventsServer) error {
+	ctx, cancel := context.WithCancelCause(server.Context())
+	defer cancel(nil)
+	stop := context.AfterFunc(ss.ctx, func() { cancel(nil) })
+	defer stop()
+	updates := &peerSubscription{
+		events: make(chan *sentryproto.PeerEvent, libsentry.MessagesQueueSize/2),
+		cancel: cancel,
+	}
+	store := ss.peers.Load()
+
+	// Snapshot and subscribe under one lock so every transition is either
+	// reflected in the snapshot or queued behind it.
+	store.mu.Lock()
+	var replay [][64]byte
+	for _, pi := range store.peers {
+		if pi.EthProtocol() == ss.ethVersion {
+			replay = append(replay, pi.ID())
+		}
+	}
+	store.subscribers[updates] = ss.ethVersion
+	store.mu.Unlock()
+	defer func() {
+		store.mu.Lock()
+		delete(store.subscribers, updates)
+		store.mu.Unlock()
+	}()
+
+	// Send can block on flow control until the RPC returns and the
+	// transport closes the stream. Keep a single writer per subscription.
+	done := make(chan error, 1)
+	go func() { done <- updates.send(ctx, server, replay) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+	}
+	if errors.Is(context.Cause(ctx), errPeerEventOverflow) {
+		return errPeerEventOverflow
+	}
+	return err
+}
+
+func (sub *peerSubscription) send(ctx context.Context, server sentryproto.Sentry_PeerEventsServer, replay [][64]byte) error {
+	for _, id := range replay {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := server.Send(&sentryproto.PeerEvent{PeerId: gointerfaces.ConvertHashToH512(id), EventId: sentryproto.PeerEvent_Connect}); err != nil {
+			return err
+		}
+	}
+	for {
 		select {
 		case <-ctx.Done():
-			return false
-		default:
-			return true
+			return nil
+		case event := <-sub.events:
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err := server.Send(event); err != nil {
+				return err
+			}
 		}
-	})
-	if err := eg.Wait(); err != nil {
-		return err
-	}
-	select {
-	case <-ss.ctx.Done():
-		return nil
-	case <-server.Context().Done():
-		return nil
 	}
 }
 
@@ -1764,73 +1746,4 @@ func (ss *GrpcServer) NodeInfo(_ context.Context, _ *emptypb.Empty) (*typesproto
 
 	ret.Protocols = protos
 	return ret, nil
-}
-
-// PeersStreams - it's safe to use this class as non-pointer
-type PeersStreams struct {
-	mu      sync.RWMutex
-	id      uint
-	streams map[uint]sentryproto.Sentry_PeerEventsServer
-}
-
-func NewPeersStreams() *PeersStreams {
-	return &PeersStreams{}
-}
-
-func (s *PeersStreams) Add(stream sentryproto.Sentry_PeerEventsServer) (remove func()) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.streams == nil {
-		s.streams = make(map[uint]sentryproto.Sentry_PeerEventsServer)
-	}
-	s.id++
-	id := s.id
-	s.streams[id] = stream
-	return func() { s.remove(id) }
-}
-
-func (s *PeersStreams) doBroadcast(reply *sentryproto.PeerEvent) (ids []uint, errs []error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for id, stream := range s.streams {
-		err := stream.Send(reply)
-		if err != nil {
-			select {
-			case <-stream.Context().Done():
-				ids = append(ids, id)
-			default:
-			}
-			errs = append(errs, err)
-		}
-	}
-	return
-}
-
-func (s *PeersStreams) Broadcast(reply *sentryproto.PeerEvent) (errs []error) {
-	var ids []uint
-	ids, errs = s.doBroadcast(reply)
-	if len(ids) > 0 {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-	}
-	for _, id := range ids {
-		delete(s.streams, id)
-	}
-	return errs
-}
-
-func (s *PeersStreams) Len() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.streams)
-}
-
-func (s *PeersStreams) remove(id uint) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.streams[id]
-	if !ok { // double-unsubscribe support
-		return
-	}
-	delete(s.streams, id)
 }

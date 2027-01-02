@@ -34,14 +34,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 )
 
@@ -56,6 +60,7 @@ var (
 	mockBeaconConfig = &clparams.BeaconChainConfig{
 		SlotsPerEpoch:            32,
 		MaxWithdrawalsPerPayload: clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload,
+		SyncCommitteeSize:        clparams.MainnetBeaconConfig.SyncCommitteeSize,
 		ElectraForkEpoch:         math.MaxUint64,
 		FuluForkEpoch:            math.MaxUint64,
 		GloasForkEpoch:           math.MaxUint64,
@@ -344,6 +349,104 @@ func TestSubmitBlindedBlocks(t *testing.T) {
 	})
 }
 
+func TestSubmitBlindedBlocksPreDeneb(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			src := cltypes.NewEth1Block(version, mockBeaconConfig)
+			src.BlockNumber = 42
+			src.Extra = solid.NewExtraData()
+			src.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
+			if version == clparams.CapellaVersion {
+				src.Withdrawals = cltypes.NewExecutionPayloadWithdrawals(version, mockBeaconConfig)
+				src.Withdrawals.Append(&cltypes.Withdrawal{Amount: 7})
+			}
+			want, err := src.HashSSZ()
+			require.NoError(t, err)
+			data, err := json.Marshal(src)
+			require.NoError(t, err)
+			reply, err := json.Marshal(BlindedBlockResponse{Version: version.String(), Data: data})
+			require.NoError(t, err)
+
+			for _, submitted := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion} {
+				block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, submitted)
+				client := relayClientForTest(http.StatusOK, io.NopCloser(bytes.NewReader(reply)))
+				payload, bundle, requests, err := client.SubmitBlindedBlocks(t.Context(), block)
+				require.NoError(t, err)
+				require.NotNil(t, payload)
+				require.Equal(t, version, payload.Version())
+				got, err := payload.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+				require.Nil(t, bundle)
+				require.Nil(t, requests)
+			}
+		})
+	}
+}
+
+func TestSubmitBlindedBlocksIgnoresBellatrixWithdrawals(t *testing.T) {
+	block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.BellatrixVersion)
+	for _, withdrawals := range []string{`null`, `[{"amount":"7"}]`} {
+		t.Run(withdrawals, func(t *testing.T) {
+			reply := `{"version":"bellatrix","data":{"base_fee_per_gas":"1","withdrawals":` + withdrawals + `}}`
+			client := relayClientForTest(http.StatusOK, io.NopCloser(strings.NewReader(reply)))
+			payload, _, _, err := client.SubmitBlindedBlocks(t.Context(), block)
+			require.NoError(t, err)
+			require.NotNil(t, payload.Withdrawals)
+			require.Zero(t, payload.Withdrawals.Len())
+		})
+	}
+}
+
+func TestSubmitBlindedBlocksExecutionRequests(t *testing.T) {
+	block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.ElectraVersion)
+	submit := func(requests string) (*cltypes.ExecutionRequests, error) {
+		reply := `{"version":"electra","data":{"execution_payload":{"base_fee_per_gas":"1"},"execution_requests":` + requests + `}}`
+		client := relayClientForTest(http.StatusOK, io.NopCloser(strings.NewReader(reply)))
+		_, _, got, err := client.SubmitBlindedBlocks(t.Context(), block)
+		return got, err
+	}
+
+	requests, err := submit(`{"deposits":null,"withdrawals":null,"consolidations":null}`)
+	require.NoError(t, err)
+	require.Zero(t, requests.Deposits.Len())
+	require.Zero(t, requests.Withdrawals.Len())
+	require.Zero(t, requests.Consolidations.Len())
+
+	_, err = submit(`{"deposits":[],"withdrawals":[]}`)
+	require.ErrorContains(t, err, "electra execution requests: consolidations is missing")
+}
+
+func TestGetHeaderExecutionRequests(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	getHeader := func(requests string) (*ExecutionHeader, error) {
+		reply := `{"version":"fulu","data":{"message":{"header":{"base_fee_per_gas":"1"},"execution_requests":` + requests + `}}}`
+		client := relayClientForTest(http.StatusOK, io.NopCloser(strings.NewReader(reply)))
+		client.beaconConfig = cfg
+		return client.GetHeader(t.Context(), int64(cfg.FuluForkEpoch*cfg.SlotsPerEpoch), common.Hash{}, common.Bytes48{})
+	}
+
+	header, err := getHeader(`{"deposits":null,"withdrawals":null,"consolidations":null}`)
+	require.NoError(t, err)
+	requests := header.Data.Message.ExecutionRequests
+	require.Zero(t, requests.Deposits.Len())
+	require.Zero(t, requests.Withdrawals.Len())
+	require.Zero(t, requests.Consolidations.Len())
+
+	_, err = getHeader(`{"deposits":[],"withdrawals":[]}`)
+	require.ErrorContains(t, err, "fulu execution requests: consolidations is missing")
+}
+
+func TestSubmitBlindedBlocksRejectsUnsupportedVersion(t *testing.T) {
+	block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.BellatrixVersion)
+	for _, version := range []string{"unknown", "altair", "gloas"} {
+		reply := `{"version":"` + version + `","data":{}}`
+		client := relayClientForTest(http.StatusOK, io.NopCloser(strings.NewReader(reply)))
+		_, _, _, err := client.SubmitBlindedBlocks(t.Context(), block)
+		require.ErrorContains(t, err, version)
+	}
+}
+
 func TestRequestExecutionPayloadBid(t *testing.T) {
 	auth := validBuilderRequestAuth()
 	proposer := common.Bytes48{1}
@@ -376,11 +479,13 @@ func TestRequestExecutionPayloadBidNoContent(t *testing.T) {
 	require.Nil(t, bid)
 }
 
+func waitForRequestCancellation(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
 func TestRequestExecutionPayloadBidEnforcesTimeout(t *testing.T) {
-	client := publicBuilderTestClient(mockRoundTripper(func(req *http.Request) (*http.Response, error) {
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	}))
+	client := publicBuilderTestClient(mockRoundTripper(waitForRequestCancellation))
 	started := time.Now()
 	bid, err := client.RequestExecutionPayloadBid(context.Background(), "https://builder.example", 1, common.Hash{}, common.Hash{}, common.Bytes48{}, validBuilderRequestAuth(), 10*time.Millisecond)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -457,13 +562,52 @@ func TestSubmitBuilderPreferences(t *testing.T) {
 	require.NoError(t, client.SubmitBuilderPreferences(context.Background(), "https://builder.example", proposer, request))
 }
 
+func TestBuilderRequestsUseForkOfProposalSlot(t *testing.T) {
+	const hezeSlot = 64
+	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, GloasForkEpoch: 0, HezeForkEpoch: 2, PQForkEpoch: math.MaxUint64}
+	for _, test := range []struct {
+		slot         uint64
+		version      string
+		wrongVersion string
+	}{
+		{hezeSlot - 1, "gloas", "heze"},
+		{hezeSlot, "heze", "gloas"},
+	} {
+		auth := validBuilderRequestAuth()
+		auth.Message.Slot = test.slot
+		request := func(headerVersion, bodyVersion string) error {
+			client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, test.version, r.Header.Get("Eth-Consensus-Version"))
+				return builderTestResponse(r, http.StatusOK, `{"version":"`+bodyVersion+`","data":{"message":{"blob_kzg_commitments":[]}}}`, http.Header{"Eth-Consensus-Version": {headerVersion}}), nil
+			}))
+			client.beaconConfig = cfg
+			_, err := client.RequestExecutionPayloadBid(t.Context(), "https://builder.example", test.slot, common.Hash{}, common.Hash{}, common.Bytes48{}, auth, time.Second)
+			return err
+		}
+		require.NoError(t, request(test.version, test.version))
+		require.Error(t, request(test.wrongVersion, test.version))
+		require.Error(t, request(test.version, test.wrongVersion))
+
+		client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+			require.Equal(t, test.version, r.Header.Get("Eth-Consensus-Version"))
+			return builderTestResponse(r, http.StatusAccepted, "", nil), nil
+		}))
+		client.beaconConfig = cfg
+		require.NoError(t, client.SubmitBuilderPreferences(t.Context(), "https://builder.example", common.Bytes48{}, &cltypes.BuilderPreferencesRequest{Preferences: &cltypes.BuilderPreferences{}, Auth: auth}))
+	}
+}
+
+func TestSubmitBuilderPreferencesRejectsMissingAuth(t *testing.T) {
+	for _, auth := range []*cltypes.SignedBuilderRequestAuth{nil, {}} {
+		request := &cltypes.BuilderPreferencesRequest{Preferences: &cltypes.BuilderPreferences{}, Auth: auth}
+		require.Error(t, publicBuilderTestClient(nil).SubmitBuilderPreferences(t.Context(), "https://builder.example", common.Bytes48{}, request))
+	}
+}
+
 func TestSubmitBuilderPreferencesHasBoundedTimeoutAndError(t *testing.T) {
 	request := &cltypes.BuilderPreferencesRequest{Preferences: &cltypes.BuilderPreferences{}, Auth: validBuilderRequestAuth()}
 	t.Run("timeout", func(t *testing.T) {
-		client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
-			<-r.Context().Done()
-			return nil, r.Context().Err()
-		}))
+		client := publicBuilderTestClient(mockRoundTripper(waitForRequestCancellation))
 		started := time.Now()
 		err := client.SubmitBuilderPreferences(context.Background(), "https://builder.example", common.Bytes48{}, request)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -587,6 +731,12 @@ func TestDynamicBuilderClientDoesNotRequireLegacyRelay(t *testing.T) {
 	client := NewDynamicBuilderClient(mockBeaconConfig, BuilderTargetPolicy{})
 	require.NotNil(t, client)
 	require.Nil(t, client.url)
+	require.False(t, client.RelayConfigured())
+}
+
+func TestBuilderClientReportsConfiguredRelay(t *testing.T) {
+	client := newBlockBuilderClient("https://relay.example", mockBeaconConfig, BuilderTargetPolicy{}, false)
+	require.True(t, client.RelayConfigured())
 }
 
 func TestDynamicBuilderDialUsesValidatedAddress(t *testing.T) {
@@ -686,27 +836,29 @@ func TestDynamicBuilderDialAllFailAndCancellation(t *testing.T) {
 }
 
 func TestDynamicBuilderDialBlackholeDoesNotConsumeFallbackDeadline(t *testing.T) {
-	addresses := []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("93.184.216.35")}}
-	client := NewDynamicBuilderClient(mockBeaconConfig, BuilderTargetPolicy{})
-	client.lookupIP = func(context.Context, string) ([]net.IPAddr, error) { return addresses, nil }
-	client.transport = newPinnedBuilderTransport(func(ctx context.Context, _, address string) (net.Conn, error) {
-		if address == "93.184.216.34:18550" {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}
-		clientConn, serverConn := net.Pipe()
-		go func() {
-			defer serverConn.Close()
-			request, err := http.ReadRequest(bufio.NewReader(serverConn))
-			if err == nil {
-				request.Body.Close()
-				_, _ = serverConn.Write([]byte("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	synctest.Test(t, func(t *testing.T) {
+		addresses := []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("93.184.216.35")}}
+		client := NewDynamicBuilderClient(mockBeaconConfig, BuilderTargetPolicy{})
+		client.lookupIP = func(context.Context, string) ([]net.IPAddr, error) { return addresses, nil }
+		client.transport = newPinnedBuilderTransport(func(ctx context.Context, _, address string) (net.Conn, error) {
+			if address == "93.184.216.34:18550" {
+				<-ctx.Done()
+				return nil, ctx.Err()
 			}
-		}()
-		return clientConn, nil
+			clientConn, serverConn := net.Pipe()
+			go func() {
+				defer serverConn.Close()
+				request, err := http.ReadRequest(bufio.NewReader(serverConn))
+				if err == nil {
+					request.Body.Close()
+					_, _ = serverConn.Write([]byte("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+				}
+			}()
+			return clientConn, nil
+		})
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+		require.NoError(t, client.SubmitSignedBeaconBlock(t.Context(), "http://builder.example:18550", block))
 	})
-	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
-	require.NoError(t, client.SubmitSignedBeaconBlock(t.Context(), "http://builder.example:18550", block))
 }
 
 func TestPrivateBuilderTargetsRequireExplicitPolicy(t *testing.T) {
@@ -890,6 +1042,23 @@ func TestSubmitSignedBeaconBlockPublicDoesNotReuseTrustedPrivateKeepalive(t *tes
 	}
 }
 
+func TestGetHeaderHasProposalDelayTolerance(t *testing.T) {
+	start := time.Now()
+	client := &builderClient{
+		httpClient: &http.Client{Transport: mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+			deadline, ok := r.Context().Deadline()
+			require.True(t, ok)
+			require.WithinRange(t, deadline, start.Add(builderHeaderTimeout), time.Now().Add(builderHeaderTimeout))
+			return nil, errors.New("relay unavailable")
+		})},
+		url:          mockUrl,
+		beaconConfig: mockBeaconConfig,
+	}
+
+	_, err := client.GetHeader(context.Background(), 123, common.Hash{}, common.Bytes48{})
+	require.Error(t, err)
+}
+
 func TestSubmitSignedBeaconBlockHasHotPathDeadline(t *testing.T) {
 	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
 	client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
@@ -900,6 +1069,20 @@ func TestSubmitSignedBeaconBlockHasHotPathDeadline(t *testing.T) {
 	}))
 
 	require.Error(t, client.SubmitSignedBeaconBlock(context.Background(), "https://builder.example", block))
+}
+
+func TestSubmitSignedBeaconBlockKeepsEarlierDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+		client := publicBuilderTestClient(mockRoundTripper(waitForRequestCancellation))
+		ctx, cancel := context.WithTimeout(t.Context(), builderBeaconBlockTimeout/2)
+		defer cancel()
+
+		start := time.Now()
+		err := client.SubmitSignedBeaconBlock(ctx, "https://builder.example", block)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, builderBeaconBlockTimeout/2, time.Since(start))
+	})
 }
 
 func validBuilderRequestAuth() *cltypes.SignedBuilderRequestAuth {
@@ -915,7 +1098,7 @@ func publicBuilderTestClient(transport http.RoundTripper) *builderClient {
 		lookupIP: func(context.Context, string) ([]net.IPAddr, error) {
 			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
 		},
-		beaconConfig: mockBeaconConfig,
+		beaconConfig: &clparams.BeaconChainConfig{SlotsPerEpoch: 32, HezeForkEpoch: math.MaxUint64},
 	}
 }
 
@@ -990,4 +1173,106 @@ func newBytes96FromString(s string) common.Bytes96 {
 	var b common.Bytes96
 	copy(b[:], bytes)
 	return b
+}
+
+// spaceBody is a response body of n JSON whitespace bytes that counts how many bytes were read.
+type spaceBody struct{ left, read int }
+
+func (b *spaceBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.left)
+	for i := range n {
+		p[i] = ' '
+	}
+	b.left -= n
+	b.read += n
+	return n, nil
+}
+
+func (b *spaceBody) Close() error { return nil }
+
+func relayClientForTest(status int, body io.ReadCloser) *builderClient {
+	return &builderClient{
+		httpClient: &http.Client{Transport: mockRoundTripper(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: body, Request: req}, nil
+		})},
+		url:          mockUrl,
+		beaconConfig: mockBeaconConfig,
+	}
+}
+
+func TestRelayResponsesAreReadWithALimit(t *testing.T) {
+	t.Run("success body", func(t *testing.T) {
+		body := &spaceBody{left: maxBuilderResponseBodySize + 1<<20}
+		err := relayClientForTest(http.StatusOK, body).GetStatus(t.Context())
+		require.ErrorContains(t, err, "exceeds")
+		require.LessOrEqual(t, body.read, maxBuilderResponseBodySize+1)
+	})
+	t.Run("error body", func(t *testing.T) {
+		body := &spaceBody{left: 1 << 20}
+		err := relayClientForTest(http.StatusInternalServerError, body).GetStatus(t.Context())
+		require.ErrorContains(t, err, "status code: 500")
+		require.LessOrEqual(t, body.read, maxBuilderErrorBodySize)
+	})
+}
+
+// A builder bid can carry thousands of execution requests, so a header response may exceed the limit of the small
+// relay calls.
+func TestGetHeaderAcceptsAResponseAboveTheSmallCallLimit(t *testing.T) {
+	body := io.NopCloser(io.MultiReader(bytes.NewReader(mockHeaderBytes), &spaceBody{left: 2 * maxBuilderResponseBodySize}))
+	header, err := relayClientForTest(http.StatusOK, body).GetHeader(t.Context(), 123, common.HexToHash("0x1234567"),
+		newBytes48FromString("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"))
+	require.NoError(t, err)
+	require.NotNil(t, header)
+}
+
+func TestRelayDecodeErrorIsBounded(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Root().GetHandler()
+	log.Root().SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	t.Cleanup(func() { log.Root().SetHandler(previous) })
+
+	field := strings.Repeat("x", 1<<20)
+	body := io.NopCloser(strings.NewReader(`{"version":"deneb","data":{"message":{"header":{"gas_limit":"` + field + `"}}}}`))
+	_, err := relayClientForTest(http.StatusOK, body).GetHeader(t.Context(), 123, common.HexToHash("0x1234567"),
+		newBytes48FromString("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"))
+	require.Error(t, err)
+	require.LessOrEqual(t, len(err.Error()), maxBuilderErrorBodySize)
+	require.NotContains(t, logs.String(), strings.Repeat("x", maxBuilderErrorBodySize))
+}
+
+func TestSubmitBlindedBlocksPayloadDecodeErrorIsBounded(t *testing.T) {
+	block := cltypes.NewSignedBlindedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+	require.NoError(t, json.Unmarshal(mockBlindedBlockBytes, block))
+	field := strings.Repeat("x", 1<<20)
+	for _, version := range []string{"bellatrix", "capella", "deneb", "electra", "fulu"} {
+		t.Run(version, func(t *testing.T) {
+			data := `{"gas_limit":"` + field + `"}`
+			if version != "bellatrix" && version != "capella" {
+				data = `{"execution_payload":` + data + `}`
+			}
+			body := io.NopCloser(strings.NewReader(`{"version":"` + version + `","data":` + data + `}`))
+			_, _, _, err := relayClientForTest(http.StatusOK, body).SubmitBlindedBlocks(t.Context(), block)
+			require.Error(t, err)
+			require.LessOrEqual(t, len(err.Error()), maxBuilderErrorBodySize)
+		})
+	}
+}
+
+func TestRequestExecutionPayloadBidDecodeErrorIsBounded(t *testing.T) {
+	client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return builderTestResponse(r, http.StatusOK, `{"version":"gloas","data":{"message":{"blob_kzg_commitments":[],"gas_limit":"`+strings.Repeat("x", 64<<10)+`"}}}`, http.Header{"Eth-Consensus-Version": {"gloas"}}), nil
+	}))
+	_, err := client.RequestExecutionPayloadBid(t.Context(), "https://builder.example", 12, common.Hash{2}, common.Hash{3}, common.Bytes48{1}, validBuilderRequestAuth(), 750*time.Millisecond)
+	require.Error(t, err)
+	require.LessOrEqual(t, len(err.Error()), maxBuilderErrorBodySize+len("decode execution payload bid: "))
+}
+
+func TestBoundedDecodeErrorDoesNotKeepTheFullMessage(t *testing.T) {
+	err := errors.New(strings.Repeat("x", 1<<20))
+	msg := boundedDecodeError(err).Error()
+	require.Len(t, msg, maxBuilderErrorBodySize)
+	require.NotSame(t, unsafe.StringData(err.Error()), unsafe.StringData(msg))
 }

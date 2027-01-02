@@ -182,8 +182,8 @@ func IsValidQuantity(input string) error {
 	if len(input) > 64 {
 		return ErrTooBigHexString
 	}
-	for _, b := range input {
-		if decodeNibble(byte(b)) == badNibble {
+	for i := range len(input) {
+		if decodeNibble(input[i]) == badNibble {
 			return ErrHexStringInvalid
 		}
 	}

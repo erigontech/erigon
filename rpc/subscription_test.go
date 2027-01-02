@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -30,6 +31,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -82,7 +85,7 @@ func TestSubscriptions(t *testing.T) {
 			t.Fatalf("unable to register test service %v", err)
 		}
 	}
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 
 	// wait for message and write them to the given channels
@@ -146,7 +149,7 @@ func TestBatchSubscriptionsAllNotify(t *testing.T) {
 		t.Fatal(err)
 	}
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 
 	const subs = 16
@@ -184,7 +187,7 @@ func TestServerUnsubscribe(t *testing.T) {
 	if err := server.RegisterName("nftest2", service); err != nil {
 		t.Fatal(err)
 	}
-	go server.ServeCodec(NewCodec(p1), 0)
+	go server.ServeCodec(NewCodec(p1))
 
 	// Subscribe.
 	if err := p2.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
@@ -445,7 +448,7 @@ const subscribeRequest = `{"jsonrpc":"2.0","id":1,"method":"nftest_subscribe","p
 func serverCall(t *testing.T, server *Server) func(request string) *jsonrpcMessage {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	t.Cleanup(server.Stop)
 	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
@@ -516,7 +519,7 @@ func TestSubscriptionLimitAppliesWithinBatch(t *testing.T) {
 	server := newTestServer(log.New())
 	server.SetSubscriptionLimit(limit)
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
@@ -554,7 +557,7 @@ func TestSubscriptionLimitCountsPendingSubscribe(t *testing.T) {
 		t.Fatal(err)
 	}
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 	unblock := sync.OnceFunc(func() { close(service.unblockHangSubscription) })
 	defer unblock()
@@ -608,7 +611,7 @@ func TestSubscriptionLimitFreesSlotOfFailedSubscribeWithinBatch(t *testing.T) {
 	server := newTestServer(log.New())
 	server.SetSubscriptionLimit(1)
 	clientConn, serverConn := net.Pipe()
-	go server.ServeCodec(NewCodec(serverConn), 0)
+	go server.ServeCodec(NewCodec(serverConn))
 	defer server.Stop()
 	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
@@ -632,4 +635,22 @@ func TestSubscriptionLimitFreesSlotOfFailedSubscribeWithinBatch(t *testing.T) {
 	if answers[1].Error != nil {
 		t.Fatalf("subscription after a failed one in the same batch rejected: %v", answers[1].Error)
 	}
+}
+
+type failingWriter struct {
+	discardWriter
+	err error
+}
+
+func (w failingWriter) WriteJSON(context.Context, any) error { return w.err }
+
+func TestFailedActivateStopsBuffering(t *testing.T) {
+	t.Parallel()
+	want := errors.New("write timeout")
+	n := &RemoteNotifier{h: &handler{conn: failingWriter{err: want}}, prefix: notificationPrefix("eth", "0x9a"), sub: &Subscription{ID: "0x9a"}}
+
+	require.NoError(t, n.Notify("0x9a", "before activation"))
+	require.ErrorIs(t, n.activate(), want)
+	require.ErrorIs(t, n.Notify("0x9a", "after the failed flush"), want)
+	require.Empty(t, n.buffer)
 }

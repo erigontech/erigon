@@ -19,7 +19,6 @@ package test
 import (
 	"bytes"
 	"cmp"
-	"encoding/binary"
 	randOld "math/rand"
 	"math/rand/v2"
 	"slices"
@@ -71,88 +70,6 @@ func newSharedDomainsBench(b *testing.B, db kv.TemporalRoDB, tx kv.TemporalTx) *
 
 func composite(k, k2 []byte) []byte {
 	return append(bytes.Clone(k), k2...)
-}
-
-func Benchmark_SharedDomains_GetLatest(t *testing.B) {
-	stepSize := uint64(100)
-	db, agg := testDbAndAggregatorBench(t, stepSize)
-
-	ctx := t.Context()
-	rwTx, err := db.BeginTemporalRw(ctx)
-	require.NoError(t, err)
-	defer rwTx.Rollback()
-
-	domains := newSharedDomainsBench(t, db, rwTx)
-	defer domains.Close()
-	maxTx := stepSize * 258
-
-	rnd := newRnd(4500)
-
-	keys := make([][]byte, 8)
-	for i := range keys {
-		keys[i] = make([]byte, length.Addr)
-		_, _ = rnd.Read(keys[i])
-	}
-
-	var txNum, blockNum uint64
-	for i := range maxTx {
-		txNum = i
-		v := make([]byte, 8)
-		binary.BigEndian.PutUint64(v, i)
-		for j := range keys {
-			err := domains.DomainPut(kv.AccountsDomain, rwTx, keys[j], v, txNum, nil)
-			require.NoError(t, err)
-		}
-
-		if i%stepSize == 0 {
-			_, err := domains.ComputeCommitment(ctx, rwTx, true, blockNum, txNum, "", nil)
-			require.NoError(t, err)
-			err = domains.Flush(ctx, rwTx)
-			require.NoError(t, err)
-			if i/stepSize > 3 {
-				err = agg.BuildFiles(db, i-(2*stepSize), unboundedFinalityCtx)
-				require.NoError(t, err)
-			}
-		}
-	}
-	_, err = domains.ComputeCommitment(ctx, rwTx, true, blockNum, txNum, "", nil)
-	require.NoError(t, err)
-	err = domains.Flush(ctx, rwTx)
-	require.NoError(t, err)
-	err = rwTx.Commit()
-	require.NoError(t, err)
-
-	rwTx, err = db.BeginTemporalRw(ctx)
-	require.NoError(t, err)
-	defer rwTx.Rollback()
-
-	latest := make([]byte, 8)
-	binary.BigEndian.PutUint64(latest, maxTx-1)
-
-	t.Run("GetLatest", func(b *testing.B) {
-		t.ReportAllocs()
-		for ik := 0; ik < t.N; ik++ {
-			for i := range keys {
-				v, _, err := rwTx.GetLatest(kv.AccountsDomain, keys[i], kv.GetLatestOptions{})
-				require.Equalf(t, latest, v, "unexpected %d, wanted %d", binary.BigEndian.Uint64(v), maxTx-1)
-				require.NoError(t, err)
-			}
-		}
-	})
-	t.Run("HistorySeek", func(b *testing.B) {
-		t.ReportAllocs()
-		for ik := 0; ik < t.N; ik++ {
-			for i := range keys {
-				ts := uint64(rnd.IntN(int(maxTx)))
-				v, ok, err := rwTx.HistorySeek(kv.AccountsDomain, keys[i], ts)
-
-				require.True(t, ok)
-				require.NotNil(t, v)
-				//require.EqualValuesf(t, latest, v, "unexpected %d, wanted %d", binary.BigEndian.Uint64(v), maxTx-1)
-				require.NoError(t, err)
-			}
-		}
-	})
 }
 
 func BenchmarkSharedDomains_ComputeCommitment(b *testing.B) {
@@ -365,7 +282,7 @@ func BenchmarkPruneSmallBatches(b *testing.B) {
 	domains.Close()
 
 	// Build snapshot files so there is data to prune
-	err = agg.BuildFiles(db, maxTx, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, maxTx, collateAll)
 	require.NoError(b, err)
 
 	b.ResetTimer()
@@ -413,6 +330,9 @@ func generateSharedDomainsUpdatesForBench(b *testing.B, domains *execctx.SharedD
 		key, existed := getKey()
 
 		r := rnd.IntN(101)
+		if (r <= 33 || r > 80) && len(key) > length.Addr {
+			key = key[:length.Addr]
+		}
 		switch {
 		case r <= 33:
 			acc := accounts3.Account{

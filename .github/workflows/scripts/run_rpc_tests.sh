@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e # Enable exit on error
+set -eo pipefail
 
 # Sanity check for mandatory parameters
 if [ -z "$1" ] || [ -z "$2" ]; then
@@ -82,43 +82,19 @@ if [ -d "$WORKSPACE/rpc-tests/.git" ]; then
 fi
 if $_rpc_tests_cached; then
   echo "Using cached rpc-tests at $RPC_VERSION"
-  # For branch references (not tags) pull the latest commits so the cache stays fresh.
-  if [ -z "$_exact_tag" ]; then
-    git -C "$WORKSPACE/rpc-tests" fetch --depth 1 origin "$RPC_VERSION" >/dev/null 2>&1 && \
-      git -C "$WORKSPACE/rpc-tests" reset --hard FETCH_HEAD >/dev/null 2>&1 || true
+  # A branch can point at an unrelated tag. Never run stale tests after a failed fetch.
+  if [ "$_current_branch" = "$RPC_VERSION" ]; then
+    git -C "$WORKSPACE/rpc-tests" fetch --quiet --depth 1 origin "refs/heads/$RPC_VERSION"
+    git -C "$WORKSPACE/rpc-tests" reset --quiet --hard FETCH_HEAD
   fi
   # Remove stale untracked test fixtures left by runs using a different branch/version,
-  # but preserve .venv/ and build/ which are the expensive parts of the cache.
-  git -C "$WORKSPACE/rpc-tests" clean -fd -e .venv -e build >/dev/null 2>&1
+  # but preserve build/ which holds the compiled rpc_int binary.
+  git -C "$WORKSPACE/rpc-tests" clean -fd -e build >/dev/null 2>&1
 else
   rm -rf "$WORKSPACE/rpc-tests" >/dev/null 2>&1
   git -c advice.detachedHead=false clone --depth 1 --branch "$RPC_VERSION" https://github.com/erigontech/rpc-tests "$WORKSPACE/rpc-tests" >/dev/null 2>&1
 fi
 cd "$WORKSPACE/rpc-tests"
-
-# Create and activate Python virtual environment, reusing existing one if already set up for this version
-VENV_MARKER=".venv/.installed-${RPC_VERSION//\//_}"
-if [ -f ".venv/bin/activate" ] && [ -f "$VENV_MARKER" ]; then
-  echo "Using cached Python virtual environment"
-  source .venv/bin/activate
-else
-  # Try to create a Python virtual environment or install packages globally if it fails
-  if python3 -m venv .venv >/dev/null 2>&1; then :
-  elif python3 -m virtualenv .venv >/dev/null 2>&1; then :
-  elif virtualenv .venv >/dev/null 2>&1; then :
-  else
-    echo "Failed to create a virtual environment, installing packages globally."
-    pip3 install -r requirements.txt 1>/dev/null
-  fi
-
-  # Activate virtual environment if it was created
-  if [ -f ".venv/bin/activate" ]; then
-    source .venv/bin/activate
-    pip3 install --upgrade pip 1>/dev/null
-    pip3 install -r requirements.txt 1>/dev/null
-    touch "$VENV_MARKER"
-  fi
-fi
 
 # Remove the local results directory if any
 cd "$WORKSPACE/rpc-tests/integration"
@@ -133,14 +109,15 @@ else
   LOG_FILE="$WORKSPACE/rpc-tests/integration/$CHAIN/results/output.log"
 fi
 
-# Run the RPC integration tests
-set +e # Disable exit on error for test run
-
-
-# Move to home dir of rpc-tests
+# A failed build can leave an older rpc_int in the cache.
 cd ..
-make rpc_int
+make rpc_int 2>&1 | tee "$LOG_FILE"
 
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  echo "test_executed=true" >> "$GITHUB_OUTPUT"
+fi
+
+set +e # Retry test failures only
 retries=0
 attempt=0
 while true; do
@@ -161,7 +138,7 @@ while true; do
 
    # rpc_int wipes the results dir at startup, so save this attempt's artifacts before retrying.
    if [ -n "$RESULT_DIR" ]; then
-        cp -r "$WORKSPACE/rpc-tests/integration/$CHAIN/results" "$RESULT_DIR/results_attempt_$attempt"
+        cp -R "$WORKSPACE/rpc-tests/integration/$CHAIN/results" "$RESULT_DIR/results_attempt_$attempt"
    fi
 done
 
@@ -169,16 +146,14 @@ set -e # Re-enable exit on error after test run
 
 # Save any results to the requested result directory if provided
 if [ -n "$RESULT_DIR" ]; then
-  # Copy the results to the requested result directory
-  cp -r "$WORKSPACE/rpc-tests/integration/$CHAIN/results/" "$RESULT_DIR"
+  results="$WORKSPACE/rpc-tests/integration/$CHAIN/results"
+  cp -R "$results" "$RESULT_DIR/"
+  # A previous run may have left a report in the destination.
+  if [ -n "${GITHUB_OUTPUT:-}" ] && [ -s "$results/test_report.json" ]; then
+    echo "report_ready=true" >> "$GITHUB_OUTPUT"
+  fi
   # Clean up the local result directory
-  rm -rf "$WORKSPACE/rpc-tests/integration/$CHAIN/results/"
-fi
-
-# Deactivate the Python virtual environment if it was created
-cd "$WORKSPACE/rpc-tests"
-if [ -f ".venv/bin/activate" ]; then
-  deactivate 2>/dev/null || :
+  rm -rf "$results"
 fi
 
 exit "$RUN_TESTS_EXIT_CODE"

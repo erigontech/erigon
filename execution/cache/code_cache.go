@@ -627,7 +627,7 @@ func (c *CodeCache) CodeSizeBytes() int64 {
 
 // PrintStatsAndReset prints cache statistics and resets counters.
 // Call this at the end of each block to see per-block performance.
-func (c *CodeCache) PrintStatsAndReset() {
+func (c *CodeCache) PrintStatsAndReset(lvl log.Lvl) {
 	addrHits := c.addrHits.Swap(0)
 	addrMisses := c.addrMisses.Swap(0)
 	codeHits := c.codeHits.Swap(0)
@@ -649,7 +649,7 @@ func (c *CodeCache) PrintStatsAndReset() {
 	addrUsagePct := float64(addrSizeB) / float64(c.addrCapacityB) * 100
 	codeUsagePct := float64(codeSizeB) / float64(max(c.codeCapacityB, 1)) * 100
 
-	log.Debug(
+	log.Log(lvl,
 		"CodeCache stats",
 		"addr_hits", addrHits,
 		"addr_misses", addrMisses,

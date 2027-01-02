@@ -50,8 +50,12 @@ func TestEmitTouched_ProducesExpectedUpdates(t *testing.T) {
 	del := commitment.Update{Flags: commitment.DeleteUpdate, CodeHash: empty.CodeHash, DeleteStorageSubtree: true}
 	storDel := commitment.Update{Flags: commitment.DeleteUpdate}
 
-	wiped := full(3, 1, accounts.EmptyCodeHash)
+	// A self-destruct that preserves balance leaves a balance-only EOA: nonce and code
+	// are wiped even though this tx also wrote the nonce at the destruct version.
+	wiped := full(3, 0, accounts.EmptyCodeHash)
 	wiped.DeleteStorageSubtree = true
+	created := full(9, 1, codeHash)
+	created.DeleteStorageSubtree = true
 
 	scenarios := []struct {
 		name   string
@@ -62,6 +66,11 @@ func TestEmitTouched_ProducesExpectedUpdates(t *testing.T) {
 			"live account full update",
 			newWS().bal(a(1), ver, *uint256.NewInt(100)).nonce(a(1), ver, 7).codeHash(a(1), ver, codeHash).build(),
 			map[string]commitment.Update{acctPlainKey(a(1)): full(100, 7, codeHash)},
+		},
+		{
+			"code-only write",
+			newWS().code(a(2), ver, accounts.NewCode([]byte{0x60, 0x00})).codeHash(a(2), ver, codeHash).build(),
+			map[string]commitment.Update{acctPlainKey(a(2)): full(0, 0, codeHash)},
 		},
 		{
 			"storage plus account",
@@ -85,9 +94,9 @@ func TestEmitTouched_ProducesExpectedUpdates(t *testing.T) {
 			map[string]commitment.Update{acctPlainKey(a(5)): wiped},
 		},
 		{
-			"created contract",
+			"created contract wipes subtree",
 			newWS().createContract(a(7), ver, true).bal(a(7), ver, *uint256.NewInt(9)).nonce(a(7), ver, 1).codeHash(a(7), ver, codeHash).build(),
-			map[string]commitment.Update{acctPlainKey(a(7)): full(9, 1, codeHash)},
+			map[string]commitment.Update{acctPlainKey(a(7)): created},
 		},
 		{
 			"zero-balance live touch (nonce keeps it alive)",
@@ -100,7 +109,7 @@ func TestEmitTouched_ProducesExpectedUpdates(t *testing.T) {
 		t.Run(sc.name, func(t *testing.T) {
 			ws := sc.ws
 			vm := state.NewVersionMap(nil)
-			vm.FlushVersionedWrites(ws, true)
+			vm.FlushWrites(ws, true)
 
 			got := emitTouchedUpdates(t, vm, T, nil, state.NewVersionMapWriteView(ws, vm, txIdx))
 			require.Equal(t, sc.expect, got)
@@ -135,7 +144,7 @@ func TestEmitTouched_CrossBlockStorageResolvesFromBase(t *testing.T) {
 
 	t.Run("non-zero base value writes the slot", func(t *testing.T) {
 		vm := state.NewVersionMap(nil)
-		vm.FlushVersionedWrites(flushed, true)
+		vm.FlushWrites(flushed, true)
 		base := newMapStateReader()
 		base.accounts[addr] = &acc
 		base.storage[addr] = map[accounts.StorageKey]uint256.Int{slot: *uint256.NewInt(42)}
@@ -145,7 +154,7 @@ func TestEmitTouched_CrossBlockStorageResolvesFromBase(t *testing.T) {
 
 	t.Run("absent base value deletes the slot", func(t *testing.T) {
 		vm := state.NewVersionMap(nil)
-		vm.FlushVersionedWrites(flushed, true)
+		vm.FlushWrites(flushed, true)
 		base := newMapStateReader()
 		base.accounts[addr] = &acc
 		got := emitTouchedUpdates(t, vm, T, base, state.NewVersionMapWriteView(recorded, vm, txIdx))
@@ -164,18 +173,22 @@ func TestEmitTouched_BatchKeepsEarlierBlockDestruct(t *testing.T) {
 	const T = txIdx + 1
 	ver := state.Version{TxIndex: txIdx}
 	addr := accounts.InternAddress([20]byte{0xd5})
-	av := addr.Value()
+	slot := accounts.InternKey([32]byte{0x7})
 
-	wsA := newWS().selfDestruct(addr, ver, true).bal(addr, ver, uint256.Int{}).build()
+	wsA := newWS().stor(addr, slot, ver, *uint256.NewInt(42)).selfDestruct(addr, ver, true).bal(addr, ver, uint256.Int{}).build()
 	vmA := state.NewVersionMap(nil)
-	vmA.FlushVersionedWrites(wsA, true)
+	vmA.FlushWrites(wsA, true)
 
 	wsB := newWS().bal(addr, ver, *uint256.NewInt(7)).build()
 	vmB := state.NewVersionMap(nil)
-	vmB.FlushVersionedWrites(wsB, true)
+	vmB.FlushWrites(wsB, true)
 
-	got := emitTouchedUpdates(t, vmB, T, newMapStateReader(),
-		state.NewVersionMapWriteView(wsA, vmA, txIdx), state.NewVersionMapWriteView(wsB, vmB, txIdx))[string(av[:])]
+	base := newMapStateReader()
+	base.storage[addr] = map[accounts.StorageKey]uint256.Int{slot: *uint256.NewInt(17)}
+	updates := emitTouchedUpdates(t, vmB, T, vmA.View(T, base),
+		state.NewVersionMapWriteView(wsA, vmA, txIdx), state.NewVersionMapWriteView(wsB, vmB, txIdx))
+	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, updates[storPlainKey(addr, slot)])
+	got := updates[acctPlainKey(addr)]
 	require.Equal(t, *uint256.NewInt(7), got.Balance)
 	require.True(t, got.DeleteStorageSubtree, "a destruct in an earlier batch block must reset the storage subtree")
 }
@@ -215,7 +228,7 @@ func TestEmitTouched_ZeroCodeHashFoldsAsEmpty(t *testing.T) {
 
 	ws := newWS().bal(addr, ver, *uint256.NewInt(5)).addr(addr, ver, &accounts.Account{Balance: *uint256.NewInt(5)}).build()
 	vm := state.NewVersionMap(nil)
-	vm.FlushVersionedWrites(ws, true)
+	vm.FlushWrites(ws, true)
 
 	got := emitTouchedUpdates(t, vm, txIdx+1, newMapStateReader(), state.NewVersionMapWriteView(ws, vm, txIdx))[string(av[:])]
 	require.Equal(t, *uint256.NewInt(5), got.Balance)
@@ -260,7 +273,7 @@ func TestEmitTouched_BaseReadErrorFailsTheFold(t *testing.T) {
 	t.Run("storage", func(t *testing.T) {
 		ws := newWS().bal(addr, ver, *uint256.NewInt(1)).stor(addr, slot, ver, *uint256.NewInt(1)).build()
 		vm := state.NewVersionMap(nil)
-		vm.FlushVersionedWrites(newWS().bal(addr, ver, *uint256.NewInt(1)).build(), true)
+		vm.FlushWrites(newWS().bal(addr, ver, *uint256.NewInt(1)).build(), true)
 		cc := &commitmentCalculator{updates: newTestUpdates()}
 		cc.accumulateTouched(ws, nil)
 		err := cc.emitTouched(vm.View(txIdx+1, &errStorageBase{mapStateReader: newMapStateReader(), err: boom}), newTestUpdates())
@@ -287,7 +300,7 @@ func TestEmitTouched_FirstTouchBaseReadErrorFailsTheFold(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0xf2})
 	ws := newWS().bal(addr, ver, *uint256.NewInt(5)).build()
 	vm := state.NewVersionMap(nil)
-	vm.FlushVersionedWrites(ws, true)
+	vm.FlushWrites(ws, true)
 	boom := errors.New("first-touch read failed")
 	failing := &failingAccountReader{mapStateReader: newMapStateReader(), err: boom}
 
@@ -316,7 +329,7 @@ func TestEmitTouched_FoldReusesFirstTouchBaseRead(t *testing.T) {
 
 	ws := newWS().bal(addr, ver, *uint256.NewInt(5)).build()
 	vm := state.NewVersionMap(nil)
-	vm.FlushVersionedWrites(ws, true)
+	vm.FlushWrites(ws, true)
 	base := &countingAccountReader{mapStateReader: newMapStateReader()}
 	base.accounts[addr] = &acc
 
@@ -334,9 +347,14 @@ func TestEmitTouched_FoldReusesFirstTouchBaseRead(t *testing.T) {
 
 	other := state.NewVersionMap(nil)
 	other.SetBaseTxNum(100)
-	other.FlushVersionedWrites(ws, true)
+	other.FlushWrites(ws, true)
 	require.NoError(t, cc.emitTouched(cc.foldView(other, 100+txIdx+1, base), newTestUpdates()))
 	require.Equal(t, readsBeforeFold+1, base.reads, "a fold over another block must read its own base")
+
+	uncached := accounts.InternAddress([20]byte{0xf3})
+	_, err := cc.foldView(vm, txIdx+1, base).ReadAccountData(uncached)
+	require.NoError(t, err)
+	require.NotContains(t, cc.baseAccounts, uncached, "the fold must not fill the block-base map")
 }
 
 // TestEmitTouched_FoldReusesFirstTouchKeyHash pins that the fold inserts each key under
@@ -351,7 +369,7 @@ func TestEmitTouched_FoldReusesFirstTouchKeyHash(t *testing.T) {
 	slot := accounts.InternKey([32]byte{0x3})
 	ws := newWS().bal(addr, ver, *uint256.NewInt(5)).nonce(addr, ver, 1).stor(addr, slot, ver, *uint256.NewInt(9)).build()
 	vm := state.NewVersionMap(nil)
-	vm.FlushVersionedWrites(ws, true)
+	vm.FlushWrites(ws, true)
 
 	hashes := 0
 	hasher := func(key []byte) []byte {
@@ -372,4 +390,82 @@ func TestEmitTouched_FoldReusesFirstTouchKeyHash(t *testing.T) {
 	for _, pk := range []string{acctPlainKey(addr), storPlainKey(addr, slot)} {
 		require.Equal(t, commitment.KeyToHexNibbleHash([]byte(pk)), got[pk], "key %x", pk)
 	}
+}
+
+func TestMemoAccountReader_ReadsEachAccountOnce(t *testing.T) {
+	t.Parallel()
+
+	present, absent := accounts.InternAddress([20]byte{1}), accounts.InternAddress([20]byte{2})
+	acc := &accounts.Account{Nonce: 7}
+	inner := &countingAccountReader{mapStateReader: newMapStateReader()}
+	inner.accounts[present] = acc
+	r := newMemoAccountReader(inner)
+	for range 3 {
+		got, err := r.ReadAccountData(present)
+		require.NoError(t, err)
+		require.Equal(t, acc, got)
+		got, err = r.ReadAccountData(absent)
+		require.NoError(t, err)
+		require.Nil(t, got)
+	}
+	require.Equal(t, 2, inner.reads)
+}
+
+func TestMemoAccountReader_DoesNotCacheAFailedRead(t *testing.T) {
+	t.Parallel()
+
+	addr := accounts.InternAddress([20]byte{3})
+	acc := &accounts.Account{Nonce: 7}
+	failing := &failingAccountReader{mapStateReader: newMapStateReader(), err: errors.New("read failed")}
+	failing.accounts[addr] = acc
+	r := newMemoAccountReader(failing)
+	_, err := r.ReadAccountData(addr)
+	require.ErrorIs(t, err, failing.err)
+	failing.err = nil
+	got, err := r.ReadAccountData(addr)
+	require.NoError(t, err)
+	require.Equal(t, acc, got)
+}
+
+func TestEmitTouched_UnionOrder(t *testing.T) {
+	a := accounts.InternAddress([20]byte{1})
+	k := accounts.InternKey([32]byte{2})
+	left := accounts.InternKey([32]byte{3})
+	right := accounts.InternKey([32]byte{4})
+	vm := state.NewVersionMap(nil)
+	v0, v1 := state.Version{TxIndex: 0}, state.Version{TxIndex: 1}
+	ws0 := newWS().createContract(a, v0, true).bal(a, v0, uint256.Int{5}).
+		stor(a, k, v0, uint256.Int{1}).stor(a, left, v0, uint256.Int{2}).build()
+	ws1 := newWS().bal(a, v1, uint256.Int{9}).
+		stor(a, k, v1, uint256.Int{7}).stor(a, right, v1, uint256.Int{3}).build()
+	vm.FlushWrites(ws0, true)
+	vm.FlushWrites(ws1, true)
+	first := state.NewVersionMapWriteView(ws0, vm, 0)
+	second := state.NewVersionMapWriteView(ws1, vm, 1)
+	want := emitAndCheckFeed(t, vm, 2, first, second)
+	require.Len(t, want, 4)
+	require.Equal(t, uint256.Int{9}, want[acctPlainKey(a)].Balance)
+	require.True(t, want[acctPlainKey(a)].DeleteStorageSubtree)
+	require.Equal(t, storVal(7), want[storPlainKey(a, k)])
+	require.Equal(t, storVal(2), want[storPlainKey(a, left)])
+	require.Equal(t, storVal(3), want[storPlainKey(a, right)])
+	require.Equal(t, want, emitAndCheckFeed(t, vm, 2, second, first))
+	require.Equal(t, want, emitAndCheckFeed(t, vm, 2, second, first, second, first))
+
+	vm.DropWrite(a, state.BalancePath, accounts.NilKey, state.Version{TxIndex: 1, Incarnation: 1})
+	after := emitAndCheckFeed(t, vm, 2, second, first)
+	require.Equal(t, uint256.Int{5}, after[acctPlainKey(a)].Balance)
+	require.Equal(t, storVal(7), after[storPlainKey(a, k)])
+
+	v2 := state.Version{TxIndex: 2}
+	reset := newWS().createContract(a, v2, true).stor(a, k, v2, uint256.Int{11}).build()
+	vm.FlushWrites(reset, true)
+	third := state.NewVersionMapWriteView(reset, vm, 2)
+	require.True(t, emitAndCheckFeed(t, vm, 3, third)[acctPlainKey(a)].DeleteStorageSubtree)
+	wiped := emitAndCheckFeed(t, vm, 3, first, second, third)
+	require.True(t, wiped[acctPlainKey(a)].DeleteStorageSubtree)
+	require.Equal(t, storVal(11), wiped[storPlainKey(a, k)])
+	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, wiped[storPlainKey(a, left)])
+	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, wiped[storPlainKey(a, right)])
+	require.Equal(t, wiped, emitAndCheckFeed(t, vm, 3, third, second, first, third))
 }

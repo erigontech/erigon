@@ -49,7 +49,6 @@ func TestPlainSnappy(t *testing.T) {
 
 func TestLiteralConverters(t *testing.T) {
 	require.Equal(t, [4]byte{0x0, 0x0, 0x2, 0x58}, utils.Uint32ToBytes4(600))
-	require.Equal(t, [4]byte{10, 23, 56, 7}, utils.BytesToBytes4([]byte{10, 23, 56, 7, 8, 5}))
 	require.Equal(t, []byte{0x58, 0x2, 0x0, 0x0, 0x0, 0x0, 0x00, 0x00}, utils.Uint64ToLE(600))
 }
 
@@ -66,4 +65,48 @@ func TestDecompressSnappyWithLimit(t *testing.T) {
 	require.Zero(t, testing.AllocsPerRun(10, func() {
 		_, _ = utils.DecompressSnappyWithLimit(compressed, 1023)
 	}), "an oversized declared length must be rejected before allocating")
+}
+
+func TestIsNonStrictSupersetBitlist(t *testing.T) {
+	require.True(t, utils.IsNonStrictSupersetBitlist([]byte{0b1111}, []byte{0b1010}))
+	require.False(t, utils.IsNonStrictSupersetBitlist([]byte{0b1111}, []byte{0b0111}))
+	require.False(t, utils.IsNonStrictSupersetBitlist([]byte{0xff, 0x01}, []byte{0xff}))
+}
+
+func TestAppendSnappyDecodedWithLimit(t *testing.T) {
+	payload := []byte("payload")
+	compressed := utils.CompressSnappy(payload)
+	want := append([]byte{1, 2}, payload...)
+
+	got, err := utils.AppendSnappyDecodedWithLimit([]byte{1, 2}, compressed, 100)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, len(want), cap(got))
+
+	roomy := append(make([]byte, 0, 64), 1, 2)
+	got, err = utils.AppendSnappyDecodedWithLimit(roomy, compressed, 100)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Same(t, &roomy[0], &got[0])
+}
+
+func TestAppendSnappyDecodedKeepsDstAndGrownCapacityOnCorruptBody(t *testing.T) {
+	dst := []byte{1, 2}
+	corrupt := []byte{16, 0xff, 0xff} // declares 16 decoded bytes, body is not snappy
+	got, err := utils.AppendSnappyDecodedWithLimit(dst, corrupt, 100)
+	require.Error(t, err)
+	require.Equal(t, dst, got)
+	require.GreaterOrEqual(t, cap(got), len(dst)+16)
+}
+
+func TestDecompressSnappyOfAnEmptyPayloadIsNonNil(t *testing.T) {
+	empty := utils.CompressSnappy(nil)
+	got, err := utils.DecompressSnappyWithLimit(empty, 0)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Empty(t, got)
+	got, err = utils.DecompressSnappy(empty, true)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Empty(t, got)
 }

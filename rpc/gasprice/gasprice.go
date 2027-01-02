@@ -21,6 +21,7 @@ package gasprice
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync/atomic"
 
@@ -30,7 +31,9 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
 )
@@ -197,8 +200,8 @@ func (oracle *Oracle) SuggestTipCapAtHead(ctx context.Context) (*uint256.Int, ui
 	sparseCount := 0
 	for _, prices := range phase1 {
 		added := len(prices)
-		// Empty block (or all transactions from coinbase): fall back to the
-		// last known price so the percentile estimate stays stable.
+		// If the block has no eligible tips, use the last known tip to keep
+		// the percentile estimate stable.
 		if added == 0 && latestPrice != nil {
 			txPrices = append(txPrices, new(uint256.Int).Set(latestPrice))
 			added = 1
@@ -306,15 +309,9 @@ func (oracle *Oracle) fetchBlockPricesParallel(ctx context.Context, head uint64,
 	return results, g.Wait()
 }
 
-// getBlockPricesFromBackend calculates the lowest transaction gas prices in a
-// given block using the supplied backend (which may be a Fork'd per-goroutine
-// backend). Empty blocks or blocks where all transactions come from the coinbase
-// contribute nothing to out; the caller applies its own fallback.
-//
-// Effective tips are pre-computed once per transaction to avoid repeated
-// allocations that occurred when a heap's Less method called GetEffectiveGasTip
-// on every comparison (O(n log n) allocations). Now we allocate exactly once
-// per transaction (O(n)) and sort with slices.SortFunc (pdqsort).
+// getBlockPricesFromBackend samples the lowest effective proposer tips per gas,
+// excluding transactions from the coinbase. A frame's tip depends on gas used,
+// so the sample skips frames whose receipt gas usage is unavailable.
 func (oracle *Oracle) getBlockPricesFromBackend(ctx context.Context, backend OracleBackend, blockNum uint64, limit int,
 	ignoreUnder *uint256.Int, out *[]*uint256.Int,
 ) error {
@@ -330,39 +327,67 @@ func (oracle *Oracle) getBlockPricesFromBackend(ctx context.Context, backend Ora
 	baseFee := block.BaseFee()
 	coinbase := block.Coinbase()
 
-	// Pre-compute effective tip for every transaction exactly once.
-	type txWithTip struct {
-		tx  types.Transaction
-		tip uint256.Int
+	tips := make([]uint256.Int, 0, limit)
+	consider := func(tx types.Transaction, tip uint256.Int) {
+		if ignoreUnder != nil && tip.Lt(ignoreUnder) {
+			return
+		}
+		if len(tips) == limit && !tip.Lt(&tips[limit-1]) {
+			return
+		}
+		sender, _ := tx.GetSender()
+		if sender.Value() == coinbase {
+			return
+		}
+		if len(tips) < limit {
+			tips = tips[:len(tips)+1]
+		}
+		i := len(tips) - 1
+		for i > 0 && tip.Lt(&tips[i-1]) {
+			tips[i] = tips[i-1]
+			i--
+		}
+		tips[i] = tip
 	}
-	items := make([]txWithTip, len(block.Transactions()))
+
+	var receipts types.Receipts
+	var blobBaseFee *uint256.Int
+	receiptsLoaded := false
 	for i, tx := range block.Transactions() {
-		items[i] = txWithTip{tx: tx, tip: tx.GetEffectiveGasTip(baseFee)}
+		if tx.Type() != types.FrameTxType {
+			consider(tx, tx.GetEffectiveGasTip(baseFee))
+			continue
+		}
+		if !receiptsLoaded {
+			receipts, err = backend.GetReceiptsGasUsed(ctx, block)
+			if err != nil {
+				return err
+			}
+			receiptsLoaded = true
+		}
+		if i >= len(receipts) || receipts[i] == nil {
+			continue
+		}
+		if header := block.HeaderNoCopy(); tx.GetBlobGas() != 0 && blobBaseFee == nil && header.ExcessBlobGas != nil {
+			config := backend.ChainConfig()
+			if config == nil {
+				return fmt.Errorf("chain config unavailable for block %d", blockNum)
+			}
+			fee, err := misc.GetBlobGasPrice(config, *header.ExcessBlobGas, header.Time)
+			if err != nil {
+				return err
+			}
+			blobBaseFee = &fee
+		}
+		tip, err := ethutils.ReceiptGasTip(tx, receipts[i].GasUsed, baseFee, blobBaseFee)
+		if err != nil {
+			return err
+		}
+		consider(tx, tip)
 	}
 
-	// Sort ascending by effective tip; slices.SortFunc uses pdqsort (no reflection).
-	slices.SortFunc(items, func(a, b txWithTip) int { return a.tip.Cmp(&b.tip) })
-
-	// Since items are sorted ascending, all tips below ignoreUnder form a
-	// contiguous prefix that we can skip with a single pass.
-	start := 0
-	if ignoreUnder != nil {
-		for start < len(items) && items[start].tip.Lt(ignoreUnder) {
-			start++
-		}
-	}
-
-	count := 0
-	for _, item := range items[start:] {
-		if count >= limit {
-			break
-		}
-		sender, _ := item.tx.GetSender()
-		if sender.Value() != coinbase {
-			tipCopy := new(uint256.Int).Set(&item.tip)
-			*out = append(*out, tipCopy)
-			count++
-		}
+	for i := range tips {
+		*out = append(*out, &tips[i])
 	}
 	return nil
 }

@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
@@ -81,10 +80,9 @@ func TestMultiClient_GetReceipts69(t *testing.T) {
 	}
 
 	cs := &MultiClient{
-		blockReader:                      mockBlockReader,
-		ethApiWrapper:                    mockReceiptsGenerator,
-		getReceiptsActiveGoroutineNumber: semaphore.NewWeighted(1),
-		logger:                           log.New(),
+		blockReader:   mockBlockReader,
+		ethApiWrapper: mockReceiptsGenerator,
+		logger:        log.New(),
 	}
 
 	request := eth.GetReceiptsPacket66{
@@ -106,7 +104,7 @@ func TestMultiClient_GetReceipts69(t *testing.T) {
 			Lo: &proto_types.H256{},
 		},
 	}
-	err = cs.getReceipts69(ctx, inreq, mockSentry)
+	err = cs.HandleInboundMessage(ctx, inreq, mockSentry)
 	if err != nil {
 		t.Fatalf("getReceipts69 failed: %v", err)
 	}
@@ -126,8 +124,7 @@ func TestMultiClient_GetReceipts69(t *testing.T) {
 		t.Errorf("Expected request ID %d, got %d", request.RequestId, response.RequestId)
 	}
 
-	// Decode the receipt to verify Bloom field is not populated
-	// The ReceiptsRLPPacket contains an RLP-encoded list of receipts
+	// ETH69 omits the bloom field from the wire encoding.
 	var receiptsList []*receiptRLP69
 	if err := rlp.DecodeBytes(response.ReceiptsRLPPacket[0], &receiptsList); err != nil {
 		t.Fatalf("Failed to decode receipts list: %v", err)
@@ -590,65 +587,67 @@ func (r slowBALReader) BlockWithSenders(ctx context.Context, _ kv.Getter, _ comm
 }
 
 func TestGetBlockAccessLists71_ReplayRemainsExclusiveAfterDeadline(t *testing.T) {
-	cs := newBALTestClient(t)
-	var calls atomic.Int32
-	deadlineReached := make(chan struct{})
-	release := make(chan struct{})
-	unblockReplay := sync.OnceFunc(func() { close(release) })
-	var requests sync.WaitGroup
-	defer func() {
-		unblockReplay()
-		requests.Wait()
-	}()
-	reader := slowBALReader{FullBlockReader: cs.blockReader, loadBlock: func(ctx context.Context) error {
-		if calls.Add(1) == 1 {
-			<-ctx.Done()
-			close(deadlineReached)
-			// Cancellation cannot interrupt every database operation immediately.
-			<-release
-			return ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		cs := newBALTestClient(t)
+		var calls atomic.Int32
+		deadlineReached := make(chan struct{})
+		release := make(chan struct{})
+		unblockReplay := sync.OnceFunc(func() { close(release) })
+		var requests sync.WaitGroup
+		defer func() {
+			unblockReplay()
+			requests.Wait()
+		}()
+		reader := slowBALReader{FullBlockReader: cs.blockReader, loadBlock: func(ctx context.Context) error {
+			if calls.Add(1) == 1 {
+				<-ctx.Done()
+				close(deadlineReached)
+				// Cancellation cannot interrupt every database operation immediately.
+				<-release
+				return ctx.Err()
+			}
+			return nil
+		}}
+		cs.balGenerator = bal.NewRegenerator(reader, nil, log.New())
+		var firstResponse []rlp.RawValue
+		firstDone := make(chan error, 1)
+		requests.Go(func() {
+			var err error
+			firstResponse, err = queryBALs(t.Context(), cs, eth.GetBlockAccessListsPacket{{1}, {2}})
+			firstDone <- err
+		})
+		select {
+		case <-deadlineReached:
+		case err := <-firstDone:
+			require.NoError(t, err)
+			t.Fatal("replay returned before reaching its deadline")
 		}
-		return nil
-	}}
-	cs.balGenerator = bal.NewRegenerator(reader, nil, log.New())
-	var firstResponse []rlp.RawValue
-	firstDone := make(chan error, 1)
-	requests.Go(func() {
-		var err error
-		firstResponse, err = queryBALs(t.Context(), cs, eth.GetBlockAccessListsPacket{{1}, {2}})
-		firstDone <- err
-	})
-	select {
-	case <-deadlineReached:
-	case err := <-firstDone:
-		require.NoError(t, err)
-		t.Fatal("replay returned before reaching its deadline")
-	}
-	time.Sleep(time.Second)
+		time.Sleep(time.Second)
 
-	var secondResponse []rlp.RawValue
-	secondDone := make(chan error, 1)
-	requests.Go(func() {
-		var err error
-		secondResponse, err = queryBALs(t.Context(), cs, eth.GetBlockAccessListsPacket{{1}, {2}})
-		secondDone <- err
-	})
-	select {
-	case err := <-secondDone:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("request waiting for the same block did not return after its deadline")
-	}
-	require.Equal(t, []rlp.RawValue{{0xc0}}, secondResponse)
-	require.Equal(t, []rlp.RawValue{{0xc0}}, requireBALs(t, cs, eth.GetBlockAccessListsPacket{{1}}))
-	assert.Equal(t, []rlp.RawValue{{0xc0}}, requireBALs(t, cs, eth.GetBlockAccessListsPacket{{1}, {3}}))
-	assert.Equal(t, int32(1), calls.Load(), "a refilled rate budget must not allow overlapping replay")
-	unblockReplay()
-	require.NoError(t, <-firstDone)
-	require.Equal(t, []rlp.RawValue{{0xc0}}, firstResponse)
+		var secondResponse []rlp.RawValue
+		secondDone := make(chan error, 1)
+		requests.Go(func() {
+			var err error
+			secondResponse, err = queryBALs(t.Context(), cs, eth.GetBlockAccessListsPacket{{1}, {2}})
+			secondDone <- err
+		})
+		select {
+		case err := <-secondDone:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("request waiting for the same block did not return after its deadline")
+		}
+		require.Equal(t, []rlp.RawValue{{0xc0}}, secondResponse)
+		require.Equal(t, []rlp.RawValue{{0xc0}}, requireBALs(t, cs, eth.GetBlockAccessListsPacket{{1}}))
+		assert.Equal(t, []rlp.RawValue{{0xc0}}, requireBALs(t, cs, eth.GetBlockAccessListsPacket{{1}, {3}}))
+		assert.Equal(t, int32(1), calls.Load(), "a refilled rate budget must not allow overlapping replay")
+		unblockReplay()
+		require.NoError(t, <-firstDone)
+		require.Equal(t, []rlp.RawValue{{0xc0}}, firstResponse)
 
-	require.Equal(t, []rlp.RawValue{{0x80}}, requireBALs(t, cs, eth.GetBlockAccessListsPacket{{3}}))
-	require.Equal(t, int32(2), calls.Load(), "the replay slot must be released when work actually finishes")
+		require.Equal(t, []rlp.RawValue{{0x80}}, requireBALs(t, cs, eth.GetBlockAccessListsPacket{{3}}))
+		require.Equal(t, int32(2), calls.Load(), "the replay slot must be released when work actually finishes")
+	})
 }
 
 func TestUploadStreams_SeparateBALReplay(t *testing.T) {

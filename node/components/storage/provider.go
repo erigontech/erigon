@@ -136,9 +136,6 @@ func (p *Provider) Initialize(deps Deps) error {
 		func(frozenFileNames []string) {
 			p.logger.Debug("files changed...sending notification")
 			notifications.OnNewSnapshot()
-			if config.Downloader != nil && config.Downloader.ChainName == "" {
-				return
-			}
 			if config.Snapshot.NoDownloader || downloaderClient == nil || len(frozenFileNames) == 0 {
 				return
 			}
@@ -147,9 +144,6 @@ func (p *Provider) Initialize(deps Deps) error {
 			}
 		},
 		func(deletedFiles []string) {
-			if config.Downloader != nil && config.Downloader.ChainName == "" {
-				return
-			}
 			if config.Snapshot.NoDownloader || downloaderClient == nil || len(deletedFiles) == 0 {
 				return
 			}

@@ -21,7 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -83,14 +85,16 @@ func (s *Antiquary) loopStates(ctx context.Context) {
 			}
 			beforeFinalized = finalized
 
-			if err := s.IncrementBeaconState(ctx, finalized); err != nil {
+			if err := s.IncrementBeaconState(ctx, finalized+1); err != nil {
 				if s.currentState != nil {
 					s.logger.Warn("Could not to increment beacon state, trying again later", "err", err, "slot", s.currentState.Slot())
 				} else {
 					s.logger.Warn("Failed to increment beacon state", "err", err)
 				}
 				s.currentState = nil
-				time.Sleep(5 * time.Second)
+				if common.Sleep(ctx, 5*time.Second) != nil {
+					return
+				}
 			}
 
 		case <-ctx.Done():
@@ -121,80 +125,46 @@ func (s *Antiquary) readHistoricalProcessingProgress(ctx context.Context) (progr
 	return
 }
 
-func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.CaplinStateSnapshots, validatorsTable *state_accessors.StaticValidatorTable) (bool, error) {
-	if stateSn == nil || validatorsTable.Slot() != 0 {
-		return false, nil
+const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
+
+// seedPQRegistrations makes the lists of the state the baseline of the collector, so the first row does not repeat
+// unchanged lists. It applies to a Heze lineage state, and to a state still before Heze whose scanned slot is past the
+// fork slot: the row at the missed fork slot was written from this same state. The slot of the last row at or before
+// the scanned slot, in the table or the snapshots, becomes the previous-row slot of the first new row.
+func (s *Antiquary) seedPQRegistrations(tx kv.Tx, collector *beaconStatesCollector) error {
+	scanned := max(s.currentState.Slot(), s.stateScannedThrough)
+	if !s.currentState.Version().IsHezeLineage() && scanned/s.cfg.SlotsPerEpoch < s.cfg.HezeForkEpoch {
+		return nil
 	}
-	if err := stateSn.OpenFolder(); err != nil {
-		return false, err
+	view := s.stateSn.View()
+	defer view.Close()
+	lastRowSlot, err := lastPQRegistrationsRowSlot(state_accessors.GetValFnTxAndSnapshot(tx, view), scanned)
+	if err != nil {
+		return err
 	}
-	if stateSn.BlocksAvailable() == 0 {
-		return false, nil
-	}
-	blocksAvaiable := stateSn.BlocksAvailable()
-	stateSnRoTx := stateSn.View()
-	defer stateSnRoTx.Close()
-	log.Info("[Caplin-Archive] filling validators table", "from", 0, "to", stateSn.BlocksAvailable())
-	logTicker := time.NewTicker(10 * time.Second)
-	defer logTicker.Stop()
-	start := time.Now()
-	var lastSlot uint64
-	for slot := uint64(0); slot <= stateSn.BlocksAvailable(); slot++ {
-		select {
-		case <-logTicker.C:
-			log.Info("[Caplin-Archive] Filled validators table", "progress", fmt.Sprintf("%d/%d", slot, stateSn.BlocksAvailable()))
-		default:
-		}
-		seg, ok := stateSnRoTx.VisibleSegment(slot, kv.StateEvents)
-		if !ok {
-			return false, fmt.Errorf("segment not found for slot %d", slot)
-		}
-		buf, err := seg.Get(slot)
-		if err != nil {
-			return false, err
-		}
-		if len(buf) == 0 {
-			continue
-		}
-		event := state_accessors.NewStateEventsFromBytes(buf)
-		if err := state_accessors.ReplayEvents(
-			func(validatorIndex uint64, validator solid.Validator) error {
-				return validatorsTable.AddValidator(validator, validatorIndex, slot)
-			},
-			func(validatorIndex uint64, exitEpoch uint64) error {
-				return validatorsTable.AddExitEpoch(validatorIndex, slot, exitEpoch)
-			},
-			func(validatorIndex uint64, withdrawableEpoch uint64) error {
-				return validatorsTable.AddWithdrawableEpoch(validatorIndex, slot, withdrawableEpoch)
-			},
-			func(validatorIndex uint64, withdrawalCredentials common.Hash) error {
-				return validatorsTable.AddWithdrawalCredentials(validatorIndex, slot, withdrawalCredentials)
-			},
-			func(validatorIndex uint64, activationEpoch uint64) error {
-				return validatorsTable.AddActivationEpoch(validatorIndex, slot, activationEpoch)
-			},
-			func(validatorIndex uint64, activationEligibilityEpoch uint64) error {
-				return validatorsTable.AddActivationEligibility(validatorIndex, slot, activationEligibilityEpoch)
-			},
-			func(validatorIndex uint64, slashed bool) error {
-				return validatorsTable.AddSlashed(validatorIndex, slot, slashed)
-			},
-			event,
-		); err != nil {
-			return false, fmt.Errorf("replay validator events at slot %d: %w", slot, err)
-		}
-		lastSlot = slot
-	}
-	validatorsTable.SetSlot(lastSlot)
-	logger.Info("[Antiquary] Filled static validators table", "slots", blocksAvaiable, "elapsed", time.Since(start))
-	return true, nil
+	return collector.seedPQRegistrationsFromState(s.currentState, lastRowSlot)
 }
 
-const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
+// lastPQRegistrationsRowSlot returns the slot of the last row at or before the slot. Every dump slot from the fork
+// slot has a row, so the search stops at the dump slot.
+func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (uint64, error) {
+	for dumpSlot := slot - slot%clparams.SlotsPerDump; ; slot-- {
+		row, err := getter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot))
+		if err != nil {
+			return 0, err
+		}
+		if len(row) != 0 {
+			return slot, nil
+		}
+		if slot == dumpSlot {
+			return base_encoding.PQRegistrationsNoPreviousRow, nil
+		}
+	}
+}
 
 func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	// Check if you need to fill the static validators table
-	refilledStaticValidators, err := FillStaticValidatorsTableIfNeeded(s.logger, s.stateSn, s.validatorsTable)
+	refilledStaticValidators, err := state_accessors.FillStaticValidatorsTableIfNeeded(ctx, s.logger, s.stateSn, s.validatorsTable)
 	if err != nil {
 		return err
 	}
@@ -216,10 +186,13 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 
 	stateAntiquaryCollector := newBeaconStatesCollector(s.cfg, s.dirs.Tmp, s.logger)
-	defer stateAntiquaryCollector.close()
+	defer func() { stateAntiquaryCollector.close() }()
 
 	freshState := s.currentState == nil
 	if err := s.initializeStateAntiquaryIfNeeded(ctx, tx); err != nil {
+		return err
+	}
+	if err := s.seedPQRegistrations(tx, stateAntiquaryCollector); err != nil {
 		return err
 	}
 	if freshState {
@@ -231,12 +204,17 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 	if s.currentState.Slot() == s.genesisState.Slot() {
 		// Collect genesis state if we are at genesis
+		seededRowSlot := stateAntiquaryCollector.lastPQRowSlot
+		stateAntiquaryCollector.lastPQRowSlot = base_encoding.PQRegistrationsNoPreviousRow
 		if err := stateAntiquaryCollector.addGenesisState(s.currentState); err != nil {
 			return err
 		}
+		if seededRowSlot != base_encoding.PQRegistrationsNoPreviousRow {
+			stateAntiquaryCollector.lastPQRowSlot = seededRowSlot
+		}
 		// Mark all validators as touched because we just initizialized the whole state.
 		var addErr error
-		s.currentState.ForEachValidator(func(v solid.Validator, index, total int) bool {
+		s.currentState.ForEachValidator(func(v solid.ValidatorView, index, total int) bool {
 			changedValidators.Store(uint64(index), struct{}{})
 			if addErr = s.validatorsTable.AddValidator(v, uint64(index), 0); addErr != nil {
 				return false
@@ -256,7 +234,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	start := time.Now()
 
 	// Use this as the event slot (it will be incremented by 1 each time we process a block)
-	slot := s.currentState.Slot() + 1
+	slot := max(s.currentState.Slot(), s.stateScannedThrough) + 1
 
 	events := state_accessors.NewStateEvents()
 	slashingOccurred := false
@@ -269,7 +247,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		OnRandaoMixChange: func(index int, mix [32]byte) error {
 			return stateAntiquaryCollector.collectIntraEpochRandaoMix(slot, mix)
 		},
-		OnNewValidator: func(index int, v solid.Validator, balance uint64) error {
+		OnNewValidator: func(index int, v solid.ValidatorView, balance uint64) error {
 			changedValidators.Store(uint64(index), struct{}{})
 			events.AddValidator(uint64(index), v)
 			return s.validatorsTable.AddValidator(v, uint64(index), slot)
@@ -405,6 +383,9 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 
 	var prevEffectiveBalances, newEffectiveBalances []byte
 	for ; slot < to && startLoop.Add(timeBeforeCommit).After(time.Now()); slot++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Bound each mdbx commit: once maxSlotsPerCommit slots have accumulated,
 		// flush + commit them and start a fresh collector, so no single commit
 		// carries a huge retired-page list.
@@ -412,8 +393,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			if err := commitBatch(); err != nil {
 				return err
 			}
+			last, lastRoots, lastRowSlot := stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots, stateAntiquaryCollector.lastPQRowSlot
 			stateAntiquaryCollector.close()
 			stateAntiquaryCollector = newBeaconStatesCollector(s.cfg, s.dirs.Tmp, s.logger)
+			stateAntiquaryCollector.lastPQRegistrations, stateAntiquaryCollector.lastPQRoots, stateAntiquaryCollector.lastPQRowSlot = last, lastRoots, lastRowSlot
 			changedValidators = &sync.Map{}
 			lastCommitSlot = slot
 			s.pruneFrozenStateTables(ctx, s.currentState.Slot())
@@ -431,10 +414,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		// If we have a missed block, we just skip it.
 		if block == nil {
 			if isDumpSlot {
-				if err := stateAntiquaryCollector.collectBalancesDump(slot, s.currentState.RawBalances()); err != nil {
+				if err := stateAntiquaryCollector.collectBalancesDump(slot, s.rawBalances()); err != nil {
 					return err
 				}
-				if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.RawValidatorSet()); err != nil {
+				if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.ValidatorSet()); err != nil {
 					return err
 				}
 				if s.currentState.Version() >= clparams.ElectraVersion {
@@ -460,18 +443,21 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 					}
 				}
 			}
-			if slot%s.cfg.SlotsPerEpoch == 0 {
-				if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.currentState.RawBalances()); err != nil {
+			if snapshotsync.PQRegistrationsRowRequired(s.cfg, slot) {
+				if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, true); err != nil {
 					return err
 				}
-
-				s.balances32 = s.balances32[:0]
-				s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+			}
+			if slot%s.cfg.SlotsPerEpoch == 0 {
+				if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.rawBalances()); err != nil {
+					return err
+				}
+				s.balances32, s.rawBuf = s.rawBuf, s.balances32
 			}
 			continue
 		}
 		// snapshot before TransitionState mutates the validator buffer in place
-		prevEffectiveBalances = base_encoding.AppendEffectiveBalances(prevEffectiveBalances[:0], s.currentState.RawValidatorSet())
+		prevEffectiveBalances = base_encoding.AppendEffectiveBalances(prevEffectiveBalances[:0], s.currentState.ValidatorSet())
 
 		fullValidation := slot%1000 == 0 || first
 		blockRewardsCollector := &eth2.BlockRewardsCollector{}
@@ -491,8 +477,14 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			}
 		}
 		// We sanity check the state every 1k slots or when we start.
-		if err := transition.TransitionState(s.currentState, block, blockRewardsCollector, fullValidation); err != nil {
-			return err
+		var transitionErr error
+		if fullValidation {
+			transitionErr = transition.TransitionState(s.currentState, block, blockRewardsCollector, true)
+		} else {
+			transitionErr = transition.TransitionStateForReplay(s.currentState, block, blockRewardsCollector)
+		}
+		if transitionErr != nil {
+			return transitionErr
 		}
 		if reachesGloasFork && block.Block.Slot == forkSlot {
 			if err := stateAntiquaryCollector.collectPtcWindowEpoch(s.currentState); err != nil {
@@ -523,10 +515,10 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 		events.Reset()
 
 		if isDumpSlot {
-			if err := stateAntiquaryCollector.collectBalancesDump(slot, s.currentState.RawBalances()); err != nil {
+			if err := stateAntiquaryCollector.collectBalancesDump(slot, s.rawBalances()); err != nil {
 				return err
 			}
-			if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.RawValidatorSet()); err != nil {
+			if err := stateAntiquaryCollector.collectEffectiveBalancesDump(slot, s.currentState.ValidatorSet()); err != nil {
 				return err
 			}
 			if s.currentState.Version() >= clparams.ElectraVersion {
@@ -554,7 +546,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 			}
 		}
 		// collect current diffs.
-		if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.currentState.RawBalances()); err != nil {
+		if err := stateAntiquaryCollector.collectBalancesDiffs(slot, s.balances32, s.rawBalances()); err != nil {
 			return err
 		}
 
@@ -577,22 +569,27 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 				return err
 			}
 		}
+		if s.currentState.Version().IsHezeLineage() {
+			if err := stateAntiquaryCollector.collectPQRegistrations(slot, s.currentState, snapshotsync.PQRegistrationsRowRequired(s.cfg, slot)); err != nil {
+				return err
+			}
+		}
 		// If we find an epoch, we need to reset the diffs.
 		if slot%s.cfg.SlotsPerEpoch == 0 {
-			s.balances32 = s.balances32[:0]
-			s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+			s.balances32, s.rawBuf = s.rawBuf, s.balances32
 		}
 
 		// antiquate diffs
 		isEpochCrossed := prevEpoch != state.Epoch(s.currentState)
 
 		if prevValidatorSetLength != s.currentState.ValidatorLength() || isEpochCrossed {
-			newEffectiveBalances = base_encoding.AppendEffectiveBalances(newEffectiveBalances[:0], s.currentState.RawValidatorSet())
+			newEffectiveBalances = base_encoding.AppendEffectiveBalances(newEffectiveBalances[:0], s.currentState.ValidatorSet())
 			if err := stateAntiquaryCollector.collectEffectiveBalancesDiffs(slot, prevEffectiveBalances, newEffectiveBalances); err != nil {
 				return err
 			}
 			if s.currentState.Version() >= clparams.AltairVersion {
-				if err := stateAntiquaryCollector.collectInactivityScores(slot, s.currentState.RawInactivityScores()); err != nil {
+				s.rawBuf = s.currentState.RawInactivityScores(s.rawBuf[:0])
+				if err := stateAntiquaryCollector.collectInactivityScores(slot, s.rawBuf); err != nil {
 					return err
 				}
 			}
@@ -624,6 +621,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	if err := commitBatch(); err != nil {
 		return err
 	}
+	s.stateScannedThrough = slot - 1
 	endTime := time.Since(start)
 	stateRoot, err := s.currentState.HashSSZ()
 	if err != nil {
@@ -646,8 +644,19 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 
 	s.removeStateOverlapsAndSeed(ctx, dumpedTo)
+	s.stateMerges.attempt(s.shuttingDown)
 
 	return nil
+}
+
+const maxStateMergeSkipPasses = 9
+
+func (s *Antiquary) mergeStates() error {
+	if !s.snapgen || s.stateSn == nil {
+		return nil
+	}
+	onMerge, onDelete := s.mergeHooks()
+	return s.stateSn.MergeCaplinState(s.ctx, onMerge, onDelete)
 }
 
 // removeStateOverlapsAndSeed removes before seeding, so a subset the dump supersedes is not
@@ -666,27 +675,29 @@ func (s *Antiquary) removeStateOverlapsAndSeed(ctx context.Context, dumpedTo uin
 			return s.downloader.Delete(ctx, l)
 		}
 	}
-	if err := s.stateSn.RemoveOverlaps(onDelete); err != nil {
+	err := s.stateSn.RemoveOverlaps(onDelete)
+	if err != nil {
 		s.logger.Warn("[Antiquary] Failed to remove overlaps", "err", err)
 	}
-	if dumpedTo == 0 || s.downloader == nil {
+	if !s.stateFilesSeeded || (err == nil && dumpedTo == 0 && len(dropped) > 0) {
+		dumpedTo = math.MaxUint64
+	}
+	if !s.snapgen || dumpedTo == 0 || s.downloader == nil {
 		return
 	}
 	// A removal that failed part-way leaves superseded subsets in the dirty set, and
 	// announcing one re-adds what Delete was just asked to drop.
 	// From 0, not the dump's start: a per-type resume can dump a new type from genesis.
-	all := s.stateSn.SegFileNames(0, dumpedTo)
-	names := make([]string, 0, len(all))
-	for _, name := range all {
-		if _, ok := dropped[filepath.Base(name)]; ok {
-			continue
-		}
-		names = append(names, name)
-	}
+	names := slices.DeleteFunc(s.stateSn.SegFileNames(0, dumpedTo), func(name string) bool {
+		_, ok := dropped[filepath.Base(name)]
+		return ok
+	})
 	if len(names) == 0 {
 		return
 	}
-	if err := s.downloader.Seed(ctx, names); err != nil {
+	err = s.downloader.Seed(ctx, names)
+	s.stateFilesSeeded = err == nil
+	if err != nil {
 		s.logger.Warn("[Antiquary] Failed to add items to bittorrent", "err", err)
 	}
 }
@@ -712,7 +723,8 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 	if from >= to {
 		return 0, nil
 	}
-	if err := s.stateSn.DumpCaplinState(
+	_, onDelete := s.mergeHooks()
+	if err := s.stateSn.DumpCaplinStateWithDelete(
 		ctx,
 		to,
 		blocksPerStatefulFile,
@@ -721,6 +733,7 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 		1,
 		log.LvlInfo,
 		s.logger,
+		onDelete,
 	); err != nil {
 		return 0, err
 	}
@@ -819,9 +832,15 @@ func (s *Antiquary) initializeStateAntiquaryIfNeeded(ctx context.Context, tx kv.
 		break
 	}
 
-	s.balances32 = s.balances32[:0]
-	s.balances32 = append(s.balances32, s.currentState.RawBalances()...)
+	s.balances32 = s.currentState.RawBalances(s.balances32[:0])
+	s.stateScannedThrough = 0
 	return s.currentState.InitBeaconState()
+}
+
+// rawBalances encodes the current balances into a buffer that the next call reuses.
+func (s *Antiquary) rawBalances() []byte {
+	s.rawBuf = s.currentState.RawBalances(s.rawBuf[:0])
+	return s.rawBuf
 }
 
 func ptcWindowEpochReconstructionStart(tx kv.Tx, cfg *clparams.BeaconChainConfig, genesisSlot, targetSlot uint64, getter state_accessors.GetValFn) (uint64, bool, error) {
@@ -851,8 +870,10 @@ func ptcWindowEpochReconstructionStart(tx kv.Tx, cfg *clparams.BeaconChainConfig
 }
 
 func shouldBackoffHistoricalStateRead(err error) bool {
-	return errors.Is(err, historical_states_reader.ErrMissingGloasData) ||
+	return errors.Is(err, state_accessors.ErrValidatorTableTruncated) ||
+		errors.Is(err, historical_states_reader.ErrMissingGloasData) ||
 		errors.Is(err, historical_states_reader.ErrMissingHistoryVectorData) ||
+		errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) ||
 		errors.Is(err, base_encoding.ErrCorruptQueueDiff) ||
 		errors.Is(err, state_accessors.ErrHistoryRebuildRequired)
 }

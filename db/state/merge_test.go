@@ -20,13 +20,17 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -152,6 +156,17 @@ func TestHistoryStaticFilesInRange_DetectsGapInSourceFiles(t *testing.T) {
 	r := NewHistoryRanges(*NewMergeRange("accounts", true, 0, 3), MergeRange{})
 	_, _, err := hc.staticFilesInRange(r)
 	require.Error(t, err, "staticFilesInRange must reject a merge range with a gap in source files")
+
+	_, _, err = hc.staticFilesInRange(NewHistoryRanges(*NewMergeRange("accounts", true, 1, 3), MergeRange{}))
+	require.Error(t, err, "staticFilesInRange must reject a merge range whose source files start late")
+
+	hc.files = hc.files[:1]
+	_, _, err = hc.staticFilesInRange(r)
+	require.ErrorContains(t, err, "accounts", "staticFilesInRange must reject a merge range beyond its source files")
+
+	hc.files = nil
+	_, _, err = hc.staticFilesInRange(r)
+	require.ErrorContains(t, err, "accounts", "staticFilesInRange must reject a merge range with no source files")
 }
 
 func emptyTestInvertedIndex(t testing.TB, aggStep uint64) *InvertedIndex {
@@ -186,7 +201,7 @@ func TestFindMergeRangeCornerCases(t *testing.T) {
 				filesGetter: func() *DirtyFiles {
 					return d.History.dirtyFiles
 				},
-				accessors: d.History.Accessors,
+				accessors: &d.History.Accessors,
 			})
 			d.History.InvertedIndex.SetChecker(checker)
 		}
@@ -1109,7 +1124,7 @@ func TestMergeFiles(t *testing.T) {
 
 	t.Parallel()
 
-	db, d := testDbAndDomain(t, log.New())
+	db, d := testDbAndDomain(t)
 	defer db.Close()
 	defer d.Close()
 
@@ -1154,11 +1169,234 @@ func TestMergeFiles(t *testing.T) {
 	dc.Close()
 }
 
+func TestHistoryIndexMergeRetiresCoveredIndexInputs(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	for _, tc := range []struct {
+		name   string
+		joined bool
+	}{
+		{"merged history and index", true},
+		{"merged index only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db, agg := testDbAndAggregatorv3(t, stepSize)
+			for step := range kv.Step(2) {
+				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+			}
+			progressed, err := agg.mergeLoopStep(ctx, 2*stepSize)
+			require.NoError(t, err)
+			require.True(t, progressed, "expected a values merge first")
+			source := agg.BeginFilesRo()
+			defer source.Close()
+			ranges := source.findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+			require.True(t, ranges.domain[kv.AccountsDomain].history.index.needMerge, "expected an index merge")
+			if tc.joined {
+				require.True(t, ranges.domain[kv.AccountsDomain].history.history.needMerge, "expected a history merge")
+			} else {
+				ranges.domain[kv.AccountsDomain].history.history = MergeRange{}
+			}
+			inputs, err := source.filesInRange(ranges)
+			require.NoError(t, err)
+			indexInputs := inputs.DomainInvertedIndexFiles(kv.AccountsDomain)
+			require.Len(t, indexInputs, 2, "one-step index inputs")
+			var inputPaths []string
+			for _, in := range indexInputs {
+				inputPaths = append(inputPaths, in.FilePaths(agg.dirs.Snap)...)
+			}
+			merged, err := source.mergeFiles(ctx, inputs, ranges)
+			require.NoError(t, err)
+			source.Close()
+
+			agg.integrateMergedDirtyFiles(merged)
+			require.NoError(t, agg.RemoveOverlapsAfterMerge())
+
+			accounts := agg.d[kv.AccountsDomain]
+			if tc.joined {
+				require.Equal(t, 1, accounts.InvertedIndex.dirtyFiles.Len(), "the merged index replaced the one-step inputs")
+				for _, path := range inputPaths {
+					require.NoFileExistsf(t, filepath.Join(agg.dirs.Snap, path), "covered index input")
+				}
+				return
+			}
+			require.Equal(t, 3, accounts.InvertedIndex.dirtyFiles.Len(), "an unmerged history still needs the one-step index inputs")
+			for _, path := range inputPaths {
+				require.FileExistsf(t, filepath.Join(agg.dirs.Snap, path), "index input of an unmerged history")
+			}
+		})
+	}
+}
+
+func TestAlignFilesToStepSizeRetiresHistoryIndexOnError(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	ctx := t.Context()
+	db, agg := testDbAndAggregatorv3(t, stepSize)
+	for step := range kv.Step(2) {
+		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+	}
+	accounts := agg.d[kv.AccountsDomain].History
+	storage := agg.d[kv.StorageDomain].History
+	for _, h := range []*History{accounts, storage} {
+		require.NoError(t, os.MkdirAll(filepath.Join(h.vNewFilePath(0, 2), "block"), 0o755))
+	}
+	_, err := agg.AlignFilesToStepSize(ctx, 2*stepSize)
+	require.Error(t, err)
+
+	require.NoError(t, dir.RemoveAll(accounts.vNewFilePath(0, 2)))
+	reader := agg.BeginFilesRo()
+	defer reader.Close()
+	_, err = agg.AlignFilesToStepSize(ctx, 2*stepSize)
+	require.ErrorContains(t, err, storage.vNewFilePath(0, 2))
+	require.FileExists(t, accounts.vNewFilePath(0, 2))
+	require.FileExists(t, accounts.InvertedIndex.efNewFilePath(0, 2))
+	for step := range kv.Step(2) {
+		require.FileExists(t, accounts.vNewFilePath(step, step+1))
+		require.FileExists(t, accounts.InvertedIndex.efNewFilePath(step, step+1))
+	}
+	reader.Close()
+	for step := range kv.Step(2) {
+		require.NoFileExists(t, accounts.vNewFilePath(step, step+1))
+		require.NoFileExists(t, accounts.InvertedIndex.efNewFilePath(step, step+1))
+		require.FileExists(t, storage.vNewFilePath(step, step+1))
+		require.FileExists(t, storage.InvertedIndex.efNewFilePath(step, step+1))
+	}
+}
+
+func TestHistoryOnlyMergePairsWithIndex(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(10)
+	const domain = kv.AccountsDomain
+	ctx := t.Context()
+	db, agg := testDbAndAggregatorv3(t, stepSize)
+	key := make([]byte, 20)
+	before, after := []byte("before"), []byte("after")
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		source := agg.BeginFilesRo()
+		defer source.Close()
+		writer := source.d[domain].NewWriter(db)
+		defer writer.Close()
+		require.NoError(t, writer.PutWithPrev(key, before, 1, nil))
+		require.NoError(t, writer.PutWithPrev(key, after, stepSize+1, before))
+		return writer.Flush(ctx, tx)
+	}))
+	for step := range kv.Step(2) {
+		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+	}
+	progressed, err := agg.mergeLoopStep(ctx, 2*stepSize)
+	require.NoError(t, err)
+	require.True(t, progressed, "expected a values merge first")
+
+	source := agg.BeginFilesRo()
+	defer source.Close()
+	ranges := &Ranges{}
+	rangeToMerge := source.d[domain].findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+	require.True(t, rangeToMerge.history.history.needMerge)
+	rangeToMerge.history.index = MergeRange{}
+	ranges.domain[domain] = rangeToMerge
+	inputs, err := source.filesInRange(ranges)
+	require.NoError(t, err)
+	merged, err := source.mergeFiles(ctx, inputs, ranges)
+	require.NoError(t, err)
+	require.NotNil(t, merged.dHist[domain])
+	index := merged.dIdx[domain]
+	require.NotNil(t, index)
+	source.Close()
+	agg.integrateMergedDirtyFiles(merged)
+
+	read := agg.BeginFilesRo()
+	defer read.Close()
+	require.Same(t, index, read.d[domain].ht.iit.files[0].src)
+	value, ok, err := read.d[domain].ht.historySeekInFiles(key, stepSize)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, before, value)
+}
+
+func TestMergeReplacementClosesAfterReaders(t *testing.T) {
+	t.Parallel()
+	const domain = kv.CodeDomain
+	for _, tc := range []struct {
+		name            string
+		afterValueMerge bool
+		files           func(*AggregatorRoTx) visibleFiles
+	}{
+		{"values", false, func(at *AggregatorRoTx) visibleFiles { return at.d[domain].files }},
+		{"history", true, func(at *AggregatorRoTx) visibleFiles { return at.d[domain].ht.files }},
+		{"history_index", true, func(at *AggregatorRoTx) visibleFiles { return at.d[domain].ht.iit.files }},
+		{"logaddrs", true, func(at *AggregatorRoTx) visibleFiles { return at.searchII(kv.LogAddrIdx).files }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const stepSize = uint64(10)
+			ctx := t.Context()
+			db, agg := testDbAndAggregatorv3(t, stepSize)
+			for step := range kv.Step(2) {
+				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+			}
+			// Each domain merges its values before its own history and history index.
+			// Standalone indexes wait for a pass with no domain value merges.
+			if tc.afterValueMerge {
+				progressed, err := agg.mergeLoopStep(ctx, 2*stepSize)
+				require.NoError(t, err)
+				require.True(t, progressed, "expected a merge of the value files")
+			}
+			source := agg.BeginFilesRo()
+			defer source.Close()
+			require.Len(t, tc.files(source), 2)
+			ranges := source.findMergeRange(2*stepSize, stepSize, agg.StepsInFrozenFile())
+			inputs, err := source.filesInRange(ranges)
+			require.NoError(t, err)
+			merged, err := source.mergeFiles(ctx, inputs, ranges)
+			require.NoError(t, err)
+			t.Cleanup(merged.Close)
+			source.Close()
+
+			fileIn := func(view *AggregatorRoTx) *FilesItem {
+				t.Helper()
+				files := tc.files(view)
+				require.Len(t, files, 1)
+				return files[0].src
+			}
+			// OpenFolder publishes the mappings it opens from disk. Pin that view
+			// before the merge publishes its own mappings of the same files.
+			require.NoError(t, agg.OpenFolder(db))
+			oldView := agg.BeginFilesRo()
+			defer oldView.Close()
+			original := fileIn(oldView)
+			t.Cleanup(original.closeFiles)
+			originalMapping := original.decompressor
+			paths := original.FilePaths(agg.dirs.Snap)
+			require.Greater(t, len(paths), 1, "expected a data file and its accessors")
+
+			agg.integrateMergedDirtyFiles(merged)
+			newView := agg.BeginFilesRo()
+			defer newView.Close()
+			replacement := fileIn(newView)
+			replacementMapping := replacement.decompressor
+			require.NotSame(t, originalMapping, replacementMapping)
+			require.Equal(t, paths, replacement.FilePaths(agg.dirs.Snap))
+			require.True(t, originalMapping.IsOpen(), "the old reader still holds this mapping")
+
+			oldView.Close()
+			require.False(t, originalMapping.IsOpen(), "the last reader must release the old mapping")
+			require.Empty(t, original.FilePaths(agg.dirs.Snap), "the old accessor handles must close too")
+			require.True(t, replacementMapping.IsOpen())
+			for _, path := range paths {
+				require.FileExists(t, filepath.Join(agg.dirs.Snap, path))
+			}
+			newView.Close()
+			agg.Close()
+			require.False(t, replacementMapping.IsOpen())
+		})
+	}
+}
+
 func TestDomainMergeCancellationClosesOutput(t *testing.T) {
 	t.Parallel()
 	const stepSize = uint64(32)
-	logger := log.New()
-	_, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, stepSize, logger)
+	_, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, stepSize)
 	d.Accessors = statecfg.AccessorBTree | statecfg.AccessorHashMap | statecfg.AccessorExistence
 	dt := d.beginForTests()
 	defer dt.Close()
@@ -1215,6 +1453,33 @@ func (a *Aggregator) MergeWithTempDirForTest(ctx context.Context, toTxNum uint64
 	return a.mergeLoopStep(ctx, toTxNum)
 }
 
+func twoStepHistory(t *testing.T) (*History, *HistoryRoTx, HistoryRanges, []*FilesItem, []*FilesItem) {
+	t.Helper()
+	db, h := filledHistoryValues(t, false, map[string][]upd{
+		"key": {{txNum: 1}, {txNum: 17, value: []byte("value")}},
+	})
+	ps := background.NewProgressSet()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		for step := range kv.Step(2) {
+			if err := h.collateBuildIntegrate(t.Context(), step, tx, ps); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	ht := h.beginForTests()
+	t.Cleanup(ht.Close)
+	r := NewHistoryRanges(
+		*NewMergeRange("accounts", true, 0, 2*h.stepSize),
+		*NewMergeRange("accounts", true, 0, 2*h.stepSize),
+	)
+	indexFiles, historyFiles, err := ht.staticFilesInRange(r)
+	require.NoError(t, err)
+	require.Len(t, indexFiles, 2)
+	require.Len(t, historyFiles, 2)
+	return h, ht, r, indexFiles, historyFiles
+}
+
 func TestHistoryMergeCancellationRemovesOutputs(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1227,28 +1492,8 @@ func TestHistoryMergeCancellationRemovesOutputs(t *testing.T) {
 		{phase: "before_merge", existingOutput: true},
 	} {
 		t.Run(fmt.Sprintf("%s/existing_output=%t", tc.phase, tc.existingOutput), func(t *testing.T) {
-			db, h := filledHistoryValues(t, false, map[string][]upd{
-				"key": {{txNum: 1}, {txNum: 17, value: []byte("value")}},
-			}, log.New())
+			h, ht, r, indexFiles, historyFiles := twoStepHistory(t)
 			ps := background.NewProgressSet()
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-				for step := range kv.Step(2) {
-					if err := h.collateBuildIntegrate(t.Context(), step, tx, ps); err != nil {
-						return err
-					}
-				}
-				return nil
-			}))
-			ht := h.beginForTests()
-			defer ht.Close()
-			r := NewHistoryRanges(
-				*NewMergeRange("accounts", true, 0, 2*h.stepSize),
-				*NewMergeRange("accounts", true, 0, 2*h.stepSize),
-			)
-			indexFiles, historyFiles, err := ht.staticFilesInRange(r)
-			require.NoError(t, err)
-			require.Len(t, indexFiles, 2)
-			require.Len(t, historyFiles, 2)
 			outputs := []string{
 				h.vNewFilePath(0, 2), h.vAccessorNewFilePath(0, 2),
 				h.InvertedIndex.efNewFilePath(0, 2), h.InvertedIndex.efAccessorNewFilePath(0, 2),
@@ -1329,7 +1574,7 @@ func TestMergeFilesWithDependency(t *testing.T) {
 			filesGetter: func() *DirtyFiles {
 				return commitment.dirtyFiles
 			},
-			accessors: commitment.Accessors,
+			accessors: &commitment.Accessors,
 		}
 		checker.AddDependency(FromDomain(account.Name), info)
 		checker.AddDependency(FromDomain(storage.Name), info)
@@ -1619,13 +1864,10 @@ func TestInvIndexMergeFiles_SharedKey(t *testing.T) {
 
 	txs := uint64(numFiles) * aggStep
 	ctx := context.Background()
-	logger := log.New()
 
-	db, ii, _ := filledInvIndexOfSize(t, txs, aggStep, module, logger)
+	db, ii, _ := filledInvIndexOfSize(t, txs, aggStep, module)
 
-	tx, err := db.BeginRw(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
+	tx := mdbxtest.BeginRw(t, db)
 
 	ps := background.NewProgressSet()
 	for step := range kv.Step(numFiles) {
@@ -1691,4 +1933,17 @@ func TestMergeResultFilePathsIncludesHistory(t *testing.T) {
 	mf.dHist[kv.AccountsDomain] = item("/snap/history/v1.0-accounts.0-2.v")
 	mf.dIdx[kv.AccountsDomain] = item("/snap/idx/v1.0-accounts.0-2.ef")
 	require.Equal(t, []string{"history/v1.0-accounts.0-2.v", "idx/v1.0-accounts.0-2.ef"}, mf.FilePaths("/snap"))
+}
+
+func TestHistoryMergePanicStopsPagedWriter(t *testing.T) {
+	t.Parallel()
+	h, ht, r, indexFiles, historyFiles := twoStepHistory(t)
+	h.CompressorCfg = h.CompressorCfg.WithValuesOnCompressedPage(16)
+	h.CompressorCfg.Workers = 4
+
+	synctest.Test(t, func(t *testing.T) {
+		require.PanicsWithValue(t, fmt.Sprintf("for file: %s, not found corresponding file to merge", indexFiles[1].decompressor.FileName()), func() {
+			_, _, _ = ht.mergeFiles(context.WithoutCancel(t.Context()), indexFiles, historyFiles[:1], r, background.NewProgressSet())
+		})
+	})
 }

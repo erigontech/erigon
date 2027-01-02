@@ -43,7 +43,7 @@ func TestSimulateV1BlockAccessListHashAfterAmsterdam(t *testing.T) {
 				BlockStateCalls: []SimulatedBlock{{
 					Calls: []ethapi.CallArgs{{From: &bankAddr, To: &to, Value: (*hexutil.U256)(uint256.NewInt(1)), Gas: &gas}},
 				}},
-			}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+			}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 			require.NoError(t, err)
 			require.Len(t, result, 1)
 			if tc.wantBAL {
@@ -101,7 +101,7 @@ func simulateAsGenerated(t *testing.T, m *execmoduletester.ExecModuleTester, wan
 	}
 	blocks[0].StateOverrides = opts.stateOverrides
 
-	result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks, Validation: true}, base)
+	result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks, Validation: true}, new(base))
 	require.NoError(t, err)
 	require.Len(t, result, len(wants))
 	for i, block := range result {
@@ -215,12 +215,12 @@ func TestSimulateV1EmptyBlocksHaveSystemCallBlockAccessList(t *testing.T) {
 	gapNumber := (*hexutil.U256)(uint256.NewInt(want.NumberU64() + 1))
 	withGap, err := api.SimulateV1(context.Background(), SimulationRequest{
 		BlockStateCalls: []SimulatedBlock{{BlockOverrides: &ethapi.BlockOverrides{Number: gapNumber}}},
-	}, latest)
+	}, new(latest))
 	require.NoError(t, err)
 	require.Len(t, withGap, 2)
 	explicit, err := api.SimulateV1(context.Background(), SimulationRequest{
 		BlockStateCalls: []SimulatedBlock{{}},
-	}, latest)
+	}, new(latest))
 	require.NoError(t, err)
 	require.Len(t, explicit, 1)
 	require.NotNil(t, withGap[0].BlockAccessListHash)
@@ -269,7 +269,7 @@ func TestSimulateV1BlockAccessListAcrossAmsterdam(t *testing.T) {
 			if base.name == "historical" {
 				blocks = append([]SimulatedBlock{{}}, blocks...)
 			}
-			result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks}, base.base)
+			result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: blocks}, new(base.base))
 			require.NoError(t, err)
 			result = result[len(result)-3:]
 			require.Less(t, uint64(result[0].Timestamp), *crossing.AmsterdamTime)
@@ -316,7 +316,7 @@ func TestSimulateV1StateDiffWrittenBackMatchesNoOverride(t *testing.T) {
 					if override {
 						first.StateOverrides = &ethapi.StateOverrides{accounts.InternAddress(contract): {StateDiff: &map[common.Hash]common.Hash{{}: {31: 2}}}}
 					}
-					result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{first, {Calls: call}}}, base.base)
+					result, err := api.SimulateV1(context.Background(), SimulationRequest{BlockStateCalls: []SimulatedBlock{first, {Calls: call}}}, new(base.base))
 					require.NoError(t, err)
 					require.Len(t, result, 2)
 					return result
@@ -373,7 +373,7 @@ func TestSimulateV1TouchedEmptyAccountIsRemovedBeforeNextCall(t *testing.T) {
 					{From: &bankAddr, To: &delegate, Gas: &gas, AuthorizationList: []types.JsonAuthorization{types.JsonAuthorization{}.FromAuthorization(auth)}},
 				},
 			}},
-		}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+		}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 		require.NoError(t, err)
 		require.Len(t, result, 1)
 		calls := result[0].Calls
@@ -387,6 +387,105 @@ func TestSimulateV1TouchedEmptyAccountIsRemovedBeforeNextCall(t *testing.T) {
 	absent := authorizationGasUsed(t, "absent")
 	require.Equal(t, absent, authorizationGasUsed(t, "override"))
 	require.Equal(t, absent, authorizationGasUsed(t, "genesis"))
+}
+
+func TestSimulateV1SystemCallBlockHash(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	pack, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	code := hexutil.Bytes{byte(vm.CALLER), byte(vm.PUSH20)}
+	systemAddress := params.SystemAddress.Value()
+	code = append(code, systemAddress[:]...)
+	code = append(code, byte(vm.EQ), byte(vm.PUSH1), 0x23, byte(vm.JUMPI),
+		byte(vm.PUSH0), byte(vm.CALLDATALOAD), byte(vm.SLOAD), byte(vm.PUSH0), byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
+		byte(vm.JUMPDEST), byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH),
+		byte(vm.NUMBER), byte(vm.SSTORE), byte(vm.STOP))
+	beaconRoots := params.BeaconRootsAddress.Value()
+	readSlot := func(slot byte) ethapi.CallArgs {
+		input := hexutil.Bytes(common.LeftPadBytes([]byte{slot}, 32))
+		return ethapi.CallArgs{From: &bankAddr, To: &beaconRoots, Input: &input}
+	}
+	result, err := api.SimulateV1(t.Context(), SimulationRequest{
+		BlockStateCalls: []SimulatedBlock{
+			{
+				StateOverrides: &ethapi.StateOverrides{params.BeaconRootsAddress: {Code: &code}},
+				Calls:          []ethapi.CallArgs{readSlot(2)},
+			},
+			{BlockOverrides: &ethapi.BlockOverrides{Number: (*hexutil.U256)(uint256.NewInt(4))}, Calls: []ethapi.CallArgs{readSlot(3), readSlot(4)}},
+		},
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
+	require.NoError(t, err)
+	require.Len(t, result, 3)
+	require.Len(t, result[0].Calls, 1)
+	require.Equal(t, m.Genesis.Hash().Hex(), result[0].Calls[0].ReturnData)
+	require.NotNil(t, result[0].Hash)
+	require.Len(t, result[2].Calls, 2)
+	require.Equal(t, pack.Blocks[0].Hash().Hex(), result[2].Calls[0].ReturnData)
+	require.Equal(t, result[0].Hash.Hex(), result[2].Calls[1].ReturnData)
+}
+
+func TestSimulateV1WithdrawalSystemCallBlockHash(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	pack, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	code := hexutil.Bytes{byte(vm.CALLER), byte(vm.PUSH20)}
+	systemAddress := params.SystemAddress.Value()
+	code = append(code, systemAddress[:]...)
+	code = append(code, byte(vm.EQ), byte(vm.PUSH1), 0x22, byte(vm.JUMPI),
+		byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.PUSH0), byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
+		byte(vm.JUMPDEST), byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP))
+	address := params.WithdrawalRequestAddress.Value()
+	result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
+		{StateOverrides: &ethapi.StateOverrides{params.WithdrawalRequestAddress: {Code: &code}}},
+		{Calls: []ethapi.CallArgs{{From: &bankAddr, To: &address}}},
+	}}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
+	require.NoError(t, err)
+	require.Len(t, result, 2)
+	require.Len(t, result[1].Calls, 1)
+	require.Equal(t, m.Genesis.Hash().Hex(), result[1].Calls[0].ReturnData)
+}
+
+func TestSimulateV1SystemCallBlockHashOverrides(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	pack, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	for _, tc := range []struct {
+		name   string
+		offset byte
+		block  uint64
+		base   rpc.BlockNumber
+	}{
+		{"older", 2, 0, 1},
+		{"parent", 1, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := hexutil.Bytes{
+				byte(vm.CALLDATASIZE), byte(vm.ISZERO), byte(vm.PUSH1), 0x0d, byte(vm.JUMPI),
+				byte(vm.PUSH1), tc.offset, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP),
+				byte(vm.JUMPDEST), byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.PUSH0), byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
+			}
+			want := common.HexToHash("0x123456")
+			overrides := map[uint64]common.Hash{tc.block: want}
+			address := params.BeaconRootsAddress.Value()
+			result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{
+				BlockOverrides: &ethapi.BlockOverrides{BlockHash: &overrides},
+				StateOverrides: &ethapi.StateOverrides{params.BeaconRootsAddress: {Code: &code}},
+				Calls:          []ethapi.CallArgs{{From: &bankAddr, To: &address}},
+			}}}, new(rpc.BlockNumberOrHashWithNumber(tc.base)))
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			require.Len(t, result[0].Calls, 1)
+			require.Equal(t, want.Hex(), result[0].Calls[0].ReturnData)
+		})
+	}
 }
 
 func TestSimulateV1SystemCallSelfDestructKeepsBalanceWithoutCalls(t *testing.T) {
@@ -421,7 +520,7 @@ func TestSimulateV1SystemCallSelfDestructKeepsBalanceWithoutCalls(t *testing.T) 
 				Calls:          []ethapi.CallArgs{{From: &bankAddr, To: &balanceReader, Gas: &gas}},
 			},
 		},
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 2)
 	require.Len(t, result[1].Calls, 1)

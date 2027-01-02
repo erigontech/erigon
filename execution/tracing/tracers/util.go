@@ -22,15 +22,30 @@ import (
 	"math"
 
 	"github.com/holiman/uint256"
+
+	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/vm"
 )
 
 const (
 	memoryPadLimit = 1024 * 1024
 )
 
-// GetMemoryCopyPadded returns offset + size as a new slice.
-// It zero-pads the slice if it extends beyond memory bounds.
+// StateAccessOpcodes are the only opcodes the access-list and prestate tracers react to; the rest
+// fall through their switch, so the interpreter is told not to deliver them at all.
+var StateAccessOpcodes = tracing.NewOpcodeMask(
+	byte(vm.SLOAD), byte(vm.SSTORE),
+	byte(vm.EXTCODECOPY), byte(vm.EXTCODEHASH), byte(vm.EXTCODESIZE),
+	byte(vm.BALANCE), byte(vm.SELFDESTRUCT),
+	byte(vm.DELEGATECALL), byte(vm.CALL), byte(vm.STATICCALL), byte(vm.CALLCODE),
+	byte(vm.CREATE), byte(vm.CREATE2),
+)
+
+// GetMemoryCopyPadded returns a copy of m[offset:offset+size], zero-padded where it extends beyond memory.
 func GetMemoryCopyPadded(m []byte, offset, size int64) ([]byte, error) {
+	if size == 0 { // the EVM reads no memory for an empty range, whatever its offset
+		return nil, nil
+	}
 	if offset < 0 || size < 0 {
 		return nil, errors.New("offset or size must not be negative")
 	}
@@ -41,7 +56,7 @@ func GetMemoryCopyPadded(m []byte, offset, size int64) ([]byte, error) {
 	if offset+size < length { // slice fully inside memory
 		return memoryCopy(m, offset, size), nil
 	}
-	paddingNeeded := offset + size - length
+	paddingNeeded := offset + size - max(length, offset)
 	if paddingNeeded > memoryPadLimit {
 		return nil, fmt.Errorf("reached limit for padding memory slice: %d", paddingNeeded)
 	}

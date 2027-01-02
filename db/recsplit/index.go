@@ -78,6 +78,7 @@ type Index struct {
 	filePath, fileName string
 
 	grData      []uint64
+	grOffset    int     // of grData in data; the bucket directory follows it to the end
 	data        []byte  // slice of correct size for the index to work with
 	mmapHandle1 mmap.Ro // mmap handle for unix (this is used to close mmap)
 	golombRice  []uint32
@@ -293,6 +294,7 @@ func (idx *Index) init() (err error) {
 
 	l := binary.BigEndian.Uint64(idx.data[offset:])
 	offset += 8
+	idx.grOffset = offset
 	idx.grData = unsafe.Slice((*uint64)(unsafe.Pointer(&idx.data[offset])), l)
 	offset += 8 * int(l)
 	idx.ef.Read(idx.data[offset:])
@@ -342,6 +344,33 @@ func (idx *Index) ForceExistenceFilterRandom() {
 	}
 }
 
+func (idx *Index) FingerprintPages(bucketHash uint64) (pages [3][]byte) {
+	if !idx.lessFalsePositives || idx.keyCount == 0 {
+		return pages
+	}
+	var positions [3]*byte
+	switch idx.dataStructureVersion {
+	case 1:
+		positions = idx.existenceV1.Fingerprints(bucketHash)
+	case 2:
+		positions = idx.existenceV2.Fingerprints(bucketHash)
+	}
+	size := uintptr(os.Getpagesize())
+	base := uintptr(unsafe.Pointer(&idx.data[0]))
+	var prev uintptr
+	for i, p := range positions {
+		if p == nil {
+			continue
+		}
+		start := (uintptr(unsafe.Pointer(p)) - base) &^ (size - 1)
+		if i == 0 || start != prev {
+			pages[i] = idx.data[start:min(start+size, uintptr(len(idx.data)))]
+			prev = start
+		}
+	}
+	return pages
+}
+
 func (idx *Index) ForceExistenceFilterInRAM() datasize.ByteSize {
 	existanceSupported := idx.dataStructureVersion >= 1 && idx.lessFalsePositives && idx.keyCount > 0
 	if !existanceSupported {
@@ -366,6 +395,18 @@ func onlyKnownFeatures(features Features) error {
 	return nil
 }
 
+// ForceHashInRAM copies the Golomb-Rice codes and the bucket directory into heap, so a lookup reads only its record
+// from the mapped file. It returns the bytes copied.
+func (idx *Index) ForceHashInRAM() datasize.ByteSize {
+	if len(idx.grData) == 0 {
+		return 0
+	}
+	hash := bytes.Clone(idx.data[idx.grOffset:])
+	idx.grData = unsafe.Slice((*uint64)(unsafe.Pointer(&hash[0])), len(idx.grData))
+	idx.ef.Read(hash[8*len(idx.grData):])
+	return datasize.ByteSize(len(hash))
+}
+
 func (idx *Index) Size() int64 { return idx.size }
 func (idx *Index) Enums() bool { return idx.enums }
 func (idx *Index) Sizes() (total, offsets, ef, golombRice, existence, layer1 datasize.ByteSize) {
@@ -383,6 +424,7 @@ func (idx *Index) ModTime() time.Time { return idx.modTime }
 func (idx *Index) BaseDataID() uint64 { return idx.baseDataID }
 func (idx *Index) FilePath() string   { return idx.filePath }
 func (idx *Index) FileName() string   { return idx.fileName }
+func (idx *Index) Salt() uint32       { return idx.salt }
 func (idx *Index) IsOpen() bool       { return idx != nil && idx.f != nil }
 
 func (idx *Index) Close() {

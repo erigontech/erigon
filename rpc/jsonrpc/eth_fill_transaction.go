@@ -41,18 +41,31 @@ func (api *APIImpl) FillTransaction(ctx context.Context, args ethapi.CallArgs) (
 	if args.GasPrice != nil && (args.MaxFeePerGas != nil || args.MaxPriorityFeePerGas != nil) {
 		return nil, errors.New("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
 	}
-	// A set-code transaction has no gasPrice field, so honouring both would mean
+	// Set-code and blob transactions have no gasPrice field, so honouring both would mean
 	// silently reinterpreting gasPrice as maxFeePerGas and maxPriorityFeePerGas.
 	if args.GasPrice != nil && args.AuthorizationList != nil {
 		return nil, errors.New("both gasPrice and authorizationList specified")
+	}
+	if args.GasPrice != nil && (args.BlobVersionedHashes != nil || args.Blobs != nil) {
+		return nil, errors.New("both gasPrice and blobVersionedHashes specified")
 	}
 	if args.MaxFeePerBlobGas != nil && (*uint256.Int)(args.MaxFeePerBlobGas).IsZero() {
 		return nil, errors.New("maxFeePerBlobGas, if specified, must be non-zero")
 	}
 
+	if args.Nonce == nil && args.From != nil {
+		pendingBlock := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+		count, err := api.GetTransactionCount(ctx, *args.From, &pendingBlock)
+		if err != nil {
+			return nil, err
+		}
+		args.Nonce = count
+	}
+
 	// The pinned view keeps the current header and the gas-oracle fee defaults
-	// on one head (including the in-flight overlay block); the nonce and
-	// gas-estimate sub-calls still open their own txs.
+	// on one head (including the in-flight overlay block). The nonce and
+	// gas-estimate sub-calls open their own txs, before and after this one
+	// (see kv.WithRequestAcquire).
 	overlayTx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
@@ -73,19 +86,6 @@ func (api *APIImpl) FillTransaction(ctx context.Context, args ethapi.CallArgs) (
 
 	if args.Value == nil {
 		args.Value = new(hexutil.U256)
-	}
-
-	if args.Nonce == nil {
-		var nonce uint64
-		if args.From != nil {
-			pendingBlock := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
-			count, err := api.GetTransactionCount(ctx, *args.From, &pendingBlock)
-			if err != nil {
-				return nil, err
-			}
-			nonce = uint64(*count)
-		}
-		args.Nonce = (*hexutil.Uint64)(&nonce)
 	}
 
 	if args.Blobs != nil && args.AuthorizationList != nil {
@@ -155,6 +155,7 @@ func (api *APIImpl) FillTransaction(ctx context.Context, args ethapi.CallArgs) (
 	}
 
 	if args.Gas == nil {
+		overlayTx.Rollback()
 		estimated, err := api.EstimateGas(ctx, &args, &latestNumOrHash, nil, nil)
 		if err != nil {
 			return nil, err
@@ -179,7 +180,7 @@ func (api *APIImpl) FillTransaction(ctx context.Context, args ethapi.CallArgs) (
 	}
 	return &ethapi.SignTransactionResult{
 		Raw:     buf.Bytes(),
-		Tx:      ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil),
+		Tx:      ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil, nil, 0),
 		Sidecar: sidecar,
 	}, nil
 }
@@ -277,7 +278,11 @@ func parse48[T ~[types.LEN_48]byte](field string, in []hexutil.Bytes) ([]T, erro
 
 func (api *APIImpl) newGasOracle(dbTx kv.TemporalTx) *gasprice.Oracle {
 	backend := NewGasPriceOracleBackend(api.db, dbTx, api.BaseAPI)
-	return gasprice.NewOracle(backend, ethconfig.Defaults.GPO, api.gasCache, api.feeHistoryCache, api.gasOracleLogger)
+	gpo := ethconfig.Defaults.GPO
+	if api.gasPriceOracle != nil {
+		gpo = *api.gasPriceOracle
+	}
+	return gasprice.NewOracle(backend, gpo, api.gasCache, api.feeHistoryCache, api.gasOracleLogger)
 }
 
 func (api *APIImpl) fillFeeDefaults(ctx context.Context, args *ethapi.CallArgs, head *types.Header, dbTx kv.TemporalTx) error {

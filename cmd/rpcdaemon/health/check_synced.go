@@ -26,6 +26,9 @@ import (
 var errNotSynced = errors.New("not synced")
 
 func checkSynced(ethAPI EthAPI, r *http.Request) error {
+	if ethAPI == nil {
+		return errNoEthAPI
+	}
 	i, err := ethAPI.Syncing(r.Context())
 	if err != nil {
 		log.Root().Warn("unable to process synced request", "err", err.Error())

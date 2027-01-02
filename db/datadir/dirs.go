@@ -122,7 +122,10 @@ func New(datadir string) Dirs {
 // The subdirectory in the datadir for snapshots. This isn't encoded anywhere else because it's not
 // an MDBX name, but also a bunch of other datadir subdirs aren't encoded in Dirs, and Dirs does
 // absolute path stuff I don't want.
-const SnapDir = "snapshots"
+const (
+	SnapDir       = "snapshots"
+	SnapCaplinDir = "caplin"
+)
 
 // Open new Dirs instance without forcing all the directories to exist.
 func Open(datadir string) Dirs {
@@ -146,7 +149,7 @@ func Open(datadir string) Dirs {
 		SnapHistory:      filepath.Join(datadir, SnapDir, "history"),
 		SnapDomain:       filepath.Join(datadir, SnapDir, "domain"),
 		SnapAccessors:    filepath.Join(datadir, SnapDir, "accessor"),
-		SnapCaplin:       filepath.Join(datadir, SnapDir, "caplin"),
+		SnapCaplin:       filepath.Join(datadir, SnapDir, SnapCaplinDir),
 		Downloader:       filepath.Join(datadir, "downloader"),
 		TxPool:           filepath.Join(datadir, "txpool"),
 		Nodes:            filepath.Join(datadir, "nodes"),
@@ -206,8 +209,15 @@ func (d Dirs) MustFlock() (Dirs, *flock.Flock, error) {
 
 // TryFlock a non-blocking lock on the data directory. Converts failure to lock into ErrDataDirLocked.
 // If err is nil, the unlock function must be called to release and close the flock.
-func (d Dirs) TryFlock() (unlock func(), err error) {
-	f := d.newFlock()
+func (d Dirs) TryFlock() (func(), error) {
+	return d.tryFlock(d.newFlock())
+}
+
+func (d Dirs) TryCaplinFlock() (func(), error) {
+	return d.tryFlock(flock.New(filepath.Join(d.DataDir, "LOCK.caplin")))
+}
+
+func (d *Dirs) tryFlock(f *flock.Flock) (unlock func(), err error) {
 	defer func() {
 		if err != nil {
 			_ = f.Close()
@@ -427,6 +437,10 @@ func (d *Dirs) RenameNewVersions() error {
 	}
 
 	return nil
+}
+
+func (d Dirs) CaplinRetentionPath() string {
+	return filepath.Join(d.DataDir, "caplin", "retention.json")
 }
 
 func (d *Dirs) PreverifiedPath() string {

@@ -26,24 +26,20 @@ import (
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
-func (api *OtterscanAPIImpl) HasCode(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (bool, error) {
+func (api *OtterscanAPIImpl) HasCode(ctx context.Context, address common.Address, blockNrOrHash rpc.BlockNumberOrHash) (_ bool, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return false, fmt.Errorf("hasCode cannot open tx: %w", err)
 	}
 	defer tx.Rollback()
 
-	blockNumber, _, latest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, tx, api._blockReader)
+	blockNumber, _, latest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
 	if err != nil {
 		return false, err
 	}
 
 	err = api.BaseAPI.checkPruneState(ctx, tx, blockNumber)
-	if err != nil {
-		return false, err
-	}
-
-	err = rpchelper.CheckBlockExecuted(tx, blockNumber)
 	if err != nil {
 		return false, err
 	}

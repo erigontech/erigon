@@ -19,7 +19,6 @@ package protocol
 import (
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/holiman/uint256"
 
@@ -37,9 +36,10 @@ import (
 // boundaries and fee settlement; the EVM executes each individual frame.
 // A non-nil validation tracer limits execution to the pool's validation prefix
 // and causes all simulated changes to be reverted.
-func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refunds, gasBailout bool, validation *frameValidationTracer) (result *evmtypes.ExecutionResult, err error) {
+func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refunds bool, validation *frameValidationTracer) (result *evmtypes.ExecutionResult, err error) {
 	rules := st.evm.ChainRules()
-	if !rules.IsBogota {
+	// Frame fee accounting uses the block's execution base fee, which AuRa can waive for certified senders.
+	if !rules.IsBogota || rules.IsAura {
 		return nil, types.ErrTxTypeNotSupported
 	}
 	intrinsic, floor, limits, err := tx.GasLimits()
@@ -50,69 +50,28 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 		return nil, err
 	}
 	sender := accounts.InternAddress(tx.SenderAddress)
-	nonce, err := st.state.GetNonce(sender)
-	if err != nil {
-		return nil, err
-	}
-	if tx.Nonce == math.MaxUint64 {
-		return nil, ErrNonceMax
-	}
-	if !tx.UsesLegacyNonce() {
-		// EIP-8250 requires the manager to be predeployed. Otherwise nonce writes
-		// create an empty account that finalization deletes, allowing replay.
-		exists, err := st.state.Exist(accounts.InternAddress(types.FrameNonceManager))
+	if st.msg.CheckNonce() {
+		nonce, err := st.state.GetNonce(sender)
 		if err != nil {
 			return nil, err
 		}
-		if !exists {
-			return nil, errors.New("nonce manager does not exist")
-		}
-	}
-	if st.msg.CheckNonce() && tx.UsesLegacyNonce() {
 		if nonce < tx.Nonce {
 			return nil, &nonceError{ErrNonceTooHigh, sender, tx.Nonce, nonce}
 		}
 		if nonce > tx.Nonce {
 			return nil, &nonceError{ErrNonceTooLow, sender, tx.Nonce, nonce}
 		}
-	} else if st.msg.CheckNonce() {
-		for _, key := range tx.NonceKeys {
-			sequence, err := st.state.GetState(accounts.InternAddress(types.FrameNonceManager), accounts.InternKey(types.FrameNonceSlot(tx.SenderAddress, key)))
-			if err != nil {
-				return nil, err
-			}
-			if sequence.LtUint64(tx.Nonce) {
-				return nil, fmt.Errorf("%w: key %s, tx: %d state: %s", ErrNonceTooHigh, key.String(), tx.Nonce, sequence.String())
-			}
-			if sequence.GtUint64(tx.Nonce) {
-				return nil, fmt.Errorf("%w: key %s, tx: %d state: %s", ErrNonceTooLow, key.String(), tx.Nonce, sequence.String())
-			}
+	}
+	baseFee, blobBaseFee := st.evm.Context.BaseFee, st.evm.Context.BlobBaseFee
+	if st.evm.Config().NoBaseFee && tx.Fees.MaxFee.IsZero() {
+		blobBaseFee.Clear()
+		if tx.Fees.TipCap.IsZero() {
+			baseFee.Clear()
 		}
 	}
-	skipFeeCheck := st.evm.Config().NoBaseFee && st.feeCap.IsZero() && st.tipCap.IsZero()
-	if !skipFeeCheck {
-		if err := CheckEip1559TxGasFeeCap(sender, st.feeCap, st.tipCap, &st.evm.Context.BaseFee, st.isFree); err != nil {
-			return nil, err
-		}
-	}
-	skipBlobCheck := st.evm.Config().NoBaseFee && tx.Fees.BlobFeeCap.IsZero()
-	if tx.GetBlobGas() > 0 && !skipBlobCheck && tx.Fees.BlobFeeCap.Lt(&st.evm.Context.BlobBaseFee) {
-		return nil, ErrMaxFeePerBlobGas
-	}
-	// Execution and state gas are reserved at the fee cap; blob gas uses the
-	// current blob base fee. Approval debits this budget, and settlement returns
-	// unused gas and the difference from the effective execution gas price.
-	maxCost, overflow := u256.MulOverflow(u256.U64(limits.Total()), tx.Fees.FeeCap)
-	if overflow {
-		return nil, errors.New("frame transaction gas cost overflow")
-	}
-	blobCost, overflow := u256.MulOverflow(u256.U64(tx.GetBlobGas()), st.evm.Context.BlobBaseFee)
-	if overflow {
-		return nil, ErrInsufficientFunds
-	}
-	maxCost, overflow = u256.AddOverflow(maxCost, blobCost)
-	if overflow {
-		return nil, ErrInsufficientFunds
+	budget, err := tx.Fees.Budget(limits.Total(), tx.GetBlobGas(), &baseFee, &blobBaseFee)
+	if err != nil {
+		return nil, err
 	}
 	st.state.Prepare(rules, sender, st.evm.Context.Coinbase, accounts.NilAddress, vm.ActivePrecompiles(rules), nil)
 	if st.evm.Config().NoBAL {
@@ -120,23 +79,23 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 	}
 	snapshot := st.state.PushSnapshot()
 	defer st.state.PopSnapshot(snapshot)
-	ctx := st.state.NewFrameContext(tx, maxCost)
-	ctx.LegacyNonce = nonce
-	ctx.GasBailout = gasBailout
+	ctx := st.state.NewFrameContext(tx, budget.MaxCost)
 	st.evm.FrameContext = ctx
 	defer func() {
 		st.evm.FrameContext = nil
 		// Transaction rejection and mempool simulation undo every frame's changes.
-		// Ordinary execution failures use the frame or batch snapshot instead,
-		// preserving approvals and nonce consumption from earlier successful frames.
+		// A failure within an accepted transaction rolls back to the start of
+		// the frame or its atomic batch.
 		if err != nil || validation != nil {
 			st.state.RevertToSnapshot(snapshot, err)
 		}
 	}()
 	st.evm.BlobHashes = tx.BlobVersionedHashes
-	st.evm.GasPrice = *st.msg.GasPrice()
+	st.evm.GasPrice = budget.GasPrice
 	// Tracers need one transaction root with frames as ordered children. This
-	// synthetic call emits hooks only; it does not execute code or add EVM depth.
+	// synthetic call emits hooks and records the root for the trace index; it does
+	// not execute code or add EVM depth.
+	st.evm.TraceFrame(sender, vm.FrameEntryPoint)
 	if tracer := st.evm.Config().Tracer; tracer.HasEnterHook() || tracer.HasExitHook() {
 		tracer.EmitEnter(0, byte(vm.CALL), sender, vm.FrameEntryPoint, false, nil, limits, uint256.Int{}, nil)
 		defer func() {
@@ -176,7 +135,7 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 		if readErr := st.state.StateReadError(); readErr != nil {
 			return nil, readErr
 		}
-		if errors.Is(frameErr, vm.ErrIntraBlockStateFailed) {
+		if errors.Is(frameErr, vm.ErrTransactionStateFailed) {
 			return nil, frameErr
 		}
 		if validation != nil && validation.err != nil {
@@ -191,9 +150,9 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 			ctx.Receipts[i].Logs = st.state.LogsSince(logStart)
 		} else {
 			lastErr = frameErr
-			// A failed VERIFY rejects the transaction. Other frame failures remain
-			// receipt outcomes and allow later frames to run, subject to atomic batches.
-			if frame.Mode == types.FrameVerify {
+			// A failed VERIFY or PROOF rejects the transaction. Other failures affect the
+			// receipts and the rollback boundary without invalidating the transaction.
+			if frame.Mode == types.FrameVerify || frame.Mode == types.FrameProof {
 				return nil, fmt.Errorf("verification frame %d failed: %w", i, frameErr)
 			}
 		}
@@ -239,46 +198,29 @@ func (st *TxnExecutor) executeFrameTransaction(tx *types.FrameTransaction, refun
 		used.State += receipt.GasUsed.State
 	}
 	var refund uint64
-	if refunds && !gasBailout {
+	if refunds {
 		refund = min(st.state.GetRefund(), used.Total()/params.RefundQuotientEIP3529)
 	}
 	// Refunds reduce the payer's fee, but do not free block execution capacity.
-	// The calldata floor applies to execution gas; state gas is paid in addition.
+	// Apply the floor for RLP-encoded frames to execution gas before adding state gas.
 	blockExecution := max(used.Execution, floor)
 	paidExecution := floor
 	if used.Execution > refund {
 		paidExecution = max(used.Execution-refund, floor)
 	}
 	paid := paidExecution + used.State
-	fee := u256.Mul(u256.U64(paid), *st.gasPrice)
-	change := u256.Sub(maxCost, u256.Add(fee, blobCost))
-	if !gasBailout {
-		if err := st.state.AddBalance(ctx.Payer, change, tracing.BalanceIncreaseGasReturn); err != nil {
-			return nil, err
-		}
+	gasFee, tipPaid := budget.Settle(paid, &baseFee, &tx.Fees.TipCap)
+	change := u256.Sub(budget.MaxCost, u256.Add(gasFee, budget.BlobCost))
+	if err := st.state.AddBalance(ctx.Payer, change, tracing.BalanceIncreaseGasReturn); err != nil {
+		return nil, err
 	}
-	tip := tx.GetEffectiveGasTip(&st.evm.Context.BaseFee)
-	tipped := u256.Mul(u256.U64(paid), tip)
-	if !st.noFeeBurnAndTip {
-		if err := st.state.AddBalance(st.evm.Context.Coinbase, tipped, tracing.BalanceIncreaseRewardTransactionFee); err != nil {
-			return nil, err
-		}
+	tipped, err := st.payCoinbaseAmount(tipPaid)
+	if err != nil {
+		return nil, err
 	}
-	var burned uint256.Int
-	var burnAddress accounts.Address
-	if !st.isFree {
-		burnAddress = st.evm.ChainConfig().GetBurntContract(st.evm.Context.BlockNumber)
-	}
-	if !burnAddress.IsNil() {
-		burned = u256.Mul(u256.U64(paid), st.evm.Context.BaseFee)
-		if rules.IsAura && rules.IsPrague {
-			burned = u256.Add(burned, blobCost)
-		}
-		if !st.noFeeBurnAndTip {
-			if err := st.state.AddBalance(burnAddress, burned, tracing.BalanceChangeUnspecified); err != nil {
-				return nil, err
-			}
-		}
+	burned, burnAddress, err := st.burnFees(paid, budget.BlobCost)
+	if err != nil {
+		return nil, err
 	}
 	if err := st.gp.ConsumeExecution(blockExecution); err != nil {
 		return nil, err

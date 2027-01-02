@@ -47,8 +47,10 @@ type envelopeTestP2P struct {
 	host host.Host
 }
 
-func (p *envelopeTestP2P) Host() host.Host                  { return p.host }
-func (p *envelopeTestP2P) SetDialPolicy(func(peer.ID) bool) {}
+func (p *envelopeTestP2P) Host() host.Host                    { return p.host }
+func (p *envelopeTestP2P) SetDialPolicy(func(peer.ID) bool)   {}
+func (p *envelopeTestP2P) SetRefusePolicy(func(peer.ID) bool) {}
+func (p *envelopeTestP2P) PeerHeads() *p2p.PeerHeads          { return p2p.NewPeerHeads(p.host.Network()) }
 
 type connectedEnvelopeSentinel struct {
 	sentinelproto.SentinelClient
@@ -111,4 +113,8 @@ func TestBackwardBeaconDownloaderBansInvalidEnvelopeWithOnePeer(t *testing.T) {
 	require.Empty(t, envelopes)
 	require.True(t, node.Peers().BanStatus(remote.ID()))
 	require.Equal(t, network.NotConnected, local.Network().Connectedness(remote.ID()))
+}
+
+func (*connectedEnvelopeSentinel) RewardPeer(context.Context, *sentinelproto.Peer, ...grpc.CallOption) (*sentinelproto.EmptyMessage, error) {
+	return &sentinelproto.EmptyMessage{}, nil
 }

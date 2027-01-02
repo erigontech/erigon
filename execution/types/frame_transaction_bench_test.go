@@ -18,37 +18,109 @@ package types
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
 )
 
+func BenchmarkFrameTransactionEncodingSize(b *testing.B) {
+	for _, size := range []int{0, 128 << 10} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			tx := FrameTransaction{
+				Frames: []Frame{{Data: make([]byte, size)}},
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				tx.EncodingSize()
+			}
+		})
+	}
+}
+
+func BenchmarkFrameTransactionGasLimits(b *testing.B) {
+	tx := FrameTransaction{Frames: []Frame{{Data: []byte{0, 1}}}}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, _, err := tx.GasLimits(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkFrameTransactionValidate(b *testing.B) {
-	for name, scheme := range map[string]uint8{"secp256k1": FrameSignatureSecp256k1, "p256": FrameSignatureP256} {
-		b.Run(name, func(b *testing.B) {
-			tx, _ := signedFrameTransaction(b, scheme)
-			b.Run("repeated", func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					if err := tx.Validate(); err != nil {
-						b.Fatal(err)
-					}
+	tx, _ := signedFrameTransaction(b, nil)
+	b.Run("repeated", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := tx.Validate(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	var encoded bytes.Buffer
+	require.NoError(b, tx.MarshalBinary(&encoded))
+	b.Run("decoded", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			decoded, err := DecodeTransaction(encoded.Bytes())
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := decoded.(*FrameTransaction).Validate(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
+	for _, mixed := range []bool{false, true} {
+		b.Run(fmt.Sprintf("mixed=%t", mixed), func(b *testing.B) {
+			tx := &FrameTransaction{Frames: []Frame{{}}}
+			if mixed {
+				tx, _ = signedFrameTransaction(b, nil)
+				hash := tx.SigningHash(nil)
+				copy(tx.Frames[0].Data[34:66], hash[:])
+			}
+			claimKey, claimMsg := common.Hash{1}, common.Hash{}
+			proof := NewFrameClaim(common.Address{}, claimKey[:], claimMsg[:]).ProofFrame(make([]byte, 128<<10), 10_000)
+			tx.Frames = append([]Frame{proof}, tx.Frames...)
+			require.NoError(b, tx.Validate())
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := tx.Validate(); err != nil {
+					b.Fatal(err)
 				}
-			})
+			}
+		})
+	}
+}
+
+func BenchmarkFrameTransactionExecutionSetup(b *testing.B) {
+	for _, size := range []int{0, 128 << 10} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			tx, _ := signedFrameTransaction(b, bytes.Repeat([]byte{1}, size))
 			var encoded bytes.Buffer
 			require.NoError(b, tx.MarshalBinary(&encoded))
-			b.Run("decoded", func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					decoded, err := DecodeTransaction(encoded.Bytes())
-					if err != nil {
-						b.Fatal(err)
-					}
-					if err := decoded.(*FrameTransaction).Validate(); err != nil {
-						b.Fatal(err)
-					}
+			signer := LatestSignerForChainID(&tx.ChainID)
+			rules := &chain.Rules{IsBogota: true, ChainID: &tx.ChainID}
+			b.ReportAllocs()
+			for b.Loop() {
+				decoded, err := DecodeTransaction(encoded.Bytes())
+				if err != nil {
+					b.Fatal(err)
 				}
-			})
+				if _, err := decoded.Sender(*signer); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := decoded.AsMessage(*signer, nil, rules); err != nil {
+					b.Fatal(err)
+				}
+			}
 		})
 	}
 }

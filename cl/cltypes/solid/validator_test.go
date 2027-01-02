@@ -47,7 +47,7 @@ func TestValidator(t *testing.T) {
 	validator := NewValidatorFromParameters(pubKey, withdrawalCred, effectiveBalance, slashed, activationEligibilityEpoch, activationEpoch, exitEpoch, withdrawableEpoch)
 
 	// Testing the Get methods
-	assert.Equal(t, pubKey, validator.PublicKey())
+	assert.Equal(t, pubKey[:], validator.PublicKeyBytes())
 	assert.Equal(t, withdrawalCred, validator.WithdrawalCredentials())
 	assert.Equal(t, effectiveBalance, validator.EffectiveBalance())
 	assert.Equal(t, slashed, validator.Slashed())
@@ -111,8 +111,8 @@ func TestValidatorSetRejectsNegativeIndex(t *testing.T) {
 	for range 3 {
 		set.Append(NewValidator())
 	}
-	wrapping := math.MinInt64 / validatorSize * 2
-	require.Positive(t, wrapping*validatorSize)
+	wrapping := math.MinInt64 / ValidatorSize * 2
+	require.Positive(t, wrapping*ValidatorSize)
 	for _, idx := range []int{-1, wrapping} {
 		require.PanicsWithValue(t, "ValidatorSet -- Get: out of bounds", func() { set.Get(idx) })
 		require.PanicsWithValue(t, "ValidatorSet -- Set: out of bounds", func() { set.Set(idx, NewValidator()) })

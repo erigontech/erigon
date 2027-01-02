@@ -21,12 +21,14 @@ package vm
 
 import (
 	"bytes"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"maps"
 	"math/big"
 	"math/bits"
+	"runtime"
 	"slices"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -34,6 +36,8 @@ import (
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/consensys/gnark-crypto/ecc/bls12-381/fr"
 	"github.com/consensys/gnark-crypto/ecc/bn254"
+	bn254fp "github.com/consensys/gnark-crypto/ecc/bn254/fp"
+	bn254fr "github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	evmone "github.com/erigontech/evmone_precompiles"
 	"github.com/holiman/uint256"
 
@@ -41,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/common/bitutil"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/blake2b"
+	libbls12381 "github.com/erigontech/erigon/common/crypto/bls12381"
 	libbn254 "github.com/erigontech/erigon/common/crypto/bn254"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/crypto/secp256r1"
@@ -48,20 +53,30 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 
 	//lint:ignore SA1019 Needed for precompile
 	"golang.org/x/crypto/ripemd160"
 )
 
-// PrecompiledContract is the basic interface for native Go contracts. The implementation
-// requires a deterministic gas count based on the input size of the Run method of the
-// contract.
+// PrecompiledContract is the input-dependent part of a native Go contract.
+// RequiredGas is charged before Run. State-dependent work belongs to
+// StatefulPrecompiledContract and is performed by RunPrecompiledContract.
 type PrecompiledContract interface {
-	RequiredGas(input []byte) uint64  // RequiredPrice calculates the contract gas use
-	Run(input []byte) ([]byte, error) // Run runs the precompiled contract
+	RequiredGas(input []byte) uint64
+	Run(input []byte) ([]byte, error)
 	Name() string
+}
+
+// StatefulPrecompiledContract adds a state-dependent step after a successful Run.
+// RunState receives the original input, Run's output and the remaining gas.
+// Only Run's result may be cached. RunState must run even on cache hits
+// because the state can change between calls.
+type StatefulPrecompiledContract interface {
+	RunState(ts *state.TransactionState, input, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -84,6 +99,7 @@ const (
 	forkCancun
 	forkPrague
 	forkOsaka
+	forkBogota
 	forkTierCount
 )
 
@@ -96,6 +112,8 @@ var forkSets [forkTierCount]mergedPrecompileSet
 
 func forkTierFor(chainRules *chain.Rules) forkTier {
 	switch {
+	case chainRules.IsBogota:
+		return forkBogota
 	case chainRules.IsOsaka:
 		return forkOsaka
 	case chainRules.IsPrague:
@@ -222,6 +240,12 @@ var PrecompiledContractsOsaka = PrecompiledContracts{
 	accounts.InternAddress(common.BytesToAddress([]byte{0x01, 0x00})): &p256Verify{eip7951: true},
 }
 
+var PrecompiledContractsBogota = func() PrecompiledContracts {
+	contracts := maps.Clone(PrecompiledContractsOsaka)
+	contracts[accounts.InternAddress(common.BytesToAddress([]byte{0x01}))] = &ecrecoverAccountCode{}
+	return contracts
+}()
+
 var (
 	PrecompiledAddressesHomestead []accounts.Address
 	PrecompiledAddressesByzantium []accounts.Address
@@ -244,12 +268,15 @@ func init() {
 		forkCancun:    {PrecompiledContractsCancun, &PrecompiledAddressesCancun},
 		forkPrague:    {PrecompiledContractsPrague, &PrecompiledAddressesPrague},
 		forkOsaka:     {PrecompiledContractsOsaka, &PrecompiledAddressesOsaka},
+		forkBogota:    {PrecompiledContractsBogota, nil},
 	} {
 		for address, p := range tierSet.contracts {
 			tierSet.contracts[address] = cachePrecompile(p, forkTier(tier), address.Value())
 		}
 		forkSets[tier] = mergedPrecompileSet{tierSet.contracts, slices.Collect(maps.Keys(tierSet.contracts))}
-		*tierSet.addresses = forkSets[tier].addresses
+		if tierSet.addresses != nil {
+			*tierSet.addresses = forkSets[tier].addresses
+		}
 	}
 }
 
@@ -259,12 +286,11 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
 	return forkSets[forkTierFor(rules)].addresses
 }
 
-// RunPrecompiledContract runs and evaluates the output of a precompiled contract.
-// It returns
-// - the returned bytes,
-// - the _remaining_ gas,
-// - any error that occurred
-func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+// RunPrecompiledContract charges the input-dependent gas, runs the precompile,
+// then performs its optional state-dependent step. That step requires a non-nil ts.
+// It returns the output, remaining gas, and any error. Paid charges are deducted
+// even on error; the caller burns any remaining execution gas on exceptional halt.
+func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ts *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas.Execution < gasCost {
 		return nil, suppliedGas, ErrOutOfGas
@@ -276,20 +302,35 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 		tracer.EmitGasChange(suppliedGas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
 	output, err := p.Run(input)
-	return output, remaining, err
+	if err != nil {
+		return output, remaining, err
+	}
+	if stateful, ok := p.(StatefulPrecompiledContract); ok {
+		return stateful.RunState(ts, input, output, remaining, tracer)
+	}
+	return output, remaining, nil
+}
+
+// outputAppender is a precompile that can append its output to a reused buffer. dst must not overlap
+// input. The result is memory the caller may write.
+type outputAppender interface {
+	RunAppend(dst, input []byte) ([]byte, error)
 }
 
 // ECRECOVER implemented as a native contract.
 type ecrecover struct{}
+
+const ecRecoverInputLength = 128
 
 func (c *ecrecover) RequiredGas(input []byte) uint64 {
 	return params.EcrecoverGas
 }
 
 func (c *ecrecover) Run(input []byte) ([]byte, error) {
-	const ecRecoverInputLength = 128
+	return c.RunAppend(nil, input)
+}
 
-	input = common.RightPadBytes(input, ecRecoverInputLength)
+func validEcrecoverInput(input []byte) bool {
 	// "input" is (hash, v, r, s), each 32 bytes
 	// but for ecrecover we want (r, s, v)
 
@@ -298,27 +339,108 @@ func (c *ecrecover) Run(input []byte) ([]byte, error) {
 	v := input[63] - 27
 
 	// tighter sig s values input homestead only apply to txn sigs
-	if bitutil.TestBytes(input[32:63]) || !crypto.TransactionSignatureIsValid(v, r, s, true /* allowPreEip2s */) {
-		return nil, nil
+	return !bitutil.TestBytes(input[32:63]) && crypto.TransactionSignatureIsValid(v, r, s, true /* allowPreEip2s */)
+}
+
+func (c *ecrecover) RunAppend(dst, input []byte) ([]byte, error) {
+	input = common.RightPadBytes(input, ecRecoverInputLength)
+	if !validEcrecoverInput(input) {
+		return dst, nil
 	}
 	// We must make sure not to modify the 'input', so placing the 'v' along with
 	// the signature needs to be done on a new allocation
 	var sig [65]byte
 	copy(sig[:], input[64:128])
-	sig[64] = v
+	sig[64] = input[63] - 27
 	// v needs to be at the end for libsecp256k1
 	pubKey, err := crypto.Ecrecover(input[:32], sig[:])
 	// make sure the public key is a valid one
 	if err != nil {
-		return nil, nil
+		return dst, nil
 	}
 
 	// the first byte of pubkey is bitcoin heritage
-	return common.LeftPadBytes(crypto.Keccak256(pubKey[1:])[12:], 32), nil
+	h := crypto.Keccak256Hash(pubKey[1:])
+	var pad [12]byte
+	return append(append(slices.Grow(dst, 32), pad[:]...), h[12:]...), nil
 }
 
 func (c *ecrecover) Name() string {
 	return "ECREC"
+}
+
+type ecrecoverAccountCode struct {
+	ecrecover
+}
+
+func (*ecrecoverAccountCode) RunState(ts *state.TransactionState, input, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+	if len(output) == 0 {
+		return nil, gas, nil
+	}
+	signer := accounts.InternAddress(common.BytesToAddress(output))
+	accessGas := codeAccessGas(ts, signer, tracer)
+	remaining, _, ok := useMdGas(gas, accessGas, mdgas.ExecutionGas, tracer, tracing.GasChangeCallPrecompiledContract)
+	if !ok {
+		return nil, gas, ErrOutOfGas
+	}
+	recordCodeAccess(ts, signer, tracer)
+	allowed, err := ecrecoverCodeAllowed(ts, signer)
+	if err != nil {
+		return nil, remaining, stateFailed(err)
+	}
+	if !allowed && !hasEcrecoverVouch(ts, signer, input) {
+		return nil, remaining, nil
+	}
+	return output, remaining, nil
+}
+
+// ecrecoverCodeAllowed reads the code only when its size fits a delegation indicator.
+func ecrecoverCodeAllowed(ts *state.TransactionState, signer accounts.Address) (bool, error) {
+	size, err := ts.GetCodeSize(signer)
+	if err != nil || size != types.DelegateDesignationCodeSize {
+		return size == 0, err
+	}
+	code, err := ts.GetCode(signer)
+	return types.EcrecoverCodeAllowed(code), err
+}
+
+var ecrecoverVouchPrefix = crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
+
+func hasEcrecoverVouch(ts *state.TransactionState, signer accounts.Address, input []byte) bool {
+	// Deriving the vouch key costs two Keccak permutations even on a recovery cache hit.
+	if !ts.HasTransientSlots(signer) {
+		return false
+	}
+
+	// A vouch covers the 128 bytes ECRECOVER reads. Inputs share a vouch if they
+	// match after right-padding with zeros or truncation to that length.
+	var preimage [len(ecrecoverVouchPrefix) + ecRecoverInputLength]byte
+	copy(preimage[:], ecrecoverVouchPrefix[:])
+	copy(preimage[len(ecrecoverVouchPrefix):], input)
+	key := state.TransientKey(crypto.Keccak256Hash(preimage[:]).U256())
+	vouch := ts.GetTransientState(signer, &key)
+	return !vouch.IsZero()
+}
+
+func codeAccessGas(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) uint64 {
+	if tracer != nil && tracer.OnAccountAccess != nil {
+		tracer.OnAccountAccess(address)
+	}
+	gasCost := params.ExtCodeWarmAccessGasEIP8038
+	if !ts.AddressInAccessList(address) {
+		gasCost += params.ColdAccountAccessCostEIP8038 - params.WarmStorageReadCostEIP2929
+	}
+	return gasCost
+}
+
+func recordCodeAccess(ts *state.TransactionState, address accounts.Address, tracer *tracing.Hooks) {
+	// A frame revert restores the address's previous warmth. The paid read
+	// remains in the block access list.
+	ts.AddAddressToAccessList(address)
+	ts.MarkAddressAccess(address, false)
+	if tracer != nil && tracer.OnAccountRead != nil {
+		tracer.OnAccountRead(address)
+	}
 }
 
 // SHA256 implemented as a native contract.
@@ -333,8 +455,12 @@ func (c *sha256hash) RequiredGas(input []byte) uint64 {
 }
 
 func (c *sha256hash) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *sha256hash) RunAppend(dst, input []byte) ([]byte, error) {
 	h := sha256.Sum256(input)
-	return h[:], nil
+	return append(dst, h[:]...), nil
 }
 
 func (c *sha256hash) Name() string {
@@ -353,11 +479,15 @@ func (c *ripemd160hash) RequiredGas(input []byte) uint64 {
 }
 
 func (c *ripemd160hash) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *ripemd160hash) RunAppend(dst, input []byte) ([]byte, error) {
 	ripemd := ripemd160.New()
 	ripemd.Write(input)
-	// Pre-allocate 32 bytes with 12-byte zero prefix for left-padding.
-	// Sum appends the 20-byte hash after the prefix.
-	return ripemd.Sum(make([]byte, 12, 32)), nil
+	// Sum appends the 20-byte hash after a 12-byte zero prefix for left-padding.
+	var pad [12]byte
+	return ripemd.Sum(append(slices.Grow(dst, 32), pad[:]...)), nil
 }
 
 func (c *ripemd160hash) Name() string {
@@ -536,7 +666,61 @@ var (
 	errModExpModulusLengthTooLarge  = errors.New("modulus length is too large")
 )
 
+// modExpInversions are 32-byte primes p for which MODEXP with exponent p-2 is answered as an inverse: base^(p-2)
+// mod p is the inverse of base for a prime p, and 0 for base 0. PLONK verifiers invert BN254 scalars this way.
+var modExpInversions = []modExpInversion{
+	newModExpInversion(bn254fr.Modulus(), func(b []byte) [32]byte { var x bn254fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(bn254fp.Modulus(), func(b []byte) [32]byte { var x bn254fp.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	newModExpInversion(fr.Modulus(), func(b []byte) [32]byte { var x fr.Element; return x.Inverse(x.SetBytes(b)).Bytes() }),
+	bigModExpInversion(crypto.S256().Params().P),
+	bigModExpInversion(crypto.S256().Params().N),
+	bigModExpInversion(elliptic.P256().Params().P),
+	bigModExpInversion(elliptic.P256().Params().N),
+}
+
+type modExpInversion struct {
+	mod, exp []byte
+	inverse  func(base []byte) [32]byte
+}
+
+func newModExpInversion(p *big.Int, inverse func(base []byte) [32]byte) modExpInversion {
+	return modExpInversion{mod: p.Bytes(), exp: new(big.Int).Sub(p, big.NewInt(2)).Bytes(), inverse: inverse}
+}
+
+// bigModExpInversion inverts with math/big, which the gnark elements of these fields call anyway.
+func bigModExpInversion(p *big.Int) modExpInversion {
+	return newModExpInversion(p, func(b []byte) (out [32]byte) {
+		if x := new(big.Int).ModInverse(new(big.Int).SetBytes(b), p); x != nil {
+			x.FillBytes(out[:])
+		}
+		return out
+	})
+}
+
+// modExpInverse returns the inverse routine when mod is one of modExpInversions and exp is that prime minus 2,
+// ignoring leading zero bytes.
+func modExpInverse(exp, mod []byte) func(base []byte) [32]byte {
+	if len(mod) < 32 || len(exp) < 32 {
+		return nil
+	}
+	modHigh, expHigh := mod[:len(mod)-32], exp[:len(exp)-32]
+	mod, exp = mod[len(mod)-32:], exp[len(exp)-32:]
+	for i := range modExpInversions {
+		if bytes.Equal(mod, modExpInversions[i].mod) && bytes.Equal(exp, modExpInversions[i].exp) {
+			if bitutil.TestBytes(modHigh) || bitutil.TestBytes(expHigh) {
+				return nil
+			}
+			return modExpInversions[i].inverse
+		}
+	}
+	return nil
+}
+
 func (c *bigModExp) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bigModExp) RunAppend(dst, input []byte) ([]byte, error) {
 	// TODO: This can be done without any allocation.
 	header := getData(input, 0, 3*32)
 	var (
@@ -564,7 +748,7 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 
 	// Handle a special case when mod length is zero
 	if modLen == 0 && modLenHighBitsAreZero {
-		return []byte{}, nil
+		return dst, nil
 	}
 
 	if !baseLenHighBitsAreZero || !expLenHighBitsAreZero || !modLenHighBitsAreZero {
@@ -581,8 +765,9 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	exp := getData(input, baseLen, expLen)
 	mod := getData(input, baseLen+expLen, modLen)
 
-	// Allocate the result buffer once, zero-filled.
-	result := make([]byte, modLen)
+	n := len(dst)
+	dst = append(dst, make([]byte, modLen)...)
+	result := dst[n:]
 	smallExp := len(exp) > 0 && !bitutil.TestBytes(exp[:len(exp)-1])
 	switch {
 	case !bitutil.TestBytes(mod[:len(mod)-1]) && mod[len(mod)-1] <= 1:
@@ -590,88 +775,38 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case modLen > 32 && smallExp:
-		// For small exponents (≤255) with large moduli (>256 bits), use Go's math/big
-		// directly. evmone uses Montgomery multiplication whose O(n²) setup (converting
-		// to Montgomery form) doesn't pay off when the exponent only needs a few squarings.
+	case modLen > 32 && smallExp && (exp[len(exp)-1] <= 1 || modLen > 192), largeModExpPrefersBigInt(exp, mod):
+		// math/big computes exponent 1 as a single remainder, while evmone converts the base into
+		// Montgomery form. Above 1536-bit moduli, math/big is faster for the smallest exponents.
 		baseBig := new(big.Int).SetBytes(base)
 		expBig := new(big.Int).SetBytes(exp)
 		modBig := new(big.Int).SetBytes(mod)
 		baseBig.Exp(baseBig, expBig, modBig).FillBytes(result)
-	case smallExp && modexpU256Applicable(base, mod):
-		// A fixed-width uint256 square-and-multiply avoids evmone's fixed cost (the cgo
-		// call and the Montgomery conversions) but costs more per exponent bit.
-		modexpU256(result, base, exp, mod)
+	case smallExp && baseLen <= 32 && modLen <= 32:
+		// uint256 avoids evmone's fixed cost (the cgo call and the Montgomery conversions)
+		// but costs more per exponent bit.
+		var b, e, m uint256.Int
+		b.SetBytes(base)
+		e.SetUint64(uint64(exp[len(exp)-1]))
+		m.SetBytes(mod)
+		b.ExpMod(&b, &e, &m).WriteToSlice(result)
 	default:
-		evmone.ModExp(result, base, exp, mod)
-	}
-	return result, nil
-}
-
-// modexpU256Applicable reports whether modexpU256 may be used for these operands,
-// and whether it is worth using. The base must fit in 256 bits — uint256.SetBytes
-// silently truncates above that — and the modulus must lie in [2^192, 2^256):
-// below 2^192 uint256.Reciprocal yields no reciprocal, every modular multiply
-// degrades into a full division, and evmone wins by around 3x.
-func modexpU256Applicable(base, mod []byte) bool {
-	if len(base) > 32 || len(mod) > 32 || len(mod) <= 24 {
-		return false
-	}
-	return bitutil.TestBytes(mod[:len(mod)-24])
-}
-
-// modexpU256 computes base^exp mod modulus and writes the big-endian result into
-// dst, which must be len(modulus) zero bytes. Operands must satisfy
-// modexpU256Applicable; the exponent may be any length.
-//
-// It is a fixed-width uint256 left-to-right square-and-multiply using a
-// precomputed reciprocal, so each modular multiply is a multiply+reduce with no
-// division and no heap allocation.
-func modexpU256(dst, base, exp, mod []byte) {
-	// Operands are padded to their declared field widths, which EIP-7823 caps at
-	// 1024 bytes. The loops below cost the field width, not the value, so the
-	// two degenerate results are taken before entering them.
-	for len(exp) >= 8 && binary.BigEndian.Uint64(exp) == 0 {
-		exp = exp[8:]
-	}
-	for len(exp) > 0 && exp[0] == 0 {
-		exp = exp[1:]
-	}
-	if len(exp) == 0 {
-		dst[len(dst)-1] = 1 // exponent 0 and m > 1, so the result is 1 — including 0^0
-		return
-	}
-
-	var m, b uint256.Int
-	m.SetBytes(mod)
-	b.SetBytes(base)
-	b.Mod(&b, &m)
-	if b.IsZero() {
-		return // 0^exp with exp > 0; dst is already zero
-	}
-	mu := uint256.Reciprocal(&m)
-
-	// started stays false until the first set exponent bit, so leading zero bits
-	// of the top byte cost no squarings. It is always set by the end: exp[0] != 0.
-	var result uint256.Int
-	started := false
-	for _, by := range exp {
-		for bit := 7; bit >= 0; bit-- {
-			if started {
-				result.MulModWithReciprocal(&result, &result, &m, &mu) // square
-			}
-			if (by>>uint(bit))&1 == 1 {
-				if !started {
-					started = true
-					result.Set(&b) // result was 1, so 1*b = b
-				} else {
-					result.MulModWithReciprocal(&result, &b, &m, &mu) // multiply
-				}
-			}
+		if inverse := modExpInverse(exp, mod); inverse != nil {
+			out := inverse(base)
+			copy(result[modLen-32:], out[:])
+		} else {
+			evmone.ModExp(result, base, exp, mod)
 		}
 	}
-	b32 := result.Bytes32()
-	copy(dst, b32[32-len(dst):])
+	return dst, nil
+}
+
+// math/big is faster than evmone on amd64 for large odd moduli with exponents of 16 bytes and more,
+// where its 4-bit window pays off. On arm64 evmone stays faster. It is also faster for a power-of-two
+// modulus, so even moduli keep evmone.
+func largeModExpPrefersBigInt(exp, mod []byte) bool {
+	return runtime.GOARCH == "amd64" && len(mod) >= 512 && len(exp) >= 16 && mod[len(mod)-1]&1 == 1 &&
+		len(bytes.TrimLeft(mod, "\x00")) >= 512 && len(bytes.TrimLeft(exp, "\x00")) >= 16
 }
 
 func (c *bigModExp) Name() string {
@@ -680,7 +815,7 @@ func (c *bigModExp) Name() string {
 
 // runBn254Add implements the Bn254Add precompile, referenced by both
 // Byzantium and Istanbul operations.
-func runBn254Add(input []byte) ([]byte, error) {
+func runBn254Add(dst, input []byte) ([]byte, error) {
 	x := bn254.G1Affine{}
 	err := libbn254.UnmarshalCurvePointG1(getData(input, 0, 64), &x)
 	if err != nil {
@@ -692,7 +827,8 @@ func runBn254Add(input []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return libbn254.MarshalCurvePointG1(x.Add(&x, &y)), nil
+	sum := libbn254.AddG1(&x, &y)
+	return libbn254.AppendCurvePointG1(dst, &sum), nil
 }
 
 // bn254Add implements a native elliptic curve point addition conforming to
@@ -705,7 +841,11 @@ func (c *bn254AddIstanbul) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bn254AddIstanbul) Run(input []byte) ([]byte, error) {
-	return runBn254Add(input)
+	return runBn254Add(nil, input)
+}
+
+func (c *bn254AddIstanbul) RunAppend(dst, input []byte) ([]byte, error) {
+	return runBn254Add(dst, input)
 }
 
 func (c *bn254AddIstanbul) Name() string {
@@ -722,7 +862,11 @@ func (c *bn254AddByzantium) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bn254AddByzantium) Run(input []byte) ([]byte, error) {
-	return runBn254Add(input)
+	return runBn254Add(nil, input)
+}
+
+func (c *bn254AddByzantium) RunAppend(dst, input []byte) ([]byte, error) {
+	return runBn254Add(dst, input)
 }
 
 func (c *bn254AddByzantium) Name() string {
@@ -731,16 +875,16 @@ func (c *bn254AddByzantium) Name() string {
 
 // runBn254ScalarMul implements the Bn254ScalarMul precompile, referenced by
 // both Byzantium and Istanbul operations.
-func runBn254ScalarMul(input []byte) ([]byte, error) {
+func runBn254ScalarMul(dst, input []byte) ([]byte, error) {
 	x := bn254.G1Affine{}
 	err := libbn254.UnmarshalCurvePointG1(getData(input, 0, 64), &x)
 	if err != nil {
 		return nil, err
 	}
 	if x.IsInfinity() {
-		return make([]byte, 64), nil
+		return append(dst, make([]byte, 64)...), nil
 	}
-	return libbn254.MarshalCurvePointG1(x.ScalarMultiplication(&x, new(big.Int).SetBytes(getData(input, 64, 32)))), nil
+	return libbn254.AppendCurvePointG1(dst, x.ScalarMultiplication(&x, new(big.Int).SetBytes(getData(input, 64, 32)))), nil
 }
 
 // bn254ScalarMulIstanbul implements a native elliptic curve scalar
@@ -753,7 +897,11 @@ func (c *bn254ScalarMulIstanbul) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bn254ScalarMulIstanbul) Run(input []byte) ([]byte, error) {
-	return runBn254ScalarMul(input)
+	return runBn254ScalarMul(nil, input)
+}
+
+func (c *bn254ScalarMulIstanbul) RunAppend(dst, input []byte) ([]byte, error) {
+	return runBn254ScalarMul(dst, input)
 }
 
 func (c *bn254ScalarMulIstanbul) Name() string {
@@ -770,7 +918,11 @@ func (c *bn254ScalarMulByzantium) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bn254ScalarMulByzantium) Run(input []byte) ([]byte, error) {
-	return runBn254ScalarMul(input)
+	return runBn254ScalarMul(nil, input)
+}
+
+func (c *bn254ScalarMulByzantium) RunAppend(dst, input []byte) ([]byte, error) {
+	return runBn254ScalarMul(dst, input)
 }
 
 func (c *bn254ScalarMulByzantium) Name() string {
@@ -814,8 +966,20 @@ func runBn254Pairing(input []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// A pair with the identity on either side contributes one to the product.
+		if ai.IsInfinity() || bi.IsInfinity() {
+			continue
+		}
 		as = append(as, ai)
 		bs = append(bs, bi)
+	}
+	switch len(as) {
+	case 0:
+		return true32Byte, nil
+	case 1:
+		// The pairing is non-degenerate on the prime-order subgroups the decoding checked,
+		// so one pair of points other than the identity never pairs to one.
+		return false32Byte, nil
 	}
 
 	success, err := bn254.PairingCheck(as, bs)
@@ -886,6 +1050,10 @@ var (
 )
 
 func (c *blake2F) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *blake2F) RunAppend(dst, input []byte) ([]byte, error) {
 	// Make sure the input is valid (correct length and final flag)
 	if len(input) != blake2FInputLength {
 		return nil, errBlake2FInvalidInputLength
@@ -916,12 +1084,11 @@ func (c *blake2F) Run(input []byte) ([]byte, error) {
 	// Execute the compression function, extract and return the result
 	blake2b.F(&h, m, t, final, rounds)
 
-	output := make([]byte, 64)
+	dst = slices.Grow(dst, 64)
 	for i := range 8 {
-		offset := i * 8
-		binary.LittleEndian.PutUint64(output[offset:offset+8], h[i])
+		dst = binary.LittleEndian.AppendUint64(dst, h[i])
 	}
-	return output, nil
+	return dst, nil
 }
 
 func (c *blake2F) Name() string {
@@ -944,6 +1111,10 @@ func (c *bls12381G1Add) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381G1Add) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381G1Add) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 G1Add precompile.
 	// > G1 addition call expects `256` bytes as an input that is interpreted as byte concatenation of two G1 points (`128` bytes each).
 	// > Output is an encoding of addition operation result - single G1 point (`128` bytes).
@@ -962,10 +1133,10 @@ func (c *bls12381G1Add) Run(input []byte) ([]byte, error) {
 	}
 
 	// Compute r = p_0 + p_1
-	p0.Add(&p0, &p1)
+	r := libbls12381.AddG1(&p0, &p1)
 
 	// Encode the G1 point result into 128 bytes
-	return encodePointG1(&p0), nil
+	return appendPointG1(dst, &r), nil
 }
 
 func (c *bls12381G1Add) Name() string {
@@ -995,6 +1166,10 @@ func (c *bls12381G1MultiExp) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381G1MultiExp) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 G1MultiExp precompile.
 	// G1 multiplication call expects `160*k` bytes as an input that is interpreted as byte concatenation of `k` slices each of them being a byte concatenation of encoding of G1 point (`128` bytes) and encoding of a scalar value (`32` bytes).
 	// Output is an encoding of multiexponentiation operation result - single G1 point (`128` bytes).
@@ -1030,7 +1205,7 @@ func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
 	var r bls12381.G1Affine
 	if k == 1 {
 		scalarMulG1(&r, &points[0], &scalars[0])
-		return encodePointG1(&r), nil
+		return appendPointG1(dst, &r), nil
 	}
 	_, err := r.MultiExp(points, scalars, ecc.MultiExpConfig{})
 	if err != nil {
@@ -1038,7 +1213,7 @@ func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
 	}
 
 	// Encode the G1 point to 128 bytes
-	return encodePointG1(&r), nil
+	return appendPointG1(dst, &r), nil
 }
 
 func (c *bls12381G1MultiExp) Name() string {
@@ -1054,6 +1229,10 @@ func (c *bls12381G2Add) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381G2Add) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381G2Add) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 G2Add precompile.
 	// > G2 addition call expects `512` bytes as an input that is interpreted as byte concatenation of two G2 points (`256` bytes each).
 	// > Output is an encoding of addition operation result - single G2 point (`256` bytes).
@@ -1072,11 +1251,10 @@ func (c *bls12381G2Add) Run(input []byte) ([]byte, error) {
 	}
 
 	// Compute r = p_0 + p_1
-	var r bls12381.G2Affine
-	r.Add(&p0, &p1)
+	r := libbls12381.AddG2(&p0, &p1)
 
 	// Encode the G2 point into 256 bytes
-	return encodePointG2(&r), nil
+	return appendPointG2(dst, &r), nil
 }
 
 func (c *bls12381G2Add) Name() string {
@@ -1106,6 +1284,10 @@ func (c *bls12381G2MultiExp) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381G2MultiExp) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 G2MultiExp precompile logic
 	// > G2 multiplication call expects `288*k` bytes as an input that is interpreted as byte concatenation of `k` slices each of them being a byte concatenation of encoding of G2 point (`256` bytes) and encoding of a scalar value (`32` bytes).
 	// > Output is an encoding of multiexponentiation operation result - single G2 point (`256` bytes).
@@ -1141,7 +1323,7 @@ func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
 	var r bls12381.G2Affine
 	if k == 1 {
 		scalarMulG2(&r, &points[0], &scalars[0])
-		return encodePointG2(&r), nil
+		return appendPointG2(dst, &r), nil
 	}
 	_, err := r.MultiExp(points, scalars, ecc.MultiExpConfig{})
 	if err != nil {
@@ -1149,7 +1331,7 @@ func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
 	}
 
 	// Encode the G2 point to 256 bytes.
-	return encodePointG2(&r), nil
+	return appendPointG2(dst, &r), nil
 }
 
 func (c *bls12381G2MultiExp) Name() string {
@@ -1165,6 +1347,10 @@ func (c *bls12381Pairing) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381Pairing) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381Pairing) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 Pairing precompile logic.
 	// > Pairing call expects `384*k` bytes as an inputs that is interpreted as byte concatenation of `k` slices. Each slice has the following structure:
 	// > - `128` bytes of G1 point encoding
@@ -1206,15 +1392,13 @@ func (c *bls12381Pairing) Run(input []byte) ([]byte, error) {
 		p[i] = p1
 		q[i] = p2
 	}
-	// Prepare 32 byte output
-	out := make([]byte, 32)
-
-	// Compute pairing and set the result
+	// Compute pairing and append the 32-byte result
 	ok, err := bls12381.PairingCheck(p, q)
+	dst = append(dst, make([]byte, 32)...)
 	if err == nil && ok {
-		out[31] = 1
+		dst[len(dst)-1] = 1
 	}
-	return out, nil
+	return dst, nil
 }
 
 func (c *bls12381Pairing) Name() string {
@@ -1304,24 +1488,28 @@ func decodeBLS12381FieldElement(in []byte) (fp.Element, error) {
 	return fp.BigEndian.Element(&res)
 }
 
-// encodePointG1 encodes a point into 128 bytes.
-func encodePointG1(p *bls12381.G1Affine) []byte {
-	out := make([]byte, 128)
+// appendPointG1 appends the 128-byte encoding of a point.
+func appendPointG1(dst []byte, p *bls12381.G1Affine) []byte {
+	n := len(dst)
+	dst = append(dst, make([]byte, 128)...)
+	out := dst[n:]
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[16:]), p.X)
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[64+16:]), p.Y)
-	return out
+	return dst
 }
 
-// encodePointG2 encodes a point into 256 bytes.
-func encodePointG2(p *bls12381.G2Affine) []byte {
-	out := make([]byte, 256)
+// appendPointG2 appends the 256-byte encoding of a point.
+func appendPointG2(dst []byte, p *bls12381.G2Affine) []byte {
+	n := len(dst)
+	dst = append(dst, make([]byte, 256)...)
+	out := dst[n:]
 	// encode x
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[16:16+48]), p.X.A0)
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[80:80+48]), p.X.A1)
 	// encode y
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[144:144+48]), p.Y.A0)
 	fp.BigEndian.PutElement((*[fp.Bytes]byte)(out[208:208+48]), p.Y.A1)
-	return out
+	return dst
 }
 
 // bls12381MapFpToG1 implements EIP-2537 MapG1 precompile.
@@ -1333,6 +1521,10 @@ func (c *bls12381MapFpToG1) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381MapFpToG1) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381MapFpToG1) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 Map_To_G1 precompile.
 	// > Field-to-curve call expects `64` bytes as an input that is interpreted as a an element of the base field.
 	// > Output of this call is `128` bytes and is G1 point following respective encoding rules.
@@ -1350,7 +1542,7 @@ func (c *bls12381MapFpToG1) Run(input []byte) ([]byte, error) {
 	r := bls12381.MapToG1(fe)
 
 	// Encode the G1 point to 128 bytes
-	return encodePointG1(&r), nil
+	return appendPointG1(dst, &r), nil
 }
 
 func (c *bls12381MapFpToG1) Name() string {
@@ -1366,6 +1558,10 @@ func (c *bls12381MapFp2ToG2) RequiredGas(input []byte) uint64 {
 }
 
 func (c *bls12381MapFp2ToG2) Run(input []byte) ([]byte, error) {
+	return c.RunAppend(nil, input)
+}
+
+func (c *bls12381MapFp2ToG2) RunAppend(dst, input []byte) ([]byte, error) {
 	// Implements EIP-2537 Map_FP2_TO_G2 precompile logic.
 	// > Field-to-curve call expects `128` bytes as an input that is interpreted as a an element of the quadratic extension field.
 	// > Output of this call is `256` bytes and is G2 point following respective encoding rules.
@@ -1384,10 +1580,10 @@ func (c *bls12381MapFp2ToG2) Run(input []byte) ([]byte, error) {
 	}
 
 	// Compute mapping
-	r := bls12381.MapToG2(bls12381.E2{A0: c0, A1: c1})
+	r := libbls12381.MapToG2(bls12381.E2{A0: c0, A1: c1})
 
 	// Encode the G2 point to 256 bytes
-	return encodePointG2(&r), nil
+	return appendPointG2(dst, &r), nil
 }
 
 func (c *bls12381MapFp2ToG2) Name() string {

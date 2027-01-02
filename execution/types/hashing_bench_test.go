@@ -17,24 +17,16 @@
 package types
 
 import (
+	"fmt"
+	"math/big"
 	"testing"
-)
 
-func BenchmarkLegacySmallList(b *testing.B) {
-	for b.Loop() {
-		legacyDeriveSha(smallTxList)
-	}
-}
+	"github.com/erigontech/erigon/common"
+)
 
 func BenchmarkCurrentSmallList(b *testing.B) {
 	for b.Loop() {
 		DeriveSha(smallTxList)
-	}
-}
-
-func BenchmarkLegacyLargeList(b *testing.B) {
-	for b.Loop() {
-		legacyDeriveSha(largeTxList)
 	}
 }
 
@@ -44,8 +36,21 @@ func BenchmarkCurrentLargeList(b *testing.B) {
 	}
 }
 
-func BenchmarkRlpHashHeader(b *testing.B) {
-	for b.Loop() {
-		RlpHash(benchHeader)
+func BenchmarkDeriveShaReceipts(b *testing.B) {
+	contract, transfer := common.HexToAddress("0xcc"), common.HexToHash("0xddf252ad")
+	for _, shape := range []struct{ receipts, logs int }{{200, 3}, {7, 5000}} {
+		receipts := make(Receipts, shape.receipts)
+		for r := range receipts {
+			receipts[r] = &Receipt{Type: DynamicFeeTxType, Status: ReceiptStatusSuccessful, CumulativeGasUsed: uint64(r) * 50_000}
+			for i := range shape.logs {
+				receipts[r].Logs = append(receipts[r].Logs, &Log{Address: contract, Topics: []common.Hash{transfer, common.BigToHash(big.NewInt(int64(i))), common.BigToHash(big.NewInt(int64(r)))}, Data: make([]byte, 32)})
+			}
+		}
+		b.Run(fmt.Sprintf("%dx%dlogs", shape.receipts, shape.logs), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				DeriveSha(receipts)
+			}
+		})
 	}
 }

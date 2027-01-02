@@ -17,6 +17,8 @@
 package machine
 
 import (
+	"cmp"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/cltypes"
 )
@@ -26,33 +28,47 @@ func TransitionState(impl Interface, s abstract.BeaconState, block *cltypes.Sign
 	if err := impl.ProcessSlots(s, block.Block.Slot); err != nil {
 		return err
 	}
-	return transitionBlock(impl, s, block)
+	return transitionBlock(impl, s, block, true)
+}
+
+func TransitionStateForReplay(impl Interface, s abstract.BeaconState, block *cltypes.SignedBeaconBlock) error {
+	if err := impl.ProcessSlots(s, block.Block.Slot); err != nil {
+		return err
+	}
+	return transitionBlock(impl, s, block, false)
 }
 
 func TransitionStateFromPrecomputedEpochState(impl Interface, s abstract.BeaconState, block *cltypes.SignedBeaconBlock) error {
 	if s.Slot() == block.Block.Slot {
-		return transitionBlock(impl, s, block)
+		return transitionBlock(impl, s, block, true)
 	}
 	return TransitionState(impl, s, block)
 }
 
-func transitionBlock(impl Interface, s abstract.BeaconState, block *cltypes.SignedBeaconBlock) error {
-	currentBlock := block.Block
+func transitionBlock(impl Interface, s abstract.BeaconState, block *cltypes.SignedBeaconBlock, validateSignatures bool) error {
+	impl.BeginSignatureChecks(s, block.Block)
+	err := applyBlock(impl, s, block, validateSignatures)
+	// The caller reuses or frees the state, so every check must finish first. An error from
+	// WaitSignatureChecks comes before err.
+	if err := cmp.Or(impl.WaitSignatureChecks(), err); err != nil {
+		return err
+	}
+
+	// if validation is successful, transition
+	s.SetPreviousStateRoot(block.Block.StateRoot)
+	return nil
+}
+
+func applyBlock(impl Interface, s abstract.BeaconState, block *cltypes.SignedBeaconBlock, validateSignatures bool) error {
 	if err := impl.VerifyBlockSignature(s, block); err != nil {
 		return err
 	}
 
 	// Transition block
-	if err := ProcessBlock(impl, s, block.Block); err != nil {
+	if err := ProcessBlockWithSignatureValidation(impl, s, block.Block, validateSignatures); err != nil {
 		return err
 	}
 
 	// perform validation
-	if err := impl.VerifyTransition(s, currentBlock); err != nil {
-		return err
-	}
-
-	// if validation is successful, transition
-	s.SetPreviousStateRoot(currentBlock.StateRoot)
-	return nil
+	return impl.VerifyTransition(s, block.Block)
 }

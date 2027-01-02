@@ -56,12 +56,6 @@ func (api *ErigonImpl) Forks(ctx context.Context) (Forks, error) {
 // Post the merge eth_blockNumber will return latest forkChoiceHead block number
 // erigon_blockNumber will return latest executed block number or any block number requested
 func (api *ErigonImpl) BlockNumber(ctx context.Context, rpcBlockNumPtr *rpc.BlockNumber) (hexutil.Uint64, error) {
-	tx, err := api.db.BeginTemporalRo(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
 	var rpcBlockNum rpc.BlockNumber
 	if rpcBlockNumPtr == nil {
 		rpcBlockNum = rpc.LatestExecutedBlockNumber
@@ -69,24 +63,35 @@ func (api *ErigonImpl) BlockNumber(ctx context.Context, rpcBlockNumPtr *rpc.Bloc
 		rpcBlockNum = *rpcBlockNumPtr
 	}
 
-	overlayTx := api.filters.WithOverlay(tx)
+	// Resolved before the plain tx is opened, so that the request holds one read slot.
+	if rpcBlockNum == rpc.EarliestBlockNumber {
+		blockNum, err := api.earliestBlockNumber(ctx)
+		if err != nil {
+			return 0, err
+		}
+		return hexutil.Uint64(blockNum), nil
+	}
+
+	tx, err := api.filters.BeginRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
 
 	var blockNum uint64
 	switch rpcBlockNum {
 	case rpc.LatestBlockNumber:
-		blockNum, err = rpchelper.GetLatestBlockNumber(overlayTx)
+		blockNum, err = rpchelper.GetLatestBlockNumber(tx)
 		if err != nil {
 			return 0, err
 		}
-	case rpc.EarliestBlockNumber:
-		blockNum = 0
 	case rpc.SafeBlockNumber:
-		blockNum, err = rpchelper.GetSafeBlockNumber(overlayTx)
+		blockNum, err = rpchelper.GetSafeBlockNumber(tx)
 		if err != nil {
 			return 0, err
 		}
 	case rpc.FinalizedBlockNumber:
-		blockNum, err = rpchelper.GetFinalizedBlockNumber(overlayTx)
+		blockNum, err = rpchelper.GetFinalizedBlockNumber(tx)
 		if err != nil {
 			return 0, err
 		}
@@ -103,4 +108,15 @@ func (api *ErigonImpl) BlockNumber(ctx context.Context, rpcBlockNumPtr *rpc.Bloc
 	}
 
 	return hexutil.Uint64(blockNum), nil
+}
+
+// earliestBlockNumber needs a temporal tx: the block floor is read from the
+// block files, which the plain tx of the head lookups does not pin.
+func (api *ErigonImpl) earliestBlockNumber(ctx context.Context) (uint64, error) {
+	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	return rpchelper.ResolveEarliestBlock(ctx, tx, api._blockReader)
 }

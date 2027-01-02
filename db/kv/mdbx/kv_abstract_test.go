@@ -97,8 +97,8 @@ func TestManagedTx(t *testing.T) {
 	// (Append, Put on an existing key, etc.). Using the first two entries
 	// of the (alphabetically sorted) ChaindataTables list is fragile —
 	// the relative ordering changes when tables are added or removed.
-	bucket1 := kv.TblAccountVals
-	bucket2 := kv.TblStorageVals
+	bucket1 := kv.TblAccountHistoryVals
+	bucket2 := kv.TblStorageHistoryVals
 	writeDBs, readDBs := setupDatabases(t, logger)
 
 	ctx := t.Context()
@@ -218,7 +218,7 @@ func TestRemoteKvRange(t *testing.T) {
 
 	require := require.New(t)
 	require.NoError(writeDB.Update(ctx, func(tx kv.RwTx) error {
-		wc, err := tx.RwCursorDupSort(kv.TblAccountVals)
+		wc, err := tx.RwCursorDupSort(kv.TblAccountHistoryVals)
 		require.NoError(err)
 		defer wc.Close()
 		require.NoError(wc.Append([]byte{1}, []byte{1}))
@@ -229,7 +229,7 @@ func TestRemoteKvRange(t *testing.T) {
 	}))
 
 	require.NoError(db.View(ctx, func(tx kv.Tx) error {
-		c, err := tx.Cursor(kv.TblAccountVals)
+		c, err := tx.Cursor(kv.TblAccountHistoryVals)
 		require.NoError(err)
 		defer c.Close()
 
@@ -240,7 +240,7 @@ func TestRemoteKvRange(t *testing.T) {
 
 		// it must be possible to Stream and manipulate cursors in same time
 		cnt := 0
-		require.NoError(tx.ForEach(kv.TblAccountVals, nil, func(_, _ []byte) error {
+		require.NoError(tx.ForEach(kv.TblAccountHistoryVals, nil, func(_, _ []byte) error {
 			if cnt == 0 {
 				k, v, err = c.Next()
 				require.NoError(err)
@@ -254,7 +254,7 @@ func TestRemoteKvRange(t *testing.T) {
 
 		// remote Tx must provide Snapshots-Isolation-Level: new updates are not visible for old readers
 		require.NoError(writeDB.Update(ctx, func(tx kv.RwTx) error {
-			require.NoError(tx.Put(kv.TblAccountVals, []byte{4}, []byte{1}))
+			require.NoError(tx.Put(kv.TblAccountHistoryVals, []byte{4}, []byte{1}))
 			return nil
 		}))
 
@@ -267,7 +267,7 @@ func TestRemoteKvRange(t *testing.T) {
 
 	err = db.View(ctx, func(tx kv.Tx) error {
 		cntRange := func(from, to []byte) (i int) {
-			it, err := tx.Range(kv.TblAccountVals, from, to, order.Asc, kv.Unlim)
+			it, err := tx.Range(kv.TblAccountHistoryVals, from, to, order.Asc, kv.Unlim)
 			require.NoError(err)
 			for it.HasNext() {
 				_, _, err = it.Next()
@@ -288,7 +288,7 @@ func TestRemoteKvRange(t *testing.T) {
 	// Limit
 	err = db.View(ctx, func(tx kv.Tx) error {
 		cntRange := func(from, to []byte) (i int) {
-			it, err := tx.Range(kv.TblAccountVals, from, to, order.Asc, 2)
+			it, err := tx.Range(kv.TblAccountHistoryVals, from, to, order.Asc, 2)
 			require.NoError(err)
 			for it.HasNext() {
 				_, _, err := it.Next()
@@ -308,7 +308,7 @@ func TestRemoteKvRange(t *testing.T) {
 
 	err = db.View(ctx, func(tx kv.Tx) error {
 		cntRange := func(from, to []byte) (i int) {
-			it, err := tx.Range(kv.TblAccountVals, from, to, order.Desc, 2)
+			it, err := tx.Range(kv.TblAccountHistoryVals, from, to, order.Desc, 2)
 			require.NoError(err)
 			for it.HasNext() {
 				_, _, err := it.Next()

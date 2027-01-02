@@ -22,14 +22,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/membatchwithdb"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
@@ -38,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/execution/metrics"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -48,16 +48,19 @@ import (
 	"github.com/erigontech/erigon/txnprovider"
 )
 
+const txnBatchSize = 50
+
 type BuilderExecCfg struct {
-	builderState BuilderState
-	notifier     stagedsync.ChainEventNotifier
-	chainConfig  *chain.Config
-	engine       rules.Engine
-	blockReader  dbservices.FullBlockReader
-	vmConfig     *vm.Config
-	interrupt    *atomic.Bool
-	payloadId    uint64
-	txnProvider  txnprovider.TxnProvider
+	builderState           BuilderState
+	notifier               stagedsync.ChainEventNotifier
+	chainConfig            *chain.Config
+	engine                 rules.Engine
+	blockReader            dbservices.FullBlockReader
+	vmConfig               *vm.Config
+	interrupt              *atomic.Bool
+	payloadId              uint64
+	txnProvider            txnprovider.TxnProvider
+	requireAllTransactions bool
 }
 
 func StageBuilderExecCfg(
@@ -69,32 +72,30 @@ func StageBuilderExecCfg(
 	interrupt *atomic.Bool,
 	payloadId uint64,
 	txnProvider txnprovider.TxnProvider,
+	requireAllTransactions bool,
 	blockReader dbservices.FullBlockReader,
 ) BuilderExecCfg {
 	return BuilderExecCfg{
-		builderState: builderState,
-		notifier:     notifier,
-		chainConfig:  chainConfig,
-		engine:       engine,
-		blockReader:  blockReader,
-		vmConfig:     vmConfig,
-		interrupt:    interrupt,
-		payloadId:    payloadId,
-		txnProvider:  txnProvider,
+		builderState:           builderState,
+		notifier:               notifier,
+		chainConfig:            chainConfig,
+		engine:                 engine,
+		blockReader:            blockReader,
+		vmConfig:               vmConfig,
+		interrupt:              interrupt,
+		payloadId:              payloadId,
+		txnProvider:            txnProvider,
+		requireAllTransactions: requireAllTransactions,
 	}
 }
 
-// execBlock builds a block by executing transactions from the txpool,
-// then computes the state root from the accumulated domain writes.
+// execBlock assembles a block using versioned state. The assembler records a
+// write set for initialization, each included transaction and finalization.
+// Later phases see earlier writes through the version map.
 //
-// State changes flow through a single execution path:
-//  1. IBS executes transactions using a NoopWriter / in-memory buffer (no per-tx writes to sd)
-//  2. the builder applies the assembler's per-phase write sets to sd
-//  3. ComputeCommitment(sd) produces the state root
-//  4. sd writes are discarded when Builder.Build returns (tx is read-only, sd is never flushed)
-//
-// TODO:
-// - resubmitAdjustCh - variable is not implemented
+// After finalization, the builder applies the write sets to its temporary
+// domains in execution order. It can then compute the state root without
+// executing the block again. Build discards the temporary writes on return.
 func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx, executionAt uint64, cfg BuilderExecCfg, execCfg stagedsync.ExecuteBlockCfg, logger log.Logger) (err error) {
 	const logPrefix = "BuilderExec"
 
@@ -102,11 +103,8 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 	vmConfig := *cfg.vmConfig
 	vmConfig.NoReceipts = false
 	cfg.vmConfig = &vmConfig
-	chainID := cfg.chainConfig.ChainID
 	current := cfg.builderState.BuiltBlock
 
-	// sd writes accumulate in-memory and are discarded when Build returns.
-	// We use sd directly for execution state writes and commitment computation.
 	txNum, _, err := sd.SeekCommitment(ctx, tx)
 	if err != nil {
 		return err
@@ -115,37 +113,18 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 
 	stateReader := state.NewReaderV3(sd.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 
-	// filterSd is a separate SharedDomains used only for filterBadTransactions.
-	// The filter makes speculative nonce/balance writes that may not match actual
-	// execution results (e.g., a tx passes the filter but fails in the EVM).
-	// These speculative writes must NOT pollute sd's commitment computation.
-	// filterSd must be backed by its own MemoryBatch to ensure full isolation.
-	filterMb, err := membatchwithdb.NewMemoryBatch(tx)
-	if err != nil {
-		return err
-	}
-	defer filterMb.Close()
-	filterSd, err := execctx.NewSharedDomains(ctx, filterMb, logger, execctx.WithoutDeferredBranchUpdates())
-	if err != nil {
-		return err
-	}
-	defer filterSd.Close()
-	filterWriter := state.NewWriter(filterSd.AsPutDel(filterMb), nil, txNum)
-	filterReader := state.NewReaderV3(filterSd.AsStateGetter(filterMb, execctxapi.StateGetterOptions{}))
-
-	ibs := state.New(stateReader)
-	defer ibs.Close()
-	ibs.SetTxContext(current.Header.Number.Uint64(), -1)
+	ts := state.New(stateReader).WithTxContext(current.Header.Number.Uint64(), -1)
+	defer ts.Close()
 
 	current.PayloadId = cfg.payloadId
+	retries := make(nonceRetries)
 	ba := exec.NewBlockAssembler(exec.AssemblerCfg{
-		ChainConfig:     cfg.chainConfig,
-		Engine:          cfg.engine,
-		BlockReader:     cfg.blockReader,
-		ExperimentalBAL: execCfg.IsExperimentalBAL(),
+		ChainConfig:            cfg.chainConfig,
+		Engine:                 cfg.engine,
+		BlockReader:            cfg.blockReader,
+		RequireAllTransactions: cfg.requireAllTransactions,
+		OnNonceTooHigh:         retries.add,
 	}, current)
-
-	ibs.SetVersionMap(state.NewVersionMap(nil))
 
 	execCfg = execCfg.WithAuthor(accounts.InternAddress(cfg.builderState.BuilderConfig.Etherbase))
 
@@ -156,35 +135,49 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		return execCfg.BlockReader().Header(ctx, tx, hash, number)
 	}
 
-	if err := ba.Initialize(ibs, tx, logger); err != nil {
+	if err := ba.Initialize(ts, tx, logger); err != nil {
 		return err
 	}
 
 	coinbase := accounts.InternAddress(cfg.builderState.BuilderConfig.Etherbase)
 
 	yielded := mapset.NewSet[[32]byte]()
-	nonceTooHigh := map[accounts.Address][]nonceTooHighTxn{}
-	readNonce := func(sender accounts.Address) (uint64, error) {
-		if !ibs.IsVersioned() {
-			return ibs.GetNonce(sender)
-		}
-		// Filtering must observe executed writes without adding reads to the BAL.
-		view := state.NewVersionedAccountView(sender, len(ba.Txns), ibs.VersionMap(), stateReader)
-		nonce := view.GetNonce()
-		return nonce, view.Err()
+	// Filtering must see accepted writes without adding reads to the BAL.
+	acceptedState := func() *state.VersionMapView {
+		return ts.VersionMap().ViewAtTxIndex(len(ba.Txns), stateReader)
 	}
 
 	interrupt := cfg.interrupt
-	const amount = 50
 	filtration := &filtrationStats{}
-	for {
-		txns, provided, err := getNextTransactions(ctx, cfg, chainID, current.Header, ba.CumulativeGasUsed(), amount, executionAt, yielded, nonceTooHigh, filterReader, filterWriter, readNonce, logger, filtration)
+	signals := stopSignalsOf(ctx)
+	// The provider's wait limit also bounds polling. A batch already fetched
+	// still gets its chance to execute.
+	// The first fetch always runs: a build that starts late must not return an
+	// empty block while the provider has transactions ready.
+	direct := signals.parentBlockWaitStopped == nil && interrupt != nil && !cfg.requireAllTransactions
+	if !cfg.requireAllTransactions && common.Stopped(signals.parentBlockWaitStopped) != nil {
+		// A late build may execute only as long as one that started on time.
+		ba.StartInterruptGrace(signals.stoppedAt.Add(parentBlockWaitGrace))
+	}
+	var pollStart time.Time
+	for first := true; first || cfg.requireAllTransactions || common.Stopped(signals.parentBlockWaitStopped) == nil; first = false {
+		// A direct build only has a flag. Once set, keep the start time of
+		// the interrupted fetch, even if the entire batch was filtered out.
+		if direct {
+			if pollStart.IsZero() || !interrupt.Load() {
+				pollStart = time.Now()
+			} else if time.Since(pollStart) >= parentBlockWaitGrace {
+				break
+			}
+		}
+		txns, provided, err := getNextTransactions(ctx, cfg, ba.CumulativeGasUsed(), txnBatchSize, executionAt, yielded, retries, acceptedState(), logger, filtration)
 		if err != nil {
 			return err
 		}
 
 		if len(txns) > 0 {
-			logs, stop, err := ba.AddTransactions(ctx, getHeader, txns, coinbase, cfg.vmConfig, ibs, interrupt, logPrefix, logger)
+			rejectedGasBefore := ba.BALRejectedGas()
+			logs, stop, err := ba.AddTransactions(ctx, getHeader, txns, coinbase, cfg.vmConfig, ts, interrupt, logPrefix, logger)
 			if err != nil {
 				return err
 			}
@@ -192,29 +185,27 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 			if stop {
 				break
 			}
-			retry, err := retryNonceTooHighTransactions(nonceTooHigh, yielded, readNonce)
+			released, err := retries.releaseReady(yielded, acceptedState())
 			if err != nil {
 				return err
 			}
-			if retry {
+			// The pool deducts gas and block space before execution. A BAL rejection
+			// can free room for another transaction even after a short batch.
+			if released || ba.BALRejectedGas() != rejectedGasBefore {
 				continue
 			}
 		}
 
-		// if we yielded less than the count we wanted, assume the txpool has run dry now
-		if len(txns) < amount {
-			if interrupt != nil && !interrupt.Load() {
-				// if we are in interrupt mode, then keep on poking the txpool until we get interrupted
-				// since there may be new txns that can arrive
-				if provided < amount {
-					select {
-					case <-time.After(50 * time.Millisecond):
-					case <-stopSignalsOf(ctx).stopped:
-					}
-				}
-			} else {
-				break
-			}
+		// Filtering can shrink a full batch even when the provider has more transactions.
+		if provided >= txnBatchSize {
+			continue
+		}
+		if cfg.requireAllTransactions || interrupt == nil || interrupt.Load() {
+			break
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-signals.stopped:
 		}
 	}
 	logger.Info("Block txn filtration", append([]any{"block", current.Header.Number.Uint64()}, filtration.logArgs()...)...)
@@ -232,32 +223,24 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 		ba.Receipts = types.Receipts{}
 	}
 
-	block, err := ba.AssembleBlock(ibs, tx, logger)
+	block, err := ba.AssembleBlock(ts, tx, logger)
 	if err != nil {
 		return err
 	}
 
 	blockHeight := block.NumberU64()
 
-	// FinalizeBlockExecution skipped the so.data CommitBlock of the versioned state; commit the accumulated per-phase write-sets to the
-	// domains via ApplyWrites instead — the same domain apply the parallel
-	// executor and block generation use (rw_v3 handles the self-destruct delete,
-	// EIP-161 removal and storage-subtree cascade). Each recorded phase
-	// (init/txs/finalize) is applied in order.
-	blockCtx := protocol.NewEVMBlockContext(current.Header, protocol.GetHashFn(current.Header, nil), cfg.engine, accounts.NilAddress, cfg.chainConfig)
-	blockRules := blockCtx.Rules(cfg.chainConfig)
+	// If SELFDESTRUCT or EIP-161 removes an account, ApplyWrites must clear
+	// its storage before applying later writes to the same address.
 	for _, ws := range ba.WriteSets() {
 		if ws == nil || ws.IsEmpty() {
 			continue
 		}
-		if err := state.ApplyWrites(ws, sd, tx, blockHeight, txNum, nil, blockRules, false); err != nil {
+		if err := state.ApplyWrites(ws, sd, tx, blockHeight, txNum, false); err != nil {
 			return fmt.Errorf("apply versioned block writes: %w", err)
 		}
 	}
 
-	// Compute state root directly from the domain writes accumulated during
-	// block assembly. All state changes flow through CommitBlock in
-	// AssembleBlock — no re-execution needed.
 	rh, err := sd.ComputeCommitment(ctx, tx, false, blockHeight, txNum, logPrefix, nil)
 	if err != nil {
 		return fmt.Errorf("compute commitment failed: %w", err)
@@ -272,20 +255,21 @@ func execBlock(ctx context0.Context, sd *execctx.SharedDomains, tx kv.TemporalTx
 func getNextTransactions(
 	ctx context0.Context,
 	cfg BuilderExecCfg,
-	chainID *uint256.Int,
-	header *types.Header,
 	gasUsed protocol.GasUsed,
 	amount int,
 	executionAt uint64,
 	alreadyYielded mapset.Set[[32]byte],
-	nonceTooHigh map[accounts.Address][]nonceTooHighTxn,
-	simStateReader state.StateReader,
-	simStateWriter state.StateWriter,
-	readNonce func(accounts.Address) (uint64, error),
+	retries nonceRetries,
+	reader state.StateReader,
 	logger log.Logger,
 	stats *filtrationStats,
 ) ([]types.Transaction, int, error) {
-	availableRlpSpace := cfg.builderState.BuiltBlock.AvailableRlpSpace(cfg.chainConfig)
+	if cfg.txnProvider == nil {
+		return nil, 0, nil
+	}
+	block := cfg.builderState.BuiltBlock
+	header := block.Header
+	availableRlpSpace := block.AvailableRlpSpace(cfg.chainConfig)
 	remainingBlobGas := uint64(0)
 	if header.BlobGasUsed != nil {
 		maxBlobs := cfg.chainConfig.GetMaxBlobsPerBlock(header.Time)
@@ -300,8 +284,9 @@ func getNextTransactions(
 		txnprovider.WithParentBlockNum(executionAt),
 		txnprovider.WithParentBlockWaitStop(stopSignalsOf(ctx).parentBlockWaitStopped),
 		txnprovider.WithBlockTime(header.Time),
-		// EIP-8037: runtime state gas is enforced by post-execution rollback
-		// in the block assembler.
+		// The pool cannot predict how much state gas earlier transactions in
+		// the batch will use. Before each transaction runs, the executor checks
+		// its gas limits against the remaining budgets.
 		txnprovider.WithGasTarget(mdgas.NewFullMdGas(
 			header.GasLimit-gasUsed.BlockExecution,
 			header.GasLimit-gasUsed.BlockState,
@@ -315,52 +300,89 @@ func getNextTransactions(
 	if err != nil {
 		return nil, 0, err
 	}
+	if cfg.requireAllTransactions {
+		// Explicit lists must be checked against each preceding transaction's actual
+		// writes. The pool filter predicts nonces and can reorder dependent transactions.
+		return allTxns, len(allTxns), nil
+	}
 
-	blockNum := executionAt + 1
-	txns, nonceTooHighTxns, err := filterBadTransactions(allTxns, chainID, cfg.chainConfig, blockNum, header, simStateReader, simStateWriter, readNonce, logger, stats)
+	txns, err := filterBadTransactions(allTxns, cfg.chainConfig, header, reader, retries, logger, stats)
 	if err != nil {
 		return nil, 0, err
 	}
-
-	for _, txn := range nonceTooHighTxns {
-		sender, _ := txn.GetSender()
-		nonceTooHigh[sender] = append(nonceTooHigh[sender], nonceTooHighTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
-	}
-
 	return txns, len(allTxns), nil
 }
 
-type nonceTooHighTxn struct {
+type deferredTxn struct {
 	hash  [32]byte
 	nonce uint64
 }
 
-// Keep nonce-gapped transactions yielded until execution reaches their nonce.
-// Frame code can advance account nonces through CREATE even when using keyed nonces.
-func retryNonceTooHighTransactions(nonceTooHigh map[accounts.Address][]nonceTooHighTxn, yielded mapset.Set[[32]byte], readNonce func(accounts.Address) (uint64, error)) (bool, error) {
-	var retry bool
-	for sender, txns := range nonceTooHigh {
-		nonce, err := readNonce(sender)
+// The pool skips hashes in yielded. To retry a deferred transaction,
+// releaseReady removes its hash from yielded. If the nonce is already
+// used, the hash stays in yielded for the rest of the build.
+type nonceRetries map[accounts.Address][]deferredTxn
+
+func (retries nonceRetries) add(txn types.Transaction) {
+	sender, _ := txn.GetSender()
+	retries[sender] = append(retries[sender], deferredTxn{hash: txn.Hash(), nonce: txn.GetNonce()})
+}
+
+// The pool scans from the start on each fetch. To avoid a fetch per nonce,
+// count up to txnBatchSize consecutive nonce values from the sender's next
+// nonce, stopping at the first gap. Deferred transactions can arrive out
+// of order. All alternatives in the counted range become eligible together.
+func readyNonceCount(txns []deferredTxn, start uint64) uint64 {
+	var present [txnBatchSize]bool
+	for _, txn := range txns {
+		if txn.nonce < start {
+			continue
+		}
+		if offset := txn.nonce - start; offset < txnBatchSize {
+			present[offset] = true
+		}
+	}
+	var count uint64
+	for count < txnBatchSize && present[count] {
+		count++
+	}
+	return count
+}
+
+// A rejection can leave the nonce available for an alternative. A frame
+// that calls CREATE can advance the nonce past a waiting transaction.
+func (retries nonceRetries) releaseReady(yielded mapset.Set[[32]byte], reader state.StateReader) (bool, error) {
+	var released bool
+	for sender, txns := range retries {
+		account, err := reader.ReadAccountData(sender)
 		if err != nil {
 			return false, err
 		}
+		var nextNonce uint64
+		if account != nil {
+			nextNonce = account.Nonce
+		}
+		readyCount := readyNonceCount(txns, nextNonce)
 		pending := txns[:0]
 		for _, txn := range txns {
-			if txn.nonce <= nonce {
+			switch {
+			case txn.nonce < nextNonce:
+				continue
+			case txn.nonce-nextNonce < readyCount:
 				yielded.Remove(txn.hash)
-				retry = true
-			} else {
+				released = true
+			default:
 				pending = append(pending, txn)
 			}
 		}
 		clear(txns[len(pending):])
 		if len(pending) == 0 {
-			delete(nonceTooHigh, sender)
+			delete(retries, sender)
 		} else {
-			nonceTooHigh[sender] = pending
+			retries[sender] = pending
 		}
 	}
-	return retry, nil
+	return released, nil
 }
 
 // filtrationStats accumulates txpool-filtration outcomes across all batches of a
@@ -401,13 +423,23 @@ func (s *filtrationStats) logArgs() []any {
 	return args
 }
 
-func filterBadTransactions(transactions []types.Transaction, chainID *uint256.Int, config *chain.Config, blockNumber uint64, header *types.Header, simStateReader state.StateReader, simStateWriter state.StateWriter, readNonce func(accounts.Address) (uint64, error), logger log.Logger, stats *filtrationStats) ([]types.Transaction, []types.Transaction, error) {
+func filterBadTransactions(
+	transactions []types.Transaction,
+	config *chain.Config,
+	header *types.Header,
+	reader state.StateReader,
+	retries nonceRetries,
+	logger log.Logger,
+	stats *filtrationStats,
+) ([]types.Transaction, error) {
 	initialCnt := len(transactions)
+	isLondon := config.IsLondon(header.Number.Uint64())
 	var filtered []types.Transaction
-	gasBailout := false
-	// Predictions are local to this batch. Frame execution may advance the account
-	// nonce by more than one, so the next batch starts from actual execution state.
-	nonces := make(map[accounts.Address]uint64)
+	// An earlier transaction in this batch may cost less than its maximum
+	// or be rejected. Defer transactions that fail a check based on the
+	// predicted nonce or balance. releaseReady checks only nonces. The filter
+	// rechecks balances when the pool offers the transactions again.
+	predictedAccounts := make(map[accounts.Address]accounts.Account)
 
 	missedTxs := 0
 	badChainId := 0
@@ -420,53 +452,45 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 	overflowCnt := 0
 	for len(transactions) > 0 && missedTxs != len(transactions) {
 		transaction := transactions[0]
+		transactions = transactions[1:]
 		frame, isFrame := transaction.Unwrap().(*types.FrameTransaction)
-		usesLegacyNonce := !isFrame || frame.UsesLegacyNonce()
 		transactionChainId := transaction.GetChainID()
-		if !transactionChainId.IsZero() && transactionChainId.Cmp(chainID) != 0 {
-			transactions = transactions[1:]
+		if !transactionChainId.IsZero() && transactionChainId.Cmp(config.ChainID) != 0 {
 			badChainId++
 			continue
 		}
 		senderAddress, ok := transaction.GetSender()
 		if !ok {
-			transactions = transactions[1:]
 			noSenderCnt++
 			continue
 		}
-		account, err := simStateReader.ReadAccountData(senderAddress)
-		if err != nil {
-			return nil, nil, err
+		account, predicted := predictedAccounts[senderAddress]
+		if !predicted {
+			current, err := reader.ReadAccountData(senderAddress)
+			if err != nil {
+				return nil, err
+			}
+			if current == nil && !isFrame {
+				noAccountCnt++
+				continue
+			}
+			if current != nil {
+				account = *current
+			}
 		}
-		if account == nil && isFrame {
-			emptyAccount := accounts.NewAccount()
-			account = &emptyAccount
-		}
-		if account == nil {
-			transactions = transactions[1:]
-			noAccountCnt++
+		nonce := transaction.GetNonce()
+		if nonce < account.Nonce {
+			if predicted {
+				retries.add(transaction)
+			} else {
+				nonceTooLowCnt++
+			}
 			continue
 		}
-		nonce, known := nonces[senderAddress]
-		if !known {
-			nonce, err = readNonce(senderAddress)
-			if err != nil {
-				return nil, nil, err
-			}
-			nonces[senderAddress] = nonce
-		}
-		// Execution validates keyed nonces against nonce-manager storage.
-		if usesLegacyNonce {
-			if nonce > transaction.GetNonce() {
-				transactions = transactions[1:]
-				nonceTooLowCnt++
-				continue
-			}
-			if nonce < transaction.GetNonce() {
-				missedTxs++
-				transactions = append(transactions[1:], transaction)
-				continue
-			}
+		if nonce > account.Nonce {
+			missedTxs++
+			transactions = append(transactions, transaction)
+			continue
 		}
 		missedTxs = 0
 
@@ -474,80 +498,70 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		if !account.IsEmptyCodeHash() && !isFrame {
 			isEoaCodeAllowed := false
 			if config.IsPrague(header.Time) {
-				code, err := simStateReader.ReadAccountCode(senderAddress)
+				code, err := reader.ReadAccountCode(senderAddress)
 				if err != nil {
-					return nil, nil, err
+					return nil, err
 				}
-
-				_, isDelegated := types.ParseDelegation(code)
-				isEoaCodeAllowed = isDelegated // non-empty code allowed for eoa if it points to delegation
+				_, isEoaCodeAllowed = types.ParseECDSAEnabledDelegation(code)
 			}
 
 			if !isEoaCodeAllowed {
-				transactions = transactions[1:]
 				notEOACnt++
 				continue
 			}
 		}
 
-		if config.IsLondon(blockNumber) {
+		if isLondon {
 			baseFee256 := header.BaseFee
-			// Make sure the transaction gasFeeCap is greater than the block's baseFee.
-			if !transaction.GetFeeCap().IsZero() || !transaction.GetTipCap().IsZero() {
-				if err := protocol.CheckEip1559TxGasFeeCap(senderAddress, transaction.GetFeeCap(), transaction.GetTipCap(), baseFee256, false /* isFree */); err != nil {
-					transactions = transactions[1:]
-					feeTooLowCnt++
-					continue
+			var feeErr error
+			if isFrame {
+				var blobBaseFee uint256.Int
+				if header.ExcessBlobGas != nil && frame.GetBlobGas() != 0 {
+					var err error
+					blobBaseFee, err = misc.GetBlobGasPrice(config, *header.ExcessBlobGas, header.Time)
+					if err != nil {
+						return nil, err
+					}
 				}
+				_, _, feeErr = frame.Fees.RequiredCost(frame.GetGasLimit(), frame.GetBlobGas(), baseFee256, &blobBaseFee)
+			} else if !transaction.GetFeeCap().IsZero() || !transaction.GetTipCap().IsZero() {
+				feeErr = protocol.CheckEip1559TxGasFeeCap(senderAddress, transaction.GetFeeCap(), transaction.GetTipCap(), baseFee256, false /* isFree */)
 			}
-		}
-		if isFrame {
-			if usesLegacyNonce {
-				nonces[senderAddress] = nonce + 1
-			}
-			filtered = append(filtered, transaction)
-			transactions = transactions[1:]
-			continue
-		}
-		txnGasLimit := transaction.GetGasLimit()
-		value := transaction.GetValue()
-		accountBalance := account.Balance
-
-		want := uint256.NewInt(txnGasLimit)
-		want, overflow := want.MulOverflow(want, transaction.GetFeeCap())
-		if overflow {
-			transactions = transactions[1:]
-			overflowCnt++
-			continue
-		}
-		want, overflow = want.AddOverflow(want, value)
-		if overflow {
-			transactions = transactions[1:]
-			overflowCnt++
-			continue
-		}
-
-		if accountBalance.Cmp(want) < 0 {
-			if !gasBailout {
-				transactions = transactions[1:]
-				balanceTooLowCnt++
+			if feeErr != nil {
+				feeTooLowCnt++
 				continue
 			}
 		}
-
-		newAccount := new(accounts.Account)
-		*newAccount = *account
-		// Updates account in the simulation
-		newAccount.Nonce = nonce + 1
-		nonces[senderAddress] = newAccount.Nonce
-		newAccount.Balance.Sub(&account.Balance, want)
-		if err := simStateWriter.UpdateAccountData(senderAddress, account, newAccount); err != nil {
-			return nil, nil, err
+		if !isFrame {
+			want := uint256.NewInt(transaction.GetGasLimit())
+			want, overflow := want.MulOverflow(want, transaction.GetFeeCap())
+			if overflow {
+				overflowCnt++
+				continue
+			}
+			want, overflow = want.AddOverflow(want, transaction.GetValue())
+			if overflow {
+				overflowCnt++
+				continue
+			}
+			if account.Balance.Cmp(want) < 0 {
+				if predicted {
+					retries.add(transaction)
+				} else {
+					balanceTooLowCnt++
+				}
+				continue
+			}
+			account.Balance.Sub(&account.Balance, want)
 		}
-		// Mark transaction as valid
+		account.Nonce++
+		predictedAccounts[senderAddress] = account
 		filtered = append(filtered, transaction)
-		transactions = transactions[1:]
 	}
+	for _, txn := range transactions {
+		retries.add(txn)
+	}
+
 	logger.Debug("Filtration", "initial", initialCnt, "noSender", noSenderCnt, "noAccount", noAccountCnt, "nonceTooLow", nonceTooLowCnt, "nonceTooHigh", missedTxs, "senderNotEOA", notEOACnt, "feeTooLow", feeTooLowCnt, "overflow", overflowCnt, "balanceTooLow", balanceTooLowCnt, "badChainID", badChainId, "filtered", len(filtered))
 	if stats != nil {
 		stats.filtered += len(filtered)
@@ -560,7 +574,7 @@ func filterBadTransactions(transactions []types.Transaction, chainID *uint256.In
 		stats.overflow += overflowCnt
 		stats.balanceTooLow += balanceTooLowCnt
 	}
-	return filtered, transactions, nil
+	return filtered, nil
 }
 
 func NotifyPendingLogs(logPrefix string, notifier stagedsync.ChainEventNotifier, logs types.Logs, logger log.Logger) {

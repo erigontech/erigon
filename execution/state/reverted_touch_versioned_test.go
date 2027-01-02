@@ -20,17 +20,17 @@ func TestNoMaterialize_RevertedTouchNotPublished(t *testing.T) {
 	reader := &fieldReader{addr: addr, account: &empty}
 
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(reader, vm)
-	ibs.SetTxContext(0, 5)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(0, 5)
+	ts.SetVersion(0)
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.TouchAccount(addr))
-	_, touched := ibs.VersionedWrites().GetBalance(addr)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.TouchAccount(addr))
+	_, touched := ts.Writes().GetBalance(addr)
 	require.True(t, touched, "touch records a BalancePath write while in effect")
 
-	ibs.RevertToSnapshot(snap, nil)
+	ts.RevertToSnapshot(snap, nil)
 
-	_, ok := ibs.VersionedWrites().GetBalance(addr)
+	_, ok := ts.Writes().GetBalance(addr)
 	require.False(t, ok, "a touch reverted before commit must not publish a BalancePath write")
 }

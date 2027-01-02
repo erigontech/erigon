@@ -25,7 +25,6 @@ import (
 	"maps"
 	"os"
 	"slices"
-	"strings"
 
 	"github.com/holiman/uint256"
 
@@ -107,6 +106,9 @@ type StructLogger struct {
 	output  []byte
 	err     error
 	env     *tracing.VMContext
+	// lastLogged is set while the last entry is the step the interpreter runs, so that a halt
+	// found while its opcode runs (OnFaultV2) can still mark it.
+	lastLogged bool
 }
 
 // NewStructLogger returns a new logger
@@ -127,6 +129,7 @@ func (l *StructLogger) Hooks() *tracing.Hooks {
 		OnTxEndV2:           l.OnTxEndV2,
 		OnExitV2:            l.OnExitV2,
 		OnOpcodeV2:          l.OnOpcodeV2,
+		OnFaultV2:           l.OnFaultV2,
 		Flush:               l.Flush,
 	}
 }
@@ -162,6 +165,7 @@ func (l *StructLogger) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost 
 
 	// check if already accumulated the specified number of logs
 	if l.cfg.Limit != 0 && l.cfg.Limit <= len(l.logs) {
+		l.lastLogged = false
 		return
 	}
 
@@ -193,7 +197,7 @@ func (l *StructLogger) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost 
 				address = common.Hash(stack[stackLen-1].Bytes32())
 				value   uint256.Int
 			)
-			value, _ = l.env.IntraBlockState.GetState(contractAddr, accounts.InternKey(address))
+			value, _ = l.env.TransactionState.GetState(contractAddr, accounts.InternKey(address))
 			l.storage[contractAddr][address] = value.Bytes32()
 		}
 		// capture SSTORE opcodes and record the written entry in the local storage.
@@ -211,13 +215,29 @@ func (l *StructLogger) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cost 
 		rdata = make([]byte, len(rData))
 		copy(rdata, rData)
 	}
+	if err != nil {
+		cost = mdgas.MdGasCost{}
+	}
 	// create a new snapshot of the EVM.
-	log := StructLog{pc, op, gas, cost, mem, len(memory), stck, rdata, storage, depth, l.env.IntraBlockState.GetRefund(), err}
+	log := StructLog{pc, op, gas, cost, mem, len(memory), stck, rdata, storage, depth, l.env.TransactionState.GetRefund(), err}
 	l.logs = append(l.logs, log)
+	l.lastLogged = true
+}
+
+// OnFaultV2 marks the last step with the exceptional halt of its opcode. A REVERT that
+// completes also ends with an error here, but it is not a halt.
+func (l *StructLogger) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, depth int, err error) {
+	if !l.lastLogged || errors.Is(err, vm.ErrExecutionReverted) {
+		return
+	}
+	if last := &l.logs[len(l.logs)-1]; last.Pc == pc && last.Op == vm.OpCode(op) && last.Depth == depth {
+		last.Err, last.GasCost = err, mdgas.MdGasCost{}
+	}
 }
 
 // OnExitV2 is called after the call finishes to finalize the tracing.
 func (l *StructLogger) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
+	l.lastLogged = false
 	if depth != 0 {
 		return
 	}
@@ -351,99 +371,4 @@ func WriteLogs(writer io.Writer, logs []*types.Log) {
 		fmt.Fprint(writer, hex.Dump(log.Data))
 		fmt.Fprintln(writer)
 	}
-}
-
-type mdLogger struct {
-	out io.Writer
-	cfg *LogConfig
-	env *tracing.VMContext
-}
-
-// NewMarkdownLogger creates a logger which outputs information in a format adapted
-// for human readability, and is also a valid markdown table
-func NewMarkdownLogger(cfg *LogConfig, writer io.Writer) *mdLogger {
-	l := &mdLogger{writer, cfg, nil}
-	if l.cfg == nil {
-		l.cfg = &LogConfig{}
-	}
-	return l
-}
-
-func (t *mdLogger) Hooks() *tracing.Hooks {
-	return &tracing.Hooks{
-		OnTxStart:           t.OnTxStart,
-		OnSystemCallStartV2: t.OnSystemCallStartV2,
-		OnEnterV2:           t.OnEnterV2,
-		OnExitV2:            t.OnExitV2,
-		OnOpcodeV2:          t.OnOpcodeV2,
-		OnFaultV2:           t.OnFaultV2,
-	}
-}
-
-func (t *mdLogger) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
-	t.env = env
-}
-
-func (t *mdLogger) OnSystemCallStartV2(env *tracing.VMContext) {
-	t.env = env
-}
-
-func (t *mdLogger) captureStartOrEnter(from, to accounts.Address, create bool, input []byte, gas mdgas.MdGas, value *uint256.Int) {
-	if !create {
-		fmt.Fprintf(t.out, "From: `%v`\nTo: `%v`\nData: `0x%x`\nGas: `%d`\nValue `%v` wei\n",
-			from.String(), to.String(),
-			input, gas.Execution, value)
-	} else {
-		fmt.Fprintf(t.out, "From: `%v`\nCreate at: `%v`\nData: `0x%x`\nGas: `%d`\nValue `%v` wei\n",
-			from.String(), to.String(),
-			input, gas.Execution, value)
-	}
-	fmt.Fprintf(t.out, `
-|  Pc   |      Op     | Cost | State cost |   Stack   |   RStack  |  Refund |
-|-------|-------------|------|------------|-----------|-----------|---------|
-`)
-}
-
-func (t *mdLogger) OnEnterV2(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
-	if depth != 0 {
-		return
-	}
-	create := vm.OpCode(typ) == vm.CREATE
-	t.captureStartOrEnter(from, to, create, input, gas, &value)
-}
-
-func (t *mdLogger) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
-	if depth == 0 {
-		fmt.Fprintf(t.out, "\nOutput: `%#x`\nConsumed gas: `%d`\n", output, gasUsed.Execution)
-		if t.env.Rules.IsAmsterdam {
-			fmt.Fprintf(t.out, "Consumed state gas: `%d`\n", gasUsed.State)
-		}
-		fmt.Fprintf(t.out, "Error: `%v`\n", err)
-	}
-}
-
-// OnOpcodeV2 also tracks SLOAD/SSTORE ops to track storage change.
-func (t *mdLogger) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, err error) {
-	stack := scope.StackData()
-
-	fmt.Fprintf(t.out, "| %4d  | %10v  |  %3d | %3d |", pc, op, cost.Execution, cost.State)
-
-	if !t.cfg.DisableStack {
-		// format stack
-		a := make([]string, 0, len(stack))
-		for _, elem := range stack {
-			a = append(a, elem.String())
-		}
-		b := fmt.Sprintf("[%v]", strings.Join(a, ","))
-		fmt.Fprintf(t.out, "%10v |", b)
-	}
-	fmt.Fprintf(t.out, "%10v |", t.env.IntraBlockState.GetRefund())
-	fmt.Fprintln(t.out, "")
-	if err != nil {
-		fmt.Fprintf(t.out, "Error: %v\n", err)
-	}
-}
-
-func (t *mdLogger) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, depth int, err error) {
-	fmt.Fprintf(t.out, "\nError: at pc=%d, op=%v: %v\n", pc, op, err)
 }

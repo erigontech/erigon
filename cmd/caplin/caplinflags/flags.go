@@ -40,14 +40,18 @@ var CliFlags = []cli.Flag{
 	&utils.DataDirFlag,
 	&utils.BeaconApiAllowCredentialsFlag,
 	&utils.BeaconApiPreserveGraffitiFlag,
+	&utils.EnableFastConfirmationFlag,
 	&utils.CaplinPayloadPreparationDisableFlag,
+	&utils.CaplinAcceptAttesterSlashingsFlag,
 	&utils.BeaconApiAllowMethodsFlag,
+	&utils.BeaconApiVirtualHostsFlag,
 	&utils.BeaconApiAllowOriginsFlag,
 	&utils.CaplinCheckpointSyncUrlFlag,
 	&utils.CaplinMaxPeerCount,
 	&utils.CaplinIPBlockLimitsDisableFlag,
 	&utils.CaplinIPBlockLimitsTrustedCIDRsFlag,
 	&utils.CaplinSubscribeAllTopicsFlag,
+	&utils.CaplinNATFlag,
 }
 
 var (

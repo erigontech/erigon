@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/erigontech/erigon/common/background"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
@@ -15,8 +14,7 @@ import (
 // Run with II_LRU_ENABLED=false to bypass the seek cache, otherwise the cache short-circuits
 // before the sequence decoding this is meant to measure.
 func BenchmarkInvertedIndexSeekInFiles(b *testing.B) {
-	logger := log.New()
-	db, ii, txs := filledInvIndexOfSize(b, 1000, 16, 31, logger)
+	db, ii, txs := filledInvIndexOfSize(b, 1000, 16, 31)
 	ctx := b.Context()
 
 	tx, err := db.BeginRw(ctx)
@@ -51,9 +49,89 @@ func BenchmarkInvertedIndexSeekInFiles(b *testing.B) {
 	}
 }
 
+func BenchmarkIISeekInFilesCacheHit(b *testing.B) {
+	requireIISeekCache(b)
+	iit := storageDomainTxWithFileKey(b, equalHashSalt, equalHashKeyA, []byte{1}).ht.iit
+	if found, _, err := iit.seekInFiles(equalHashKeyA, 0); err != nil || !found {
+		b.Fatal(found, err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := iit.seekInFiles(equalHashKeyA, 0); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkIISeekInFilesCacheInsert(b *testing.B) {
+	requireIISeekCache(b)
+	c := NewIISeekInFilesCache()
+	b.ReportAllocs()
+	for i := uint64(0); b.Loop(); i++ {
+		c.add(equalHashKeyA, i*0x9E3779B97F4A7C15, iiSeekInFilesCacheItem{requested: i, found: i + 1, fileIdx: 1})
+	}
+}
+
+func requireIISeekCache(b *testing.B) {
+	if !iiGetFromFileCacheEnabled || iiGetFromFileCacheLimit == 0 {
+		b.Fatal("the II seek cache is disabled (II_LRU_ENABLED=false or II_LRU=0): nothing to measure")
+	}
+}
+
+func BenchmarkIdxRangeLimitOne(b *testing.B) {
+	const steps, stepSize = 16, 64
+	const last = steps*stepSize - 1
+	db, ii, _ := filledInvIndexOfSize(b, last, stepSize, last)
+	tx := beginRo(b, db)
+	for step := range kv.Step(steps) {
+		if err := ii.collateBuildIntegrate(b.Context(), step, tx, background.NewProgressSet()); err != nil {
+			b.Fatal(err)
+		}
+	}
+	ic := ii.beginForTests()
+	defer ic.Close()
+	if len(ic.files) != steps {
+		b.Fatalf("got %d files, want %d", len(ic.files), steps)
+	}
+	for _, tc := range []struct {
+		name     string
+		key      uint64
+		from, to int
+		asc      order.By
+		want     uint64
+	}{
+		{"sparse/asc", 513, 0, last + 1, order.Asc, 513},
+		{"sparse/desc", 513, last, -1, order.Desc, 513},
+		{"dense/asc", 1, 0, last + 1, order.Asc, 1},
+		{"dense/desc", 1, last, -1, order.Desc, last},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			key := binary.BigEndian.AppendUint64(nil, tc.key)
+			b.ReportAllocs()
+			var lookups int
+			for b.Loop() {
+				it, err := ic.IdxRange(key, tc.from, tc.to, tc.asc, 1, tx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if !it.HasNext() {
+					b.Fatal("missing result")
+				}
+				n, err := it.Next()
+				if err != nil || n != tc.want || it.HasNext() {
+					b.Fatalf("got %d, %v, want only %d", n, err, tc.want)
+				}
+				lookups += len(ic.files) - len(it.(*InvertedIdxStreamFiles).files)
+				it.Close()
+			}
+			b.ReportMetric(float64(lookups)/float64(b.N), "lookups/op")
+		})
+	}
+}
+
 func BenchmarkInvertedIndexIntersectOnFiles(b *testing.B) {
 	const txs, sparseEvery = 1 << 16, 1000
-	db, ii := testDbAndInvertedIndex(b, 1024, log.New())
+	db, ii := testDbAndInvertedIndex(b, 1024)
 	dense, sparse := []byte("dense"), []byte("sparse")
 	err := db.Update(b.Context(), func(tx kv.RwTx) error {
 		iit := ii.beginForTests()

@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -449,6 +450,13 @@ func (w *historyBufferedWriter) close() {
 	}
 }
 
+func (w *historyBufferedWriter) detach() *historyBufferedWriter {
+	detached := *w
+	detached.ii = w.ii.detach()
+	w.historyVals = nil
+	return &detached
+}
+
 func (ht *HistoryRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool) *historyBufferedWriter {
 	w := &historyBufferedWriter{
 		discard: discard,
@@ -462,6 +470,10 @@ func (ht *HistoryRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool) *histo
 }
 
 func (w *historyBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) error {
+	return w.flush(ctx, tx, nil)
+}
+
+func (w *historyBufferedWriter) flush(ctx context.Context, tx kv.RwTx, keep *keepRetainedHistory) error {
 	if w.discard {
 		return nil
 	}
@@ -469,12 +481,40 @@ func (w *historyBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) error {
 		return err
 	}
 	if w.historyVals != nil {
-		if err := w.historyVals.Load(tx, w.historyValsTable, loadFunc, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
+		load := loadFunc
+		if w.largeValues && keep != nil {
+			load = keep.load
+		}
+		if err := w.historyVals.Load(tx, w.historyValsTable, load, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
 			return err
 		}
 	}
 	w.close()
 	return nil
+}
+
+type keepRetainedHistory struct {
+	belowTxNum uint64
+	written    map[string]struct{}
+}
+
+func newKeepRetainedHistory(belowTxNum uint64) *keepRetainedHistory {
+	if belowTxNum == 0 {
+		return nil
+	}
+	return &keepRetainedHistory{belowTxNum: belowTxNum, written: map[string]struct{}{}}
+}
+
+func (r *keepRetainedHistory) load(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) error {
+	if binary.BigEndian.Uint64(k[len(k)-8:]) < r.belowTxNum {
+		if _, ok := r.written[string(k)]; !ok {
+			if existing, err := table.Get(k); err != nil || existing != nil {
+				return err
+			}
+			r.written[string(k)] = struct{}{}
+		}
+	}
+	return next(k, k, v)
 }
 
 func (w *historyBufferedWriter) valsCollector() *etl.Collector {
@@ -907,18 +947,18 @@ func (h *History) buildFiles(ctx context.Context, step kv.Step, collation Histor
 	}, nil
 }
 
-func (h *History) integrateDirtyFiles(sf HistoryFiles, txNumFrom, txNumTo uint64) {
+func (h *History) integrateDirtyFiles(sf HistoryFiles, txNumFrom, txNumTo uint64) retiredFiles {
 	if h.SnapshotsDisabled {
-		return
+		return nil
 	}
 	if txNumFrom == txNumTo {
 		panic(fmt.Sprintf("assert: txNumFrom(%d) == txNumTo(%d)", txNumFrom, txNumTo))
 	}
 	if sf.historyDecomp == nil {
-		return // build was skipped — don't overwrite existing dirty files
+		return nil // build was skipped — don't overwrite existing dirty files
 	}
 
-	h.InvertedIndex.integrateDirtyFiles(InvertedFiles{
+	retired := h.InvertedIndex.integrateDirtyFiles(InvertedFiles{
 		decomp:    sf.efHistoryDecomp,
 		index:     sf.efHistoryIdx,
 		existence: sf.efExistence,
@@ -927,7 +967,7 @@ func (h *History) integrateDirtyFiles(sf HistoryFiles, txNumFrom, txNumTo uint64
 	fi := newFilesItem(txNumFrom, txNumTo)
 	fi.decompressor = sf.historyDecomp
 	fi.vAccessor = sf.historyIdx
-	h.dirtyFiles.Set(fi)
+	return append(retired, h.dirtyFiles.replace(fi)...)
 }
 
 func (h *History) dataReader(f *seg.Decompressor) *seg.Reader {
@@ -1027,6 +1067,32 @@ func (ht *HistoryRoTx) pagedGetter(i, pageSize int) *seg.PagedReader {
 		ht.pagedGetters[i] = seg.NewPagedReader(ht.dataReader(ht.files[i].src.decompressor), pageSize, true)
 	}
 	return ht.pagedGetters[i]
+}
+
+// contiguousEnd is the end of the files before the first gap: history past a gap is not readable.
+func contiguousEnd(files visibleFiles) uint64 {
+	var end uint64
+	for i, f := range files {
+		if i > 0 && f.startTxNum != end {
+			break
+		}
+		end = f.endTxNum
+	}
+	return end
+}
+
+func (ht *HistoryRoTx) checkFilesDBGap(tx kv.Tx) error {
+	if ht.h.HistoryDisabled || ht.h.SnapshotsDisabled {
+		return nil
+	}
+	prg, err := GetPruneValProgress(tx, []byte(ht.h.ValuesTable))
+	if err != nil {
+		return err
+	}
+	if end := min(contiguousEnd(ht.files), contiguousEnd(ht.iit.files)); prg.TxTo > end {
+		return fmt.Errorf("gap between snapshot files and DB for history %s: readable files end at txNum %d but the DB was pruned up to %d; if only accessor files are missing, run `erigon snapshots index --datadir <datadir>` to rebuild them, otherwise run `erigon snapshots reset --datadir <datadir>` to reset and rebuild the datadir", ht.h.FilenameBase, end, prg.TxTo)
+	}
+	return nil
 }
 
 func (ht *HistoryRoTx) canPruneUntil(tx kv.Tx, untilTx uint64) (can bool, txTo uint64) {
@@ -1191,6 +1257,10 @@ func (ht *HistoryRoTx) historySeekInFiles(key []byte, txNum uint64) ([]byte, boo
 	if !ok {
 		return nil, false, nil
 	}
+	return ht.historyValueAt(key, seek, txNum)
+}
+
+func (ht *HistoryRoTx) historyValueAt(key []byte, seek iiSeekResult, txNum uint64) ([]byte, bool, error) {
 	histTxNum := seek.txNum
 	historyItem, ok := ht.pairedFile(ht.iit.files[seek.fileIdx])
 	if !ok {
@@ -1212,6 +1282,9 @@ func (ht *HistoryRoTx) historySeekInFiles(key []byte, txNum uint64) ([]byte, boo
 	v, err := g.GetFromPage(historyKey)
 	if err != nil {
 		return nil, false, err
+	}
+	if v == nil {
+		return nil, false, fmt.Errorf("page of %s holds no value for key %x at txNum %d", g.FileName(), key, histTxNum)
 	}
 	if traceGetAsOf == ht.h.FilenameBase {
 		fmt.Printf("DomainGetAsOf(%s, %x, %d) -> %s, histTxNum=%d, isNil(v)=%t\n", ht.h.FilenameBase, key, txNum, g.FileName(), histTxNum, v == nil)
@@ -1436,6 +1509,7 @@ func (ht *HistoryRoTx) HistoryRange(fromTxNum, toTxNum int, asc order.By, limit 
 	}
 	itOnDB, err := ht.iterateChangedRecent(fromTxNum, toTxNum, asc, limit, roTx)
 	if err != nil {
+		itOnFiles.Close()
 		return nil, err
 	}
 	return stream.UnionKV(itOnFiles, itOnDB, limit), nil
@@ -1457,6 +1531,7 @@ func (ht *HistoryRoTx) HistoryKeyTxNumRange(fromTxNum, toTxNum int, asc order.By
 	}
 	itOnDB, err := ht.iterateKeyTxNumRecent(dbFrom, toTxNum, asc, limit, roTx)
 	if err != nil {
+		itOnFiles.Close()
 		return nil, err
 	}
 	return stream.MultisetKU64(itOnFiles, itOnDB, limit), nil
@@ -1474,7 +1549,8 @@ func (ht *HistoryRoTx) HistoryDump(fromTxNum, toTxNum int, keyToDump *[]byte, du
 		return nil
 	}
 
-	var histKeyBuf, pageBuf []byte
+	var histKeyBuf []byte
+	var page seg.Page
 
 	for _, item := range ht.iit.files {
 		if fromTxNum >= 0 && item.endTxNum <= uint64(fromTxNum) {
@@ -1489,14 +1565,29 @@ func (ht *HistoryRoTx) HistoryDump(fromTxNum, toTxNum int, keyToDump *[]byte, du
 			return fmt.Errorf("HistoryDump: no .v file paired with %s", item.src.decompressor.FileName())
 		}
 
+		var offset, keyOrdinal uint64
+		indexed := keyToDump != nil && item.src.index != nil && item.src.index.Enums()
+		if indexed {
+			idx := item.src.index.Reader()
+			offset, keyOrdinal, ok = idx.TwoLayerLookupByHashWithOrdinal(idx.Sum(*keyToDump))
+			if !ok {
+				continue
+			}
+		}
+		paged := ht.h.valuesPerPage(viFile.src.decompressor) > 1
+		reader := ht.statelessGetter(viFile.i)
+		pageOffset := uint64(math.MaxUint64)
 		efGetter := ht.iit.dataReader(item.src.decompressor)
-		efGetter.Reset(0)
+		efGetter.Reset(offset)
 
-		for keyOrdinal := uint64(0); efGetter.HasNext(); keyOrdinal++ {
+		for ; efGetter.HasNext(); keyOrdinal++ {
 			key, _ := efGetter.Next(nil)
 			val, _ := efGetter.Next(nil) // encoded EF sequence
 
 			if keyToDump != nil && !bytes.Equal(key, *keyToDump) {
+				if indexed {
+					break
+				}
 				continue
 			}
 
@@ -1511,25 +1602,27 @@ func (ht *HistoryRoTx) HistoryDump(fromTxNum, toTxNum int, keyToDump *[]byte, du
 					return fmt.Errorf("HistoryDump: failed to resolve offset in %s for key [%x]", viFile.Fullpath(), key)
 				}
 
-				compressedPageValuesCount := viFile.src.decompressor.CompressedPageValuesCount()
-
-				if viFile.src.decompressor.CompressionFormatVersion() == seg.FileCompressionFormatV0 {
-					compressedPageValuesCount = ht.h.HistoryValuesOnCompressedPage
-				}
-
-				vReader := ht.statelessGetter(viFile.i)
-				vReader.Reset(vOffset)
-
-				val, _ := vReader.Next(nil)
-
-				if compressedPageValuesCount > 1 {
+				var val []byte
+				if !paged {
+					reader.Reset(vOffset)
+					val, _ = reader.Next(nil)
+				} else {
+					if vOffset != pageOffset {
+						reader.Reset(vOffset)
+						raw, _ := reader.Next(nil)
+						page.Reset(raw, true)
+						pageOffset = vOffset
+					}
 					histKeyBuf = historyKey(txNum, key, histKeyBuf)
-					val, pageBuf = seg.GetFromPage(histKeyBuf, val, pageBuf, true)
+					val, _ = page.Get(histKeyBuf)
 				}
 
-				if err := dumpTo(key, txNum, val); err != nil {
+				if err := dumpTo(key, txNum, slices.Clip(val)); err != nil {
 					return err
 				}
+			}
+			if indexed {
+				break
 			}
 		}
 	}
@@ -1601,8 +1694,12 @@ func (ht *HistoryRoTx) IdxRange(key []byte, startTxNum, endTxNum int, asc order.
 	if err != nil {
 		return nil, err
 	}
+	if limit == 0 {
+		return frozenIt, nil
+	}
 	recentIt, err := ht.idxRangeOnDB(key, startTxNum, endTxNum, asc, limit, roTx)
 	if err != nil {
+		frozenIt.Close()
 		return nil, err
 	}
 	return stream.Union(frozenIt, recentIt, asc, limit), nil

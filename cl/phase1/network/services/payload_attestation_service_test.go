@@ -180,13 +180,31 @@ func setupPayloadAttestationService(t *testing.T, ctrl *gomock.Controller) (*pay
 	return service, forkchoiceMock, ethClockMock
 }
 
+func TestPayloadAttestationServiceEventUsesForkOfSlot(t *testing.T) {
+	service, _, _ := setupPayloadAttestationService(t, gomock.NewController(t))
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch, cfg.HezeForkEpoch = cfg.FuluForkEpoch+1, cfg.FuluForkEpoch+2
+	cfg.InitializeForkSchedule()
+	service.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, &cfg)
+	events := make(chan *beaconevents.EventStream, 1)
+	subscription := service.emitters.Operation().Subscribe(events)
+	defer subscription.Unsubscribe()
+
+	hezeSlot := cfg.HezeForkEpoch * cfg.SlotsPerEpoch
+	for slot, version := range map[uint64]string{hezeSlot - 1: "gloas", hezeSlot: "heze"} {
+		msg := newTestPayloadAttestationMessage(slot, 42, common.Hash{1})
+		service.commitPayloadAttestation(seenPayloadAttestationKey{slot: slot, validatorIndex: 42}, msg)
+		require.Equal(t, &beaconevents.VersionedPayloadAttestationMessage{Version: version, Data: msg}, (<-events).Data)
+	}
+}
+
 func TestPayloadAttestationServiceSelectsSignatureVerifierByIngress(t *testing.T) {
 	saveSignatureGlobals(t)
 	var batchCalls atomic.Int32
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		batchCalls.Add(1)
 		return true, nil
-	}
+	})
 
 	setup := func(t *testing.T) (*payloadAttestationService, *signatureVerifierPayloadAttestationForkchoice, *cltypes.PayloadAttestationMessage, common.Hash) {
 		ctrl := gomock.NewController(t)
@@ -320,7 +338,7 @@ func TestPayloadAttestationServiceBatchSignatureOutcomes(t *testing.T) {
 	t.Run("raw fallback error enables immediate verification", func(t *testing.T) {
 		saveSignatureGlobals(t)
 		rawErr := errors.New("malformed signature")
-		blsVerifyMultipleSignatures = func(_, _, _ [][]byte) (bool, error) { return false, rawErr }
+		blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return false, rawErr })
 		service, msg, _, forkchoiceStore := setup(t, validSignature, true)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()

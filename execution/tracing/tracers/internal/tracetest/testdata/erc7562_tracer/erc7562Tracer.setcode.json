@@ -1,0 +1,148 @@
+{
+  "context": {
+    "number": "0x58",
+    "difficulty": "0x0",
+    "timestamp": "0x679bdb0d",
+    "gasLimit": "0x1c9c380",
+    "miner": "0x0000000000000000000000000000000000000000",
+    "baseFeePerGas": "0x93dc"
+  },
+  "genesis": {
+    "config": {
+      "chainId": 1337,
+      "homesteadBlock": 0,
+      "eip150Block": 0,
+      "eip155Block": 0,
+      "eip158Block": 0,
+      "byzantiumBlock": 0,
+      "constantinopleBlock": 0,
+      "petersburgBlock": 0,
+      "istanbulBlock": 0,
+      "muirGlacierBlock": 0,
+      "berlinBlock": 0,
+      "londonBlock": 0,
+      "arrowGlacierBlock": 0,
+      "grayGlacierBlock": 0,
+      "shanghaiTime": 0,
+      "cancunTime": 0,
+      "pragueTime": 0,
+      "terminalTotalDifficulty": 0,
+      "depositContractAddress": "0x0000000000000000000000000000000000000000",
+      "blobSchedule": {
+        "cancun": {
+          "target": 3,
+          "max": 6,
+          "baseFeeUpdateFraction": 3338477
+        },
+        "prague": {
+          "target": 6,
+          "max": 9,
+          "baseFeeUpdateFraction": 5007716
+        }
+      }
+    },
+    "nonce": "0x0",
+    "timestamp": "0x679bdb0c",
+    "extraData": "0xd883010e0d846765746888676f312e32322e36856c696e7578",
+    "gasLimit": "0x1c9c380",
+    "difficulty": "0x0",
+    "mixHash": "0x4917b13b44dc41c98ec2099dd0f549c640b98d3e358cc7fcdef7988153093510",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "alloc": {
+      "00000000000000000000000000000000000000d7": {
+        "code": "0x3615610072576000545060016000557376c4b236a126fbe44a84c0023f365e4319c5d9803b507376c4b236a126fbe44a84c0023f365e4319c5d9803f5073f5a5e415061470a8b9137959180901aea72450a43b5060008080808073f5a5e415061470a8b9137959180901aea72450a45af1505b3050335000",
+        "balance": "0x0"
+      },
+      "f5a5e415061470a8b9137959180901aea72450a4": {
+        "code": "0xef010000000000000000000000000000000000000000d7",
+        "balance": "0x56bc75e2d63100000"
+      }
+    },
+    "number": "0x57",
+    "gasUsed": "0x0",
+    "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "baseFeePerGas": "0xa7c5",
+    "excessBlobGas": "0x0",
+    "blobGasUsed": "0x0",
+    "slotNumber": null
+  },
+  "input": "0x04f8c88205398001830127b8832dc6c09476c4b236a126fbe44a84c0023f365e4319c5d9808001c0f85ef85c8205399400000000000000000000000000000000000000d78080a04ec0a435dfa6233401238dffe62ac99d2be00a1a50f715e188b1b838cab4ef49a05c043b7d78c7ddaab67c9d79daf7b81d3c865e12f3dd2e682705c35315b8e03680a0993941e26ec8927c421c9d5f0a5955da51c941d2b36dc79da43accec93331f09a0377928bda331b0aed27ee09089bf85b7cab9fb3edb2f55f666a98572e33fd1b9",
+  "result": {
+    "from": "0xf5a5e415061470a8b9137959180901aea72450a4",
+    "gas": "0x2dc6c0",
+    "gasUsed": "0x10c6e",
+    "to": "0x76c4b236a126fbe44a84c0023f365e4319c5d980",
+    "input": "0x01",
+    "value": "0x0",
+    "accessedSlots": {
+      "reads": {
+        "0x0000000000000000000000000000000000000000000000000000000000000000": [
+          "0x0000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      },
+      "writes": {
+        "0x0000000000000000000000000000000000000000000000000000000000000000": 1
+      },
+      "transientReads": {},
+      "transientWrites": {}
+    },
+    "extCodeAccessInfo": [
+      "0x76c4b236a126fbe44a84c0023f365e4319c5d980",
+      "0x76c4b236a126fbe44a84c0023f365e4319c5d980",
+      "0xf5a5e415061470a8b9137959180901aea72450a4"
+    ],
+    "usedOpcodes": {
+      "0x0": 1,
+      "0x30": 1,
+      "0x33": 1,
+      "0x36": 1,
+      "0x3b": 2,
+      "0x3f": 1,
+      "0x54": 1,
+      "0x55": 1,
+      "0x57": 1,
+      "0x5b": 1,
+      "0xf1": 1
+    },
+    "contractSize": {
+      "0x76c4b236a126fbe44a84c0023f365e4319c5d980": {
+        "contractSize": 23,
+        "opcode": 59
+      },
+      "0xf5a5e415061470a8b9137959180901aea72450a4": {
+        "contractSize": 23,
+        "opcode": 59
+      }
+    },
+    "outOfGas": false,
+    "calls": [
+      {
+        "from": "0x76c4b236a126fbe44a84c0023f365e4319c5d980",
+        "gas": "0x2c078f",
+        "gasUsed": "0x1b",
+        "to": "0xf5a5e415061470a8b9137959180901aea72450a4",
+        "input": "0x",
+        "value": "0x0",
+        "accessedSlots": {
+          "reads": {},
+          "writes": {},
+          "transientReads": {},
+          "transientWrites": {}
+        },
+        "extCodeAccessInfo": [],
+        "usedOpcodes": {
+          "0x0": 1,
+          "0x30": 1,
+          "0x33": 1,
+          "0x36": 1,
+          "0x57": 1,
+          "0x5b": 1
+        },
+        "contractSize": {},
+        "outOfGas": false,
+        "type": "CALL"
+      }
+    ],
+    "type": "CALL"
+  }
+}

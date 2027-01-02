@@ -68,6 +68,7 @@ func caplinStateTypeExpectations() []caplinStateTypeExpectation {
 		{snaptype.PtcWindowTable, kv.PtcWindowTable},
 		{snaptype.LatestExecutionPayloadBidTable, kv.LatestExecutionPayloadBidTable},
 		{snaptype.PtcWindowEpoch, kv.PtcWindowEpochTable},
+		{snaptype.PQRegistrations, kv.PQRegistrations},
 	}
 }
 
@@ -128,11 +129,17 @@ func TestCaplinStateSnapshotTypeRange(t *testing.T) {
 	for i, typ := range snaptype.CaplinStateSnapshotTypes {
 		require.Equal(t, snaptype.MinCaplinEnum+2+snaptype.Enum(i), typ.Enum())
 		require.True(t, snaptype.IsCaplinType(typ.Enum()))
+		require.True(t, snaptype.IsCaplinState(typ.Enum()))
 	}
 	require.True(t, snaptype.IsCaplinType(snaptype.CaplinEnums.BeaconBlocks))
 	require.True(t, snaptype.IsCaplinType(snaptype.CaplinEnums.BlobSidecars))
 	require.False(t, snaptype.IsCaplinType(snaptype.MinCaplinEnum-1))
 	require.False(t, snaptype.IsCaplinType(snaptype.MaxCaplinEnum))
+
+	require.False(t, snaptype.IsCaplinState(snaptype.CaplinEnums.BeaconBlocks))
+	require.False(t, snaptype.IsCaplinState(snaptype.CaplinEnums.BlobSidecars))
+	require.False(t, snaptype.IsCaplinState(snaptype.MinCaplinStateEnum-1))
+	require.False(t, snaptype.IsCaplinState(snaptype.MaxCaplinEnum))
 }
 
 func TestCaplinSnapshotTypesRemainBlockTypes(t *testing.T) {

@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
+	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/transition/machine"
 )
 
@@ -42,8 +43,24 @@ func readTransitionPostState(root fs.FS, version clparams.StateVersion) (*state.
 	return postState, false, err
 }
 
-func transitionStateWithPrecomputedCheck(t *testing.T, impl machine.Interface, beaconState *state.CachingBeaconState, block *cltypes.SignedBeaconBlock) error {
+func transitionStateWithPrecomputedCheck(t *testing.T, impl machine.Interface, beaconState *state.CachingBeaconState, block *cltypes.SignedBeaconBlock) (transitionErr error) {
 	t.Helper()
+	// From Gloas the block import checks signatures beside the transition, which impl does not.
+	if block.Version() >= clparams.GloasVersion {
+		imported, err := beaconState.Copy()
+		require.NoError(t, err)
+		importErr := transition.TransitionState(imported, block, nil, true)
+		defer func() {
+			require.Equalf(t, transitionErr != nil, importErr != nil, "transition error: %v; import transition error: %v", transitionErr, importErr)
+			if transitionErr == nil {
+				want, err := beaconState.HashSSZ()
+				require.NoError(t, err)
+				have, err := imported.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, want, have)
+			}
+		}()
+	}
 	cfg := beaconState.BeaconConfig()
 	if cfg.RoundSlotToEpoch(block.Block.Slot) <= cfg.RoundSlotToEpoch(beaconState.Slot()) {
 		return machine.TransitionState(impl, beaconState, block)
@@ -61,7 +78,7 @@ func transitionStateWithPrecomputedCheck(t *testing.T, impl machine.Interface, b
 		require.NoError(t, err)
 	}
 
-	transitionErr := machine.TransitionState(impl, beaconState, block)
+	transitionErr = machine.TransitionState(impl, beaconState, block)
 	require.Equalf(t, transitionErr != nil, advancedErr != nil, "normal transition error: %v; precomputed transition error: %v", transitionErr, advancedErr)
 	if transitionErr == nil {
 		normalState, err := beaconState.EncodeSSZ(nil)
@@ -101,6 +118,8 @@ func (b *TransitionCore) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err
 		startState.BeaconConfig().FuluForkEpoch = meta.ForkEpoch
 	case clparams.GloasVersion:
 		startState.BeaconConfig().GloasForkEpoch = meta.ForkEpoch
+	case clparams.HezeVersion:
+		startState.BeaconConfig().HezeForkEpoch = meta.ForkEpoch
 	}
 	startSlot := startState.Slot()
 	blockIndex := 0

@@ -46,12 +46,14 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func TestOnBlockHashMismatchPreservesVerifiedPayload(t *testing.T) {
@@ -117,6 +119,34 @@ func TestOnBlockHashMismatchPreservesVerifiedPayload(t *testing.T) {
 	}
 }
 
+func TestOnBlockSeedsEpochBoundaryCopyWithRescannedTotal(t *testing.T) {
+	blocks, anchor, post := tests.GetCapellaRandom()
+	anchorTotal := anchor.GetTotalActiveBalance()
+	store := newBellatrixForkChoiceStore(t, anchor, nil)
+
+	for i, block := range blocks {
+		store.OnTick((anchor.GenesisTime() + block.Block.Slot*anchor.BeaconConfig().SecondsPerSlot) * 1000)
+		require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		copied, err := store.GetStateAtBlockRoot(root)
+		require.NoError(t, err)
+		rescanned, err := copied.Copy()
+		require.NoError(t, err)
+		recorded, ok := store.TotalActiveBalance(root)
+		require.True(t, ok)
+
+		require.Equal(t, rescanned.GetTotalActiveBalance(), recorded)
+		require.Equal(t, rescanned.GetTotalActiveBalance(), copied.GetTotalActiveBalance())
+		require.Equal(t, rescanned.BaseRewardPerIncrement(), copied.BaseRewardPerIncrement())
+
+		if i == len(blocks)-1 {
+			require.Equal(t, post.GetTotalActiveBalance(), rescanned.GetTotalActiveBalance())
+			require.NotEqual(t, anchorTotal, rescanned.GetTotalActiveBalance())
+		}
+	}
+}
+
 func TestOnBlockDoesNotCacheValidatedPayloadWhenEngineReturnsError(t *testing.T) {
 	blocks, anchorState, _ := tests.GetBellatrixRandom()
 	block := blocks[0]
@@ -151,6 +181,30 @@ func TestOnBlockRejectsKnownInvalidPayloadWithoutRepeatingEngineCall(t *testing.
 	require.Error(t, store.OnBlock(context.Background(), block, true, true, false))
 }
 
+func TestOnBlockLeavesMalformedNonBlobTransactionToEngine(t *testing.T) {
+	blocks, anchorState, _ := tests.GetElectraRandom()
+	encoded, err := blocks[0].EncodeSSZ(nil)
+	require.NoError(t, err)
+	block := cltypes.NewSignedBeaconBlock(anchorState.BeaconConfig(), blocks[0].Version())
+	require.NoError(t, block.DecodeSSZ(encoded, int(blocks[0].Version())))
+	payload := block.Block.Body.ExecutionPayload
+	payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{types.DynamicFeeTxType, 0xc0}})
+	payload.BlobGasUsed = 0
+	block.Block.Body.BlobKzgCommitments = solid.NewStaticListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobsCommittmentsPerBlock, 48)
+	requestsHash := cltypes.ComputeExecutionRequestHash(block.Block.Body.GetExecutionRequestsList())
+	payload.BlockHash, err = payload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
+	require.NoError(t, err)
+
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	invalidTransaction := errors.New("invalid transaction")
+	engine.EXPECT().NewPayload(gomock.Any(), payload, gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(execution_client.PayloadStatusInvalidated, invalidTransaction)
+	store := newBellatrixForkChoiceStore(t, anchorState, engine)
+	store.OnTick((anchorState.GenesisTime() + block.Block.Slot*anchorState.BeaconConfig().SecondsPerSlot) * 1000)
+
+	require.ErrorIs(t, store.OnBlock(t.Context(), block, true, true, false), forkchoice.ErrBlockInvalid)
+}
+
 func TestOnBlockKnownInvalidRetryClearsOptimisticCandidate(t *testing.T) {
 	blocks, anchorState, _ := tests.GetBellatrixRandom()
 	block := blocks[0]
@@ -171,7 +225,58 @@ func TestOnBlockKnownInvalidRetryClearsOptimisticCandidate(t *testing.T) {
 	require.False(t, store.IsRootOptimistic(blockRoot))
 }
 
+func TestOnBlockInvalidPayloadWithLatestValidHashRevertsHeadToValidBranch(t *testing.T) {
+	blocks, anchorState, _ := tests.GetBellatrixRandom()
+	roots := make([]common.Hash, 4)
+	for i := range roots {
+		root, err := blocks[i].Block.HashSSZ()
+		require.NoError(t, err)
+		roots[i] = root
+	}
+	invalidResponse := &execution_client.InvalidPayloadError{
+		LatestValidHash: blocks[0].Block.Body.ExecutionPayload.BlockHash,
+		Err:             errors.New("injected invalid payload"),
+	}
+	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+	gomock.InOrder(
+		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusValidated, nil),
+		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil),
+		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil),
+		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusInvalidated, invalidResponse),
+	)
+	store := newUntickedBellatrixForkChoiceStore(t, anchorState, engine)
+
+	for i, block := range blocks[:3] {
+		store.OnTick((anchorState.GenesisTime() + block.Block.Slot*anchorState.BeaconConfig().SecondsPerSlot) * 1000)
+		require.NoError(t, store.OnBlock(t.Context(), block, true, true, false), i)
+	}
+	head, _, err := store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, roots[2], head)
+
+	store.OnTick((anchorState.GenesisTime() + blocks[3].Block.Slot*anchorState.BeaconConfig().SecondsPerSlot) * 1000)
+	require.ErrorIs(t, store.OnBlock(t.Context(), blocks[3], true, true, false), forkchoice.ErrBlockInvalid)
+
+	head, _, err = store.GetHead(nil)
+	require.NoError(t, err)
+	require.Equal(t, roots[0], head)
+	require.False(t, store.IsRootOptimistic(roots[1]))
+	require.False(t, store.IsRootOptimistic(roots[2]))
+}
+
 func newBellatrixForkChoiceStore(t *testing.T, anchorState *state.CachingBeaconState, engine execution_client.ExecutionEngine) *forkchoice.ForkChoiceStore {
+	t.Helper()
+	store := newUntickedBellatrixForkChoiceStore(t, anchorState, engine)
+	store.OnTick(2000 * 1000)
+	return store
+}
+
+func newUntickedBellatrixForkChoiceStore(t *testing.T, anchorState *state.CachingBeaconState, engine execution_client.ExecutionEngine) *forkchoice.ForkChoiceStore {
+	t.Helper()
+	return newUntickedForkChoiceStoreWithSyncedData(t, anchorState, engine, synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true))
+}
+
+func newUntickedForkChoiceStoreWithSyncedData(t *testing.T, anchorState *state.CachingBeaconState, engine execution_client.ExecutionEngine, syncedData *synced_data.SyncedDataManager) *forkchoice.ForkChoiceStore {
 	t.Helper()
 	genesisState, err := initial_state.GetGenesisState(t.Context(), 1)
 	require.NoError(t, err)
@@ -185,7 +290,7 @@ func newBellatrixForkChoiceStore(t *testing.T, anchorState *state.CachingBeaconS
 		pool.NewOperationsPool(&clparams.MainnetBeaconConfig),
 		forkGraphDisk,
 		beaconevents.NewEventEmitter(),
-		synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true),
+		syncedData,
 		blob_storage.NewBlobStore(mdbxtest.NewTestDB(t, dbcfg.ChainDB), afero.NewMemMapFs()),
 		public_keys_registry.NewInMemoryPublicKeysRegistry(),
 		validator_params.NewValidatorParams(),
@@ -193,7 +298,6 @@ func newBellatrixForkChoiceStore(t *testing.T, anchorState *state.CachingBeaconS
 		nil,
 	)
 	require.NoError(t, err)
-	store.OnTick(2000 * 1000)
 	return store
 }
 
@@ -510,10 +614,10 @@ func TestForkChoiceChainBellatrix(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint64(0x511ad), rewards.Attestations)
 	// test randao mix
-	mixes := solid.NewHashVector(int(clparams.MainnetBeaconConfig.EpochsPerHistoricalVector))
-	require.True(t, store.RandaoMixes(intermediaryBlockRoot, mixes))
-	for i := 0; i < mixes.Length(); i++ {
-		require.Equal(t, mixes.Get(i), intermediaryState.RandaoMixes().Get(i), "mixes mismatch at index %d, have: %x, expected: %x", i, mixes.Get(i), intermediaryState.RandaoMixes().Get(i))
+	for i := 0; i <= int(intermediaryState.Slot()/cfg.SlotsPerEpoch); i++ {
+		mix, ok := store.RandaoMix(intermediaryBlockRoot, uint64(i))
+		require.True(t, ok)
+		require.Equal(t, intermediaryState.RandaoMixes().Get(i), mix, "mixes mismatch at index %d, have: %x, expected: %x", i, mix, intermediaryState.RandaoMixes().Get(i))
 	}
 	currentIntermediarySyncCommittee, nextIntermediarySyncCommittee, ok := store.GetSyncCommittees(cfg.SyncCommitteePeriod(store.HighestSeen()))
 	require.True(t, ok)
@@ -526,4 +630,116 @@ func TestForkChoiceChainBellatrix(t *testing.T) {
 	bsRoot, err := bs.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(bsRoot), common.HexToHash("0x58a3f366bcefe6c30fb3a6506bed726f9a51bb272c77a8a3ed88c34435d44cb7"))
+}
+
+func TestOnBlockWithoutFullValidationRejectsBadSlashingSignature(t *testing.T) {
+	blocks, pre, _ := tests.GetPhase0Random()
+	block := blocks[0]
+	require.Positive(t, block.Block.Body.ProposerSlashings.Len())
+	block.Block.Body.ProposerSlashings.Get(0).Header1.Signature = common.Bytes96(bls.InfiniteSignature)
+	store := newBellatrixForkChoiceStore(t, pre, nil)
+	store.OnTick((pre.GenesisTime() + block.Block.Slot*pre.BeaconConfig().SecondsPerSlot) * 1000)
+	err := store.OnBlock(t.Context(), block, false, false, false)
+	require.Error(t, err, "OnBlock imported a new block with an invalid proposer-slashing signature")
+	require.ErrorContains(t, err, "signature")
+	require.Equal(t, store.AnchorSlot(), store.HighestSeen())
+	require.Equal(t, store.AnchorRoot(), store.HighestSeenRoot())
+}
+
+// A VALID forkchoice update for an optimistic head means the EL validated the head and its ancestors.
+func TestHeadPayloadValidatedClearsOptimisticHeadAndAncestors(t *testing.T) {
+	blocks, anchorState, _ := tests.GetBellatrixRandom()
+	roots := make([]common.Hash, 3)
+	for i := range roots {
+		root, err := blocks[i].Block.HashSSZ()
+		require.NoError(t, err)
+		roots[i] = root
+	}
+	newStore := func(t *testing.T, statuses ...execution_client.PayloadStatus) (*forkchoice.ForkChoiceStore, *execution_client.MockExecutionEngine) {
+		engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+		calls := make([]any, len(statuses))
+		for i, status := range statuses {
+			calls[i] = engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(status, nil)
+		}
+		gomock.InOrder(calls...)
+		store := newBellatrixForkChoiceStore(t, anchorState, engine)
+		for i, block := range blocks[:len(statuses)] {
+			require.NoError(t, store.OnBlock(t.Context(), block, true, true, false), i)
+		}
+		return store, engine
+	}
+	optimisticHead := []execution_client.PayloadStatus{execution_client.PayloadStatusValidated, execution_client.PayloadStatusNotValidated, execution_client.PayloadStatusNotValidated}
+	payloadStatus := func(store *forkchoice.ForkChoiceStore, root common.Hash) execution_client.PayloadStatus {
+		status, _ := store.GetRecentExecutionPayloadStatusByRoot(root)
+		return status
+	}
+
+	t.Run("head payload", func(t *testing.T) {
+		store, _ := newStore(t, optimisticHead...)
+		require.True(t, store.IsRootOptimistic(roots[2]))
+		store.OnHeadPayloadValidated(roots[2], blocks[2].Block.Body.ExecutionPayload.BlockHash)
+		for _, root := range roots[1:] {
+			require.False(t, store.IsRootOptimistic(root))
+			require.EqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, root))
+		}
+	})
+	t.Run("another payload", func(t *testing.T) {
+		store, _ := newStore(t, optimisticHead...)
+		store.OnHeadPayloadValidated(roots[2], blocks[1].Block.Body.ExecutionPayload.BlockHash)
+		for _, root := range roots[1:] {
+			require.True(t, store.IsRootOptimistic(root))
+			require.EqualValues(t, execution_client.PayloadStatusNotValidated, payloadStatus(store, root))
+		}
+	})
+	t.Run("validated head above an optimistic parent", func(t *testing.T) {
+		store, _ := newStore(t, optimisticHead...)
+		headHash := blocks[2].Block.Body.ExecutionPayload.BlockHash
+		store.MarkPayloadVerified(roots[2], headHash)
+		require.EqualValues(t, execution_client.PayloadStatusNotValidated, payloadStatus(store, roots[1]))
+		store.OnHeadPayloadValidated(roots[2], headHash)
+		require.EqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[1]))
+	})
+	t.Run("head imported without NewPayload", func(t *testing.T) {
+		store, _ := newStore(t)
+		for i, block := range blocks[:len(roots)] {
+			require.NoError(t, store.OnBlock(t.Context(), block, false, true, false), i)
+		}
+		require.True(t, store.IsRootOptimistic(roots[2]))
+		require.NotEqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[2]))
+	})
+	// A VALID answer for a head the store holds as INVALIDATED contradicts it, so nothing is promoted.
+	t.Run("invalidated head", func(t *testing.T) {
+		store, _ := newStore(t, optimisticHead...)
+		headHash := blocks[2].Block.Body.ExecutionPayload.BlockHash
+		store.MarkPayloadInvalid(roots[2], headHash)
+		store.OnHeadPayloadValidated(roots[2], headHash)
+		require.True(t, store.IsRootOptimistic(roots[1]))
+		require.EqualValues(t, execution_client.PayloadStatusNotValidated, payloadStatus(store, roots[1]))
+	})
+	// Only the head and its ancestors are validated, not a block of another fork with a lower EL block number.
+	t.Run("block of another fork", func(t *testing.T) {
+		store, engine := newStore(t, optimisticHead...)
+		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(execution_client.PayloadStatusNotValidated, nil)
+		enc, err := blocks[1].EncodeSSZ(nil)
+		require.NoError(t, err)
+		fork := cltypes.NewSignedBeaconBlock(anchorState.BeaconConfig(), blocks[1].Version())
+		require.NoError(t, fork.DecodeSSZ(enc, int(blocks[1].Version())))
+		payload := fork.Block.Body.ExecutionPayload
+		payload.FeeRecipient[0] ^= 0xff
+		payload.BlockHash, err = payload.ComputeBlockHash(&fork.Block.ParentRoot, common.Hash{}, nil)
+		require.NoError(t, err)
+		forkRoot, err := fork.Block.HashSSZ()
+		require.NoError(t, err)
+		require.NoError(t, store.OnBlock(t.Context(), fork, true, false, false))
+		require.True(t, store.IsRootOptimistic(forkRoot))
+		store.OnHeadPayloadValidated(roots[2], blocks[2].Block.Body.ExecutionPayload.BlockHash)
+		require.False(t, store.IsRootOptimistic(roots[1]))
+		require.True(t, store.IsRootOptimistic(forkRoot))
+		require.EqualValues(t, execution_client.PayloadStatusNotValidated, payloadStatus(store, common.Hash(forkRoot)))
+
+		// The previous VALID head's chain ends the walk only at its ancestors, not at a block of the same slot.
+		store.OnHeadPayloadValidated(forkRoot, fork.Block.Body.ExecutionPayload.BlockHash)
+		require.False(t, store.IsRootOptimistic(forkRoot))
+		require.EqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, common.Hash(forkRoot)))
+	})
 }

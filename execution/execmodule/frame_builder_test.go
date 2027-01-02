@@ -41,17 +41,13 @@ import (
 func TestBuildFrameNonceAfterCreate(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
-		key            uint64
 		batchSize      int
 		successorFirst bool
 		otherCreator   bool
 	}{
-		{name: "legacy same batch", batchSize: 50},
-		{name: "keyed same batch", key: 5, batchSize: 50},
-		{name: "legacy later batch", batchSize: 1},
-		{name: "keyed later batch", key: 5, batchSize: 1},
-		{name: "legacy successor offered first", batchSize: 1, successorFirst: true},
-		{name: "keyed successor offered first", key: 5, batchSize: 1, successorFirst: true},
+		{name: "same batch", batchSize: 50},
+		{name: "later batch", batchSize: 1},
+		{name: "successor offered first", batchSize: 1, successorFirst: true},
 		{name: "other account creates", batchSize: 50, otherCreator: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -68,8 +64,7 @@ func TestBuildFrameNonceAfterCreate(t *testing.T) {
 			genesis := &types.Genesis{
 				Config: cfg, GasLimit: 30_000_000, BaseFee: uint256.NewInt(1),
 				Alloc: types.GenesisAlloc{
-					sender:                  {Balance: big.NewInt(common.Ether), Code: code},
-					types.FrameNonceManager: {Nonce: 1, Code: common.FromHex("60006000fd")},
+					sender: {Balance: big.NewInt(common.Ether), Code: code},
 				},
 			}
 			genesis.Alloc[creator] = types.GenesisAccount{Balance: big.NewInt(common.Ether), Code: code}
@@ -80,23 +75,24 @@ func TestBuildFrameNonceAfterCreate(t *testing.T) {
 			parent := parentChain.TopBlock
 			approval := types.Frame{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Data: []byte{1}, Limits: mdgas.MdGas{Execution: 1_000, State: params.StateGasPerStorageSet}}
 			first := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{*uint256.NewInt(tc.key)}, SenderAddress: sender,
-				Fees: types.FrameFees{FeeCap: uint256.Int{1}},
+				ChainID: *cfg.ChainID, SenderAddress: sender,
 				Frames: []types.Frame{
 					{Mode: types.FrameDefault, Target: &creator, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
 					approval,
 				},
 			}
-			// CREATE advances the creator's nonce; legacy payment approval advances
+			first.Fees.MaxFee.SetUint64(first.GetGasLimit())
+			// CREATE advances the creator's nonce; payment approval advances
 			// it once more when the creator is also the transaction sender.
 			secondNonce := uint64(1)
-			if tc.key == 0 && creator == sender {
+			if creator == sender {
 				secondNonce++
 			}
 			second := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, NonceKeys: []uint256.Int{{}}, SenderAddress: creator, Nonce: secondNonce,
-				Fees: types.FrameFees{FeeCap: uint256.Int{1}}, Frames: []types.Frame{approval},
+				ChainID: *cfg.ChainID, SenderAddress: creator, Nonce: secondNonce,
+				Frames: []types.Frame{approval},
 			}
+			second.Fees.MaxFee.SetUint64(second.GetGasLimit())
 			_, err = m.GenerateChainFrom(parent, 1, func(_ int, b *blockgen.BlockGen) {
 				b.AddTx(first)
 				b.AddTx(second)

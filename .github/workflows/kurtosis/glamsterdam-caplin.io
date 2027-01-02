@@ -2,11 +2,11 @@ participants:
   - cl_type: caplin
     cl_image: test/erigon:current
     cl_log_level: "debug"
-    cl_extra_params: ["--sentinel.quic.port=4002"]
+    cl_extra_params: ["--beacon.api.vhosts=cl-1-caplin-erigon", "--sentinel.quic.port=4002"]
     el_type: erigon
     el_image: test/erigon:current
     el_log_level: "debug"
-    el_extra_params: ["--experimental.bal", "--miner.extradata=caplin-glamsterdam"]
+    el_extra_params: ["--miner.extradata=caplin-glamsterdam"]
     use_separate_vc: true
     vc_type: lighthouse
     vc_image: ethpandaops/lighthouse:glamsterdam-devnet-8

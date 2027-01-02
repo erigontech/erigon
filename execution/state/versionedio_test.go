@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand"
+	"slices"
 	"sort"
 	"testing"
 	"unsafe"
@@ -166,13 +167,13 @@ func (r *minimalStateReader) TracePrefix() string                     { return "
 func TestPrepareRecordsSystemCoinbaseInBlockAccessList(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(nil)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
-	ibs.Prepare(&chain.Rules{IsShanghai: true}, accounts.ZeroAddress, params.SystemAddress, accounts.NilAddress, nil, nil)
+	ts := New(nil)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+	ts.Prepare(&chain.Rules{IsShanghai: true}, accounts.ZeroAddress, params.SystemAddress, accounts.NilAddress, nil, nil)
 
 	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 0}, ibs.VersionedReads())
+	io.RecordReads(Version{TxIndex: 0}, ts.Reads())
 	bal := io.AsBlockAccessList()
 
 	require.Len(t, bal, 1)
@@ -393,15 +394,10 @@ func TestVersionedIO_StaleBalanceReadAfterWriteDoesNotCorruptNoOpCheck(t *testin
 // Pattern: a single user-tx balance write to an address (an EIP-1559 burnt
 // contract) followed by a *later* BalancePath read of the same address with the
 // same value. The later read is the one the parallel executor's block-end
-// finalize emits when it spins up a fresh IntraBlockState — the cached state
+// finalize emits when it spins up a fresh TransactionState — the cached state
 // objects from the per-tx execution aren't shared, so the finalize hits the
 // underlying state and observes the post-write value (or, in the validator
 // path, the value pre-populated into the version map from the BAL sidecar).
-//
-// updateRead must not seed initialBalanceValue from this post-write read:
-// otherwise applyToBalance's net-zero filter sees the first recorded write equal
-// to initialBalanceValue and drops it, producing a BAL hash that disagrees with
-// the header.
 func TestVersionedIO_PostWriteBalanceReadDoesNotPoisonInitialBalance(t *testing.T) {
 	t.Parallel()
 
@@ -515,11 +511,11 @@ func TestVersionedIO_RemovedDependencyFallsThroughToStorage(t *testing.T) {
 
 	acct := accounts.NewAccount()
 	sr := &fallthroughStateReader{acct: &acct, storageKey: key, storageVal: storageVal}
-	ibs := NewWithVersionMap(sr, NewVersionMap(nil))
-	ibs.SetTxContext(2, 0)
+	ts := NewWithVersionMap(sr, NewVersionMap(nil))
+	ts.WithTxContext(2, 0)
 
-	ibs.versionedReads = ReadSet{}
-	ibs.versionedReads.SetStorage(addr, key, VersionedRead[uint256.Int]{
+	ts.reads = ReadSet{}
+	ts.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: 1, Incarnation: 0}},
 		Val:        *uint256.NewInt(0xBB),
 	})
@@ -531,50 +527,51 @@ func TestVersionedIO_RemovedDependencyFallsThroughToStorage(t *testing.T) {
 	// invalidates a MapRead that resolves to MVReadResultNone (verified in
 	// validateReadImpl; exercised end-to-end by the parallel exec tests + hive) —
 	// which re-executes the tx and then falls through to the underlying storage.
-	got, err := ibs.GetState(addr, key)
+	got, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(0xBB), got, "read-once returns the recorded value")
 
 	// The recorded MapRead points at Tx1's now-removed cell, so at commit it
 	// resolves to MVReadResultNone and must be invalidated (which re-executes the
 	// tx so it falls through to storage). Without this the stale read commits.
-	valid := ibs.versionMap.validateReadImpl(2, addr, StoragePath, key, MapRead,
-		Version{TxIndex: 1, Incarnation: 0}, liveStorage(ibs.versionMap, addr, key, 2),
+	_, live, _, _ := liveStorageValue(ts.blockState.VersionMap, addr, key, 2)
+	valid := ts.blockState.validateReadImpl(2, addr, StoragePath, key, MapRead,
+		Version{TxIndex: 1, Incarnation: 0}, false, live,
 		func(rv, wv Version) VersionValidity { return VersionValid }, false, "", false)
 	require.Equal(t, VersionInvalid, valid,
 		"a MapRead whose version-map cell was removed must invalidate at commit")
 }
 
-// TestIBSVersionedWrites_SelfdestructRetainsBalanceDropsOtherPaths verifies
-// that IntraBlockState.VersionedWrites retains SelfDestructPath, BalancePath
+// TestIBSWrites_SelfdestructRetainsBalanceDropsOtherPaths verifies
+// that TransactionState.VersionedWrites retains SelfDestructPath, BalancePath
 // (including non-zero residual balances — EIP-7708 case 2), and IncarnationPath
 // after selfdestruct, and drops NoncePath/CodePath which selfdestruct resets.
-func TestIBSVersionedWrites_SelfdestructRetainsBalanceDropsOtherPaths(t *testing.T) {
+func TestIBSWrites_SelfdestructRetainsBalanceDropsOtherPaths(t *testing.T) {
 	t.Parallel()
 
 	addr := accounts.InternAddress(common.HexToAddress("0xdead"))
-	ibs := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
-	ibs.SetTxContext(1, 0)
+	ts := NewWithVersionMap(&minimalStateReader{}, NewVersionMap(nil))
+	ts.WithTxContext(1, 0)
 
 	// Create the contract in the same tx — CreateContractPath must survive the
 	// selfdestruct write-set filter (kept under SD).
-	require.NoError(t, ibs.CreateAccount(addr, true))
+	require.NoError(t, ts.CreateAccount(addr, true))
 	// Establish nonce and code before selfdestruct — these should be dropped.
-	require.NoError(t, ibs.SetNonce(addr, 5, tracing.NonceChangeUnspecified))
-	require.NoError(t, ibs.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetBalance(addr, *uint256.NewInt(0), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetNonce(addr, 5, tracing.NonceChangeUnspecified))
+	require.NoError(t, ts.SetCode(addr, []byte{0x60, 0x00}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetBalance(addr, *uint256.NewInt(0), tracing.BalanceChangeUnspecified))
 
 	// Selfdestruct: records SelfDestructPath=true, IncarnationPath, BalancePath=0.
-	destructed, err := ibs.Selfdestruct(addr, false)
+	destructed, err := ts.Selfdestruct(addr, false)
 	require.NoError(t, err)
 	require.True(t, destructed)
 
 	// Simulate a non-zero post-selfdestruct balance write (EIP-7708 case 2:
 	// value sent to a selfdestructed address in the same block). This overwrites
 	// the zero-balance from Selfdestruct with a non-zero value that must be kept.
-	require.NoError(t, ibs.SetBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetBalance(addr, *uint256.NewInt(500), tracing.BalanceChangeUnspecified))
 
-	writes := ibs.VersionedWrites()
+	writes := ts.Writes()
 
 	pathSet := map[AccountPath]bool{}
 	for h := range writes.AllHeaders() {
@@ -677,16 +674,6 @@ func TestStripBalanceWrite_NilAddress(t *testing.T) {
 	require.False(t, increase)
 }
 
-// --- ApplyVersionedWrites reads generation tests ---
-// These verify what reads the IBS produces when applying different write types.
-// The direct finalize path must produce equivalent reads for BAL correctness.
-//
-// Key insight: the per-field account refresh (the source of BalancePath reads) only
-// runs for accounts that ALREADY EXIST in the stateReader or version map.
-// For newly-created accounts, GetOrNewStateObject calls createObject which
-// skips the per-field account refresh. This is the normal case for accounts born
-// in the current block (e.g. contract CREATE).
-
 // accountStateReader returns pre-configured accounts for specific addresses.
 // Used to simulate accounts that exist in the DB before execution.
 type accountStateReader struct {
@@ -711,141 +698,6 @@ func newAccountStateReader(addrs ...accounts.Address) *accountStateReader {
 	return r
 }
 
-// TestApplyVersionedWrites_BalanceWriteGeneratesBalanceRead verifies that a
-// BalancePath write through ApplyVersionedWrites generates a BalancePath read
-// (via the per-field account refresh in GetOrNewStateObject) for an existing account.
-func TestApplyVersionedWrites_BalanceWriteGeneratesBalanceRead(t *testing.T) {
-	t.Parallel()
-
-	addr := accounts.InternAddress(common.HexToAddress("0xE000"))
-	reader := newAccountStateReader(addr)
-	vm := NewVersionMap(nil)
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, reader))
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
-
-	err := ibs.ApplyVersionedWrites(newWriteSet(
-		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Reason: tracing.BalanceChangeUnspecified}, Val: *uint256.NewInt(200)},
-	))
-	require.NoError(t, err)
-
-	reads := ibs.VersionedReads()
-	require.True(t, hasRead(reads, addr, BalancePath), "BalancePath write must generate a BalancePath read for existing accounts")
-}
-
-// TestApplyVersionedWrites_StorageWriteNoBalanceRead verifies the lean
-// footprint: a StoragePath write through ApplyVersionedWrites no longer drags in
-// a whole-account refresh, so it records no BalancePath read.
-func TestApplyVersionedWrites_StorageWriteNoBalanceRead(t *testing.T) {
-	t.Parallel()
-
-	addr := accounts.InternAddress(common.HexToAddress("0xF000"))
-	reader := newAccountStateReader(addr)
-	vm := NewVersionMap(nil)
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, reader))
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
-
-	storageKey := accounts.InternKey(common.HexToHash("0x01"))
-	err := ibs.ApplyVersionedWrites(newWriteSet(
-		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: StoragePath, Key: storageKey}, Val: *uint256.NewInt(42)},
-	))
-	require.NoError(t, err)
-
-	// Lean footprint: a storage write no longer drags in a whole-account
-	// refresh, so it records no BalancePath read. Balance is not a BAL read
-	// field (only StorageReads exist), so this is BAL-neutral.
-	reads := ibs.VersionedReads()
-	require.False(t, hasRead(reads, addr, BalancePath),
-		"StoragePath write must not generate a spurious BalancePath read")
-}
-
-// TestApplyVersionedWrites_NonceWriteNoBalanceRead verifies the lean footprint:
-// a NoncePath write no longer drags in a whole-account refresh, so it records no
-// BalancePath read.
-func TestApplyVersionedWrites_NonceWriteNoBalanceRead(t *testing.T) {
-	t.Parallel()
-
-	addr := accounts.InternAddress(common.HexToAddress("0xF100"))
-	reader := newAccountStateReader(addr)
-	vm := NewVersionMap(nil)
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, reader))
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
-
-	err := ibs.ApplyVersionedWrites(newWriteSet(
-		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: uint64(1)},
-	))
-	require.NoError(t, err)
-
-	// Lean footprint: a nonce write no longer drags in a whole-account refresh.
-	reads := ibs.VersionedReads()
-	require.False(t, hasRead(reads, addr, BalancePath),
-		"NoncePath write must not generate a spurious BalancePath read")
-}
-
-// TestApplyVersionedWrites_MultipleAccountsOnlyBalanceWriteReadsBalance verifies
-// the lean footprint: when multiple existing accounts have writes of different
-// types, only the balance write reads its prior balance (the net-zero baseline);
-// nonce/storage writes record no BalancePath read.
-func TestApplyVersionedWrites_MultipleAccountsOnlyBalanceWriteReadsBalance(t *testing.T) {
-	t.Parallel()
-
-	addrA := accounts.InternAddress(common.HexToAddress("0xF200"))
-	addrB := accounts.InternAddress(common.HexToAddress("0xF300"))
-	addrC := accounts.InternAddress(common.HexToAddress("0xF400"))
-	reader := newAccountStateReader(addrA, addrB, addrC)
-	vm := NewVersionMap(nil)
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, reader))
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
-
-	storageKey := accounts.InternKey(common.HexToHash("0x01"))
-	err := ibs.ApplyVersionedWrites(newWriteSet(
-		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addrA, Path: BalancePath, Reason: tracing.BalanceChangeUnspecified}, Val: *uint256.NewInt(200)},
-		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addrB, Path: NoncePath}, Val: uint64(5)},
-		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addrC, Path: StoragePath, Key: storageKey}, Val: *uint256.NewInt(99)},
-	))
-	require.NoError(t, err)
-
-	// Lean footprint: only a balance write reads prior balance (the net-zero
-	// baseline). Nonce/storage writes no longer drag in a whole-account refresh,
-	// so they record no spurious BalancePath read.
-	reads := ibs.VersionedReads()
-	require.True(t, hasRead(reads, addrA, BalancePath), "addrA (BalancePath write) reads its prior balance (net-zero baseline)")
-	require.False(t, hasRead(reads, addrB, BalancePath), "addrB (NoncePath write) must not have a spurious BalancePath read")
-	require.False(t, hasRead(reads, addrC, BalancePath), "addrC (StoragePath write) must not have a spurious BalancePath read")
-}
-
-// TestApplyVersionedWrites_NewAccountNoBalanceRead verifies that for accounts
-// that DON'T exist in the DB (newly created in this block), ApplyVersionedWrites
-// does NOT generate a BalancePath read. The per-field account refresh is skipped
-// because createObject is called instead.
-func TestApplyVersionedWrites_NewAccountNoBalanceRead(t *testing.T) {
-	t.Parallel()
-
-	addr := accounts.InternAddress(common.HexToAddress("0xF500"))
-	vm := NewVersionMap(nil)
-	// Use minimalStateReader — returns nil for all accounts.
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, &minimalStateReader{}))
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
-
-	err := ibs.ApplyVersionedWrites(newWriteSet(
-		&VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath, Reason: tracing.BalanceChangeUnspecified}, Val: *uint256.NewInt(100)},
-	))
-	require.NoError(t, err)
-
-	reads := ibs.VersionedReads()
-	require.False(t, hasRead(reads, addr, BalancePath),
-		"newly-created account (not in DB) should NOT generate a BalancePath read")
-}
-
 // recordTouch records an address-level ephemeral access for txIndex on the
 // read-set (accesses feed the BAL through the read-set now).
 func recordTouch(io *VersionedIO, txIndex int, addr accounts.Address, revertable bool) {
@@ -857,68 +709,6 @@ func recordTouch(io *VersionedIO, txIndex int, addr accounts.Address, revertable
 	io.RecordReads(Version{TxIndex: txIndex}, rs)
 }
 
-// hasRead reports whether the ReadSet has a read for the given address and path.
-func hasRead(reads ReadSet, addr accounts.Address, path AccountPath) bool {
-	_, ok := reads.getHeader(addr, path, accounts.NilKey)
-	return ok
-}
-
-// When a prior tx wrote a sub-field (e.g. BalancePath via AddBalance) without
-// writing AddressPath, the per-field account refresh promotes the sub-field version
-// onto accountRead's AddressPath stamp. The validator's vm.Read(AddressPath)
-// must not invalidate that stamp — otherwise OCC re-execution races
-// identically until the retry budget exhausts.
-func TestAccountRead_BalancePathPromotion_DoesNotInvalidate(t *testing.T) {
-	t.Parallel()
-
-	addr := accounts.InternAddress(common.HexToAddress("0xB19A240E"))
-	reader := newAccountStateReader(addr)
-	reader.accounts[addr].Balance = *uint256.NewInt(50_000_000_000_000_000)
-
-	postWithdrawalBalance := *uint256.NewInt(100_000_000_000_000_000)
-	vm := NewVersionMap(nil)
-	vm.WriteBalance(addr,
-		Version{TxIndex: 0, Incarnation: 0},
-		postWithdrawalBalance, true)
-
-	ibs := New(NewVersionedStateReader(1, ReadSet{}, vm, reader))
-	ibs.SetTxContext(0, 1)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
-
-	// Simulate the per-field account refresh's promoted return value:
-	// BalancePath at (0,0) bumped (source, version) above the
-	// account-record's own.
-	acc := accounts.NewAccount()
-	acc.Balance = postWithdrawalBalance
-	acc.CodeHash = accounts.EmptyCodeHash
-	ibs.accountRead(addr, &acc, MapRead, Version{TxIndex: 0, Incarnation: 0})
-
-	// Same call the parallel-exec scheduler makes between worker
-	// completion and apply.
-	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, ibs.VersionedReads())
-
-	checkVersionEqual := func(rv, wv Version) VersionValidity {
-		if rv == wv {
-			return VersionValid
-		}
-		return VersionInvalid
-	}
-	valid := vm.ValidateVersion(1, io, checkVersionEqual, true, "TestAccountRead_BalancePathPromotion")
-
-	require.Equal(t, VersionValid, valid,
-		"tx 1's account read should validate against a versionMap with only "+
-			"a BalancePath write at TxIdx=0 — promoting the sub-field's "+
-			"version onto an AddressPath cell that does not exist is what "+
-			"makes validation fail and produces the cross-chain OCC livelock")
-}
-
-// When CreateAccount runs on an address whose only versionMap entry is a
-// sub-field (e.g. BalancePath from a prior credit), the synthetic
-// IncarnationPath read must default to (StorageRead, UnknownVersion), not
-// the outer (MapRead, V_bal) promotion — same livelock class as the
-// accountRead path.
 func TestCreateAccount_SyntheticIncarnationStamp_DoesNotInvalidate(t *testing.T) {
 	t.Parallel()
 
@@ -932,16 +722,15 @@ func TestCreateAccount_SyntheticIncarnationStamp_DoesNotInvalidate(t *testing.T)
 		Version{TxIndex: 0, Incarnation: 0},
 		postWithdrawalBalance, true)
 
-	ibs := New(NewVersionedStateReader(1, ReadSet{}, vm, reader))
-	ibs.SetTxContext(0, 1)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
+	ts := NewWithVersionMap(NewVersionedStateReader(1, ReadSet{}, vm, reader), vm)
+	ts.WithTxContext(0, 1)
+	ts.SetVersion(0)
 
-	require.NoError(t, ibs.CreateAccount(addr, false))
-	ibs.PublishOrigins()
+	require.NoError(t, ts.CreateAccount(addr, false))
+	ts.PublishOrigins()
 
 	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, ibs.VersionedReads())
+	io.RecordReads(Version{TxIndex: 1, Incarnation: 0}, ts.Reads())
 
 	checkVersionEqual := func(rv, wv Version) VersionValidity {
 		if rv == wv {
@@ -957,11 +746,11 @@ func TestCreateAccount_SyntheticIncarnationStamp_DoesNotInvalidate(t *testing.T)
 			"BalancePath version")
 }
 
-// getVersionedAccount must honour a prior tx's SelfDestructPath cell even
+// getAccount must honour a prior tx's SelfDestructPath cell even
 // when stateReader (which doesn't consult the versionMap) returns the pre-SD
 // record. Without this gate Empty() returns false and a CALL-with-value to
 // the SD'd address misses CallNewAccountGas.
-func TestGetVersionedAccount_PriorTxSelfDestruct_ReturnsNil(t *testing.T) {
+func TestAccountBase_PriorTxSelfDestruct_ReturnsNil(t *testing.T) {
 	t.Parallel()
 
 	addr := accounts.InternAddress(common.HexToAddress("0xF1F5555B"))
@@ -983,25 +772,24 @@ func TestGetVersionedAccount_PriorTxSelfDestruct_ReturnsNil(t *testing.T) {
 
 	// Tx 4's worker IBS. The base reader returns the pre-SD account directly —
 	// no versionMap-aware wrapper short-circuits the SD case. Only
-	// getVersionedAccount's versionMap check should convert that to nil.
-	ibs := New(reader)
-	ibs.SetTxContext(0, 4)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
+	// getAccount's versionMap check should convert that to nil.
+	ts := NewWithVersionMap(reader, vm)
+	ts.WithTxContext(0, 4)
+	ts.SetVersion(0)
 
-	account, _, _, err := ibs.getVersionedAccount(addr, true)
+	account, _, _, err := ts.accountBase(addr, true)
 	require.NoError(t, err)
 	require.Nil(t, account,
-		"getVersionedAccount must return nil for an address self-destructed "+
+		"getAccount must return nil for an address self-destructed "+
 			"by a prior tx with no revival, even when the underlying "+
 			"stateReader still surfaces the pre-SD record")
 }
 
 // Metamorphic SD+CREATE2 in one tx: SelfDestructPath=true and a fresh
 // AddressPath land at the SAME TxIdx. A strict hi > destructTxIndex
-// revival check would miss this; getVersionedAccount must recognise
+// revival check would miss this; getAccount must recognise
 // AddressPath at TxIdx >= destructTxIndex as revival.
-func TestGetVersionedAccount_SameTxMetamorphicRecreate_ReturnsAccount(t *testing.T) {
+func TestAccountBase_SameTxMetamorphicRecreate_ReturnsAccount(t *testing.T) {
 	t.Parallel()
 
 	addr := accounts.InternAddress(common.HexToAddress("0x140DA4236"))
@@ -1029,16 +817,15 @@ func TestGetVersionedAccount_SameTxMetamorphicRecreate_ReturnsAccount(t *testing
 	// Tx 4 reads addr. Strict-greater on subfields wouldn't see the
 	// same-TxIdx Balance/Nonce/CodeHash; the AddressPath >= destructTxIndex
 	// branch is what surfaces the re-created account.
-	ibs := New(NewVersionedStateReader(4, ReadSet{}, vm, reader))
-	ibs.SetTxContext(0, 4)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
+	ts := NewWithVersionMap(NewVersionedStateReader(4, ReadSet{}, vm, reader), vm)
+	ts.WithTxContext(0, 4)
+	ts.SetVersion(0)
 
-	account, _, _, err := ibs.getVersionedAccount(addr, true)
+	account, _, _, err := ts.accountBase(addr, true)
 	require.NoError(t, err)
 	require.NotNil(t, account,
 		"same-tx SD+CREATE2 (metamorphic) re-creates the contract; "+
-			"getVersionedAccount must surface the re-created account, not nil")
+			"getAccount must surface the re-created account, not nil")
 	require.Equal(t, uint64(2), account.Incarnation,
 		"the re-created account's Incarnation should reflect the CREATE2 (not the pre-SD value)")
 }
@@ -1058,39 +845,38 @@ func TestVersionedRead_EIP8246_PriorTxSelfDestructReadsAsPreserved(t *testing.T)
 	// Post-EIP-6780 a self-destructed account was created in the same tx, so it
 	// has no pre-block record, and extraction drops its nonce/code/codeHash
 	// writes — the map carries only what a real destroying tx publishes.
-	newIBS := func(eip8246 bool) *IntraBlockState {
+	newIBS := func(eip8246 bool) *TransactionState {
 		reader := newAccountStateReader()
 		vm := NewVersionMap(nil)
-		tx3 := New(reader)
-		tx3.SetTxContext(0, 3)
+		tx3 := NewWithVersionMap(reader, vm)
+		tx3.WithTxContext(0, 3)
 		tx3.SetVersion(0)
-		tx3.SetVersionMap(vm)
 		require.NoError(t, tx3.CreateAccount(addr, true))
 		require.NoError(t, tx3.SetBalance(addr, preserved, tracing.BalanceChangeUnspecified))
 		require.NoError(t, tx3.SetCode(addr, []byte("deployed runtime code"), tracing.CodeChangeUnspecified))
 		_, err := tx3.Selfdestruct(addr, eip8246)
 		require.NoError(t, err)
-		require.NoError(t, tx3.MakeWriteSet(&chain.Rules{IsAmsterdam: eip8246}, NewNoopWriter()))
-		vm.FlushVersionedWrites(tx3.VersionedWrites(), true)
+		writes, err := tx3.FinalizedWrites(&chain.Rules{IsAmsterdam: eip8246})
+		require.NoError(t, err)
+		tx3.FlushWritesToVersionMap(writes)
 
-		ibs := New(reader)
-		ibs.SetTxContext(0, 4)
-		ibs.SetVersion(0)
-		ibs.SetVersionMap(vm)
-		return ibs
+		ts := NewWithVersionMap(reader, vm)
+		ts.WithTxContext(0, 4)
+		ts.SetVersion(0)
+		return ts
 	}
 
-	ibs := newIBS(true)
-	bal, err := ibs.GetBalance(addr)
+	ts := newIBS(true)
+	bal, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, preserved, bal, "EIP-8246: SD'd account keeps its balance for a concurrent reader")
-	exists, err := ibs.Exist(addr)
+	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.True(t, exists, "EIP-8246: balance-preserving SD'd account still exists")
-	empty, err := ibs.Empty(addr)
+	empty, err := ts.Empty(addr)
 	require.NoError(t, err)
 	require.False(t, empty, "EIP-8246: account with a preserved non-zero balance is not empty")
-	ch, err := ibs.GetCodeHash(addr)
+	ch, err := ts.GetCodeHash(addr)
 	require.NoError(t, err)
 	require.Equal(t, accounts.EmptyCodeHash, ch, "EIP-8246: SD removes code, so the codehash reads as empty (not the pre-SD hash, not nil)")
 
@@ -1497,55 +1283,19 @@ func TestVersionedIO_mergeTxEquivalentToMerge(t *testing.T) {
 		"mergeTx must keep inputs/outputs equal length")
 }
 
-// Restored per review (yperbasis item 2): consensus-guard tests dropped on this
-// branch; adapted VersionedWrites(false)->VersionedWrites().
-func TestApplyVersionedWrites_SelfDestructDominatesCreateContract(t *testing.T) {
-	t.Parallel()
-
-	addr := accounts.InternAddress(common.HexToAddress("0xF600"))
-	vm := NewVersionMap(nil)
-	ibs := New(NewVersionedStateReader(0, ReadSet{}, vm, &minimalStateReader{}))
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersionMap(vm)
-
-	writes := &WriteSet{}
-	writes.SetSelfDestruct(addr, &VersionedWrite[bool]{
-		WriteHeader: WriteHeader{Address: addr, Path: SelfDestructPath},
-		Val:         true,
-	})
-	writes.SetCreateContract(addr, &VersionedWrite[bool]{
-		WriteHeader: WriteHeader{Address: addr, Path: CreateContractPath},
-		Val:         true,
-	})
-
-	require.NoError(t, ibs.ApplyVersionedWrites(writes))
-
-	// Selfdestruct dominates: applying a write-set that carries both a destruct
-	// and a create leaves the account destructed. The cache-free path records this
-	// on the version map (createdContract was a materialized-object flag the
-	// finalize write-set never carried).
-	destructed, err := ibs.HasSelfdestructed(addr)
-	require.NoError(t, err)
-	require.True(t, destructed)
-	sd, ok := ibs.VersionedWrites().GetSelfDestruct(addr)
-	require.True(t, ok)
-	require.True(t, sd.Val)
-}
-
 func TestCreateAccount_FundedThenCreated_SyntheticReadKeepsPreTxBalance(t *testing.T) {
 	t.Parallel()
 
-	ibs := New(&minimalStateReader{})
-	ibs.SetVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersion(0)
+	ts := New(&minimalStateReader{})
+	ts.WithTxContext(1, 0)
+	ts.SetVersion(0)
 
 	addr := accounts.InternAddress(common.HexToAddress("0xf11577"))
-	require.NoError(t, ibs.CreateAccount(addr, false))                                          // value transfer creates the recipient
-	require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(1), tracing.BalanceChangeTransfer)) // funds it 0 -> 1
-	require.NoError(t, ibs.CreateAccount(addr, true))                                           // CREATE2 deploys the contract
+	require.NoError(t, ts.CreateAccount(addr, false))                                          // value transfer creates the recipient
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(1), tracing.BalanceChangeTransfer)) // funds it 0 -> 1
+	require.NoError(t, ts.CreateAccount(addr, true))                                           // CREATE2 deploys the contract
 
-	rs := ibs.VersionedReads()
+	rs := ts.Reads()
 	vr, ok := rs.GetBalance(addr)
 	require.True(t, ok, "a synthetic BalancePath read must be recorded for the created account")
 	require.True(t, vr.Val.IsZero(),
@@ -1559,23 +1309,22 @@ func TestCreateAccount_InternalBalanceReadPromotedOnCreate_NoSpuriousBalanceChan
 	reader := newAccountStateReader(addr)
 	reader.accounts[addr].Balance = *uint256.NewInt(7)
 
-	ibs := New(reader)
-	ibs.SetVersionMap(NewVersionMap(nil))
-	ibs.SetTxContext(0, 0)
-	ibs.SetVersion(0)
+	ts := New(reader)
+	ts.WithTxContext(0, 0)
+	ts.SetVersion(0)
 
 	// The rejected value-CALL reads the target's balance during gas calc;
 	// MarkReadsInternal then flags that read as conflict-detection only.
-	_, err := ibs.GetBalance(addr)
+	_, err := ts.GetBalance(addr)
 	require.NoError(t, err)
-	ibs.MarkReadsInternal(addr)
+	ts.MarkReadsInternal(addr)
 
 	// The parent frame CREATE2-deploys to that same pre-funded address.
-	require.NoError(t, ibs.CreateAccount(addr, true))
+	require.NoError(t, ts.CreateAccount(addr, true))
 
 	io := NewVersionedIO(1)
-	io.RecordReads(Version{TxIndex: 0}, ibs.VersionedReads())
-	io.RecordWrites(Version{TxIndex: 0}, ibs.VersionedWrites())
+	io.RecordReads(Version{TxIndex: 0}, ts.Reads())
+	io.RecordWrites(Version{TxIndex: 0}, ts.Writes())
 	bal := io.AsBlockAccessList()
 
 	for _, ac := range bal {
@@ -1616,6 +1365,98 @@ func TestVersionedIO_CreatedAccountEmptyCodeChangeOmitted(t *testing.T) {
 		}
 	}
 	require.True(t, found, "authority account must appear in BAL")
+}
+
+// The authority was read as absent at the tx start (an earlier tx removed it), and the tx sets and
+// clears its delegation: no code change.
+func TestVersionedIO_AbsentAccountEmptyCodeChangeOmitted(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0xc0f6dca"))
+	io := NewVersionedIO(1)
+	reads := ReadSet{}
+	reads.SetAddress(addr, VersionedRead[AccountView]{ReadHeader: ReadHeader{Source: MapRead}})
+	io.RecordReads(Version{TxIndex: 0}, reads)
+	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}}, Val: uint64(2)},
+		&VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 0}}, Val: accounts.Code{}},
+	))
+	bal := io.AsBlockAccessList()
+	require.Len(t, bal, 1)
+	require.Empty(t, bal[0].CodeChanges, "\n%s", bal.DebugString())
+}
+
+// The authority existed with a delegation, which the tx clears: a code change to empty code.
+func TestVersionedIO_PresentAccountClearedDelegationKept(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0xc0f6dcb"))
+	delegation := accounts.NewCode([]byte{0xef, 0x01, 0x00, 0x11, 0x22})
+	io := NewVersionedIO(1)
+	reads := ReadSet{}
+	reads.SetAddress(addr, VersionedRead[AccountView]{Val: NewAccountView(&accounts.Account{Nonce: 4, CodeHash: delegation.Hash})})
+	reads.SetSelfDestruct(addr, VersionedRead[bool]{Val: false})
+	io.RecordReads(Version{TxIndex: 0}, reads)
+	io.RecordWrites(Version{TxIndex: 0}, newWriteSet(
+		&VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath, Version: Version{TxIndex: 0}}, Val: uint64(5)},
+		&VersionedWrite[accounts.Code]{WriteHeader: WriteHeader{Address: addr, Path: CodePath, Version: Version{TxIndex: 0}}, Val: accounts.Code{}},
+	))
+	bal := io.AsBlockAccessList()
+	require.Len(t, bal, 1)
+	require.Len(t, bal[0].CodeChanges, 1, "\n%s", bal.DebugString())
+}
+
+// Tx 0's removal of the empty authority is flushed during tx 1's first code-hash read, after the
+// read has probed for a destruct. Tx 1 sets and clears the delegation: no code change.
+func TestVersionedIO_RemovalFlushedDuringCodeHashReadEmptyCodeChangeOmitted(t *testing.T) {
+	t.Parallel()
+	authority := accounts.InternAddress(common.HexToAddress("0xc0f6dcc"))
+	delegate := accounts.InternAddress(common.HexToAddress("0xcafe"))
+	empty := accounts.NewAccount()
+	vm := NewVersionMap(types.BlockAccessList{{Address: authority.Value(), NonceChanges: []*types.NonceChange{{Index: 2, Value: 2}}}})
+	ts := NewWithVersionMap(&emptyAccountReader{addr: authority, acc: &empty}, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 1)
+	removal := &WriteSet{}
+	removal.SetEmptyRemoval(authority, Version{TxIndex: 0})
+	vm.fieldMissHook = func() {
+		vm.fieldMissHook = nil
+		vm.FlushWrites(removal, true)
+	}
+
+	for i, target := range []accounts.Address{delegate, accounts.ZeroAddress} {
+		codeHash, err := ts.GetCodeHash(authority)
+		require.NoError(t, err)
+		if i == 0 {
+			require.Nil(t, vm.fieldMissHook, "the flush must land in the first code-hash read")
+		}
+		if !codeHash.IsEmpty() {
+			_, ok, err := ts.GetDelegatedDesignation(authority, false)
+			require.NoError(t, err)
+			require.True(t, ok)
+		}
+		nonce, err := ts.GetNonce(authority)
+		require.NoError(t, err)
+		require.Equal(t, uint64(i), nonce)
+		_, err = ts.Exist(authority)
+		require.NoError(t, err)
+		var code []byte
+		if target != accounts.ZeroAddress {
+			code = types.AddressToDelegation(target)
+		}
+		require.NoError(t, ts.SetCode(authority, code, tracing.CodeChangeAuthorization))
+		require.NoError(t, ts.SetNonce(authority, nonce+1, tracing.NonceChangeAuthorization))
+	}
+	require.Equal(t, VersionValid, validateReads(vm, ts, 1))
+
+	writes, err := ts.FinalizedWrites(&chain.Rules{IsSpuriousDragon: true, IsByzantium: true, IsCancun: true, IsPrague: true, IsAmsterdam: true})
+	require.NoError(t, err)
+	io := NewVersionedIO(2)
+	io.RecordReads(Version{TxIndex: 1}, ts.Reads())
+	io.RecordWrites(Version{TxIndex: 1}, writes)
+	bal := io.AsBlockAccessList()
+	idx := slices.IndexFunc(bal, func(ac types.AccountChanges) bool { return ac.Address == authority.Value() })
+	require.GreaterOrEqual(t, idx, 0, "\n%s", bal.DebugString())
+	require.Equal(t, []*types.NonceChange{{Index: 2, Value: 2}}, bal[idx].NonceChanges, "\n%s", bal.DebugString())
+	require.Empty(t, bal[idx].CodeChanges, "\n%s", bal.DebugString())
 }
 
 func TestVersionedIO_MidBlockEmptyCodeHashReadMustNotDropRealClear(t *testing.T) {
@@ -1694,6 +1535,17 @@ func TestAccountState_IndexCrossoverKeepsSlotsFindable(t *testing.T) {
 		require.NotContains(t, account.storageReads, slot, "a write supersedes the recorded read")
 	}
 	require.Len(t, account.storageReads, 4*slotIndexMin)
+}
+
+// A slot read by many txs must occupy one storageReads entry, otherwise finalize
+// sorts one entry per read instead of one per slot.
+func TestAccountState_RepeatedReadsKeepOneEntry(t *testing.T) {
+	account := newAccountState(accounts.InternAddress(common.HexToAddress("0xbeef")))
+	slot := accounts.InternKey(common.HexToHash("0x01"))
+	for range 3 {
+		account.updateReadStorage(slot, *uint256.NewInt(7))
+	}
+	require.Equal(t, []accounts.StorageKey{slot}, account.storageReads)
 }
 
 // TestAccountState_MatchesReferenceBuilder fuzzes read/write sequences that
@@ -1962,11 +1814,11 @@ func TestArenaBoundsTheOverflowListItKeeps(t *testing.T) {
 }
 
 func TestOnlyAReusedStateOwnsItsCells(t *testing.T) {
-	ibs := New(NewNoopReader())
-	require.False(t, ibs.versionedWrites.ArenaBacked(), "a one-shot state buys no slabs")
+	ts := New(NewNoopReader())
+	require.False(t, ts.writes.ArenaBacked(), "a one-shot state buys no slabs")
 
-	ibs.ResetVersionedIO()
-	require.True(t, ibs.versionedWrites.ArenaBacked(), "a state that outlives a tx owns its cells")
+	ts.ResetIO()
+	require.True(t, ts.writes.ArenaBacked(), "a state that outlives a tx owns its cells")
 }
 
 // A path that writes a handful of cells must buy a handful: the first slab is
@@ -2071,15 +1923,15 @@ func TestReusedReadSetBoundsTheSlotsItsMapsHeld(t *testing.T) {
 // An arena-backed set copies AddressPath values onto its own slab, and a
 // published snapshot keeps its own copy once the set moves on to the next tx.
 func TestArenaAddressWritesOutliveTheSlab(t *testing.T) {
-	ibs := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
-	defer ibs.Close()
-	ibs.versionedWrites.UseArena()
+	ts := NewWithVersionMap(NewNoopReader(), NewVersionMap(nil))
+	defer ts.Close()
+	ts.writes.UseArena()
 	addr := accounts.InternAddress(common.HexToAddress("0xacc7"))
-	ibs.recordWriteAddress(addr, &accounts.Account{Nonce: 7, Balance: *uint256.NewInt(9)})
+	ts.recordWriteAddress(addr, &accounts.Account{Nonce: 7, Balance: *uint256.NewInt(9)})
 
-	published := ibs.VersionedWrites()
-	ibs.versionedWrites.ReleaseAndReset()
-	ibs.recordWriteAddress(addr, &accounts.Account{Nonce: 1})
+	published := ts.Writes()
+	ts.writes.ReleaseAndReset()
+	ts.recordWriteAddress(addr, &accounts.Account{Nonce: 1})
 
 	vw, ok := published.GetAddress(addr)
 	require.True(t, ok)
@@ -2088,11 +1940,11 @@ func TestArenaAddressWritesOutliveTheSlab(t *testing.T) {
 
 	// Prime the slab past the measured count, so the measurement sees steady-state writes, not chunk growth.
 	for i := range 128 {
-		ibs.recordWriteAddress(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), &accounts.Account{Nonce: uint64(i)})
+		ts.recordWriteAddress(accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i+1)))), &accounts.Account{Nonce: uint64(i)})
 	}
-	ibs.versionedWrites.ReleaseAndReset()
+	ts.writes.ReleaseAndReset()
 	acc := &accounts.Account{Nonce: 3}
-	require.Zero(t, testing.AllocsPerRun(100, func() { ibs.recordWriteAddress(addr, acc) }), "no allocation per AddressPath write")
+	require.Zero(t, testing.AllocsPerRun(100, func() { ts.recordWriteAddress(addr, acc) }), "no allocation per AddressPath write")
 }
 
 // TestAsBlockAccessList_SystemAddressIsOrdinary pins that SystemAddress follows
@@ -2122,13 +1974,12 @@ func TestCreateAccount_RecordsSelfDestructReadForOrdering(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xC4EA7E01"))
 	reader := newAccountStateReader(addr)
 	vm := NewVersionMap(nil)
-	ibs := New(NewVersionedStateReader(1, ReadSet{}, vm, reader))
-	defer ibs.Release(false)
-	ibs.SetTxContext(0, 5)
-	ibs.SetVersion(0)
-	ibs.SetVersionMap(vm)
-	require.NoError(t, ibs.CreateAccount(addr, true))
-	reads := ibs.VersionedReads()
+	ts := NewWithVersionMap(NewVersionedStateReader(1, ReadSet{}, vm, reader), vm)
+	defer ts.Close()
+	ts.WithTxContext(0, 5)
+	ts.SetVersion(0)
+	require.NoError(t, ts.CreateAccount(addr, true))
+	reads := ts.Reads()
 	_, tracked := reads.GetSelfDestruct(addr)
 	require.True(t, tracked, "CreateAccount must record the SelfDestructPath dependency for ordering")
 }
@@ -2179,4 +2030,26 @@ func TestAccountStateBalanceTrackingDoesNotAllocate(t *testing.T) {
 		}
 	})
 	require.Zero(t, allocs, "allocations per run for %d accounts", len(states))
+}
+
+func TestWriteSetMergeFromExtendsTheSetInPlace(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	balance := func(v uint64) *VersionedWrite[uint256.Int] {
+		return &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(v)}
+	}
+	nonce := &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 7}
+
+	ws := newWriteSet(balance(1), nonce)
+	nextBalance := balance(2)
+	next := newWriteSet(nextBalance)
+
+	ws.MergeFrom(next)
+
+	got, ok := ws.GetBalance(addr)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(2), got.Val, "next wins on the same path")
+	gotNonce, ok := ws.GetNonce(addr)
+	require.True(t, ok)
+	require.Equal(t, uint64(7), gotNonce.Val)
+	require.NotSame(t, nextBalance, got, "the merged cell must not alias next")
 }

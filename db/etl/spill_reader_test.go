@@ -51,6 +51,38 @@ func TestSpillReaderRecords(t *testing.T) {
 	require.Positive(t, fileProvider.discarded)
 }
 
+func TestSpillMergeTruncatedRecord(t *testing.T) {
+	const spillSize = 2 * (keyLenSize + len("aa") + valLenSize + len("AA"))
+	for kept := range spillSize + 1 {
+		t.Run(fmt.Sprintf("kept=%d", kept), func(t *testing.T) {
+			c := NewCollector(t.Name(), t.TempDir(), NewSortableBuffer(1<<20), log.New())
+			defer c.Close()
+			require.NoError(t, c.Collect([]byte("aa"), []byte("AA")))
+			require.NoError(t, c.Collect([]byte("cc"), []byte("CC")))
+			require.NoError(t, c.Flush())
+			require.NoError(t, c.Collect([]byte("bb"), []byte("BB")))
+			require.NoError(t, c.Flush())
+			require.Len(t, c.dataProviders, 2)
+			p := c.dataProviders[0].(*fileDataProvider)
+			require.NoError(t, p.file.Truncate(int64(kept)))
+
+			var got [][2]string
+			err := c.Load(nil, "", func(k, v []byte, _ CurrentTableReader, _ LoadNextFunc) error {
+				got = append(got, [2]string{string(k), string(v)})
+				return nil
+			}, TransformArgs{})
+			if kept == spillSize {
+				require.NoError(t, err)
+				require.Equal(t, [][2]string{{"aa", "AA"}, {"bb", "BB"}, {"cc", "CC"}}, got)
+				return
+			}
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF, "loaded %v", got)
+			require.ErrorContains(t, err, fmt.Sprintf("%s: %d of %d bytes", p.file.Name(), kept, spillSize))
+			require.Empty(t, got)
+		})
+	}
+}
+
 func TestSpillReaderAdviceError(t *testing.T) {
 	for _, mode := range []string{"Next", "Load"} {
 		t.Run(mode, func(t *testing.T) {
@@ -144,6 +176,40 @@ func TestSpillReaderDrainAtEOF(t *testing.T) {
 			_, _, err = p.Next()
 			require.ErrorIs(t, err, io.EOF)
 			require.Equal(t, callsAtEOF, calls)
+		})
+	}
+}
+
+func TestSpillReaderPrefetchAhead(t *testing.T) {
+	for _, sizes := range [][]int{
+		{13},
+		{(8 << 20) + 13, 13, 13},
+		{(12 << 20) + 13},
+		{(4 << 20) + 13, (4 << 20) + 13, (4 << 20) + 13},
+	} {
+		t.Run(fmt.Sprint(sizes), func(t *testing.T) {
+			buffer := NewSortableBuffer(32 << 20)
+			defer buffer.Reset()
+			for i, size := range sizes {
+				buffer.Put([]byte{byte(i)}, bytes.Repeat([]byte{42}, size))
+			}
+			provider, err := FlushToDisk(t.Name(), buffer, t.TempDir(), log.LvlDebug)
+			require.NoError(t, err)
+			defer provider.Dispose()
+			p := provider.(*fileDataProvider)
+			for range sizes {
+				pos := 0
+				if p.mmapReader != nil {
+					pos = p.mmapReader.pos
+				}
+				_, _, err = p.Next()
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, p.prefetched, pos)
+			}
+			prefetched := p.prefetched
+			_, _, err = p.Next()
+			require.ErrorIs(t, err, io.EOF)
+			require.Equal(t, prefetched, p.prefetched)
 		})
 	}
 }

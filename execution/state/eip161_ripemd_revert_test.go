@@ -56,16 +56,16 @@ func touchThenRevertRemoves(t *testing.T, addr accounts.Address) bool {
 	reader := &emptyAccountReader{addr: addr, acc: &empty}
 
 	vm := NewVersionMap(nil)
-	ibs := NewWithVersionMap(reader, vm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
-	ibs.SetVersion(0)
+	ts := NewWithVersionMap(reader, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+	ts.SetVersion(0)
 
-	snap := ibs.PushSnapshot()
-	require.NoError(t, ibs.AddBalance(addr, uint256.Int{}, 0))
-	ibs.RevertToSnapshot(snap, nil)
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, uint256.Int{}, 0))
+	ts.RevertToSnapshot(snap, nil)
 
-	writes := finalizedWrites(t, ibs, &chain.Rules{IsSpuriousDragon: true})
+	writes := finalizedWrites(t, ts, &chain.Rules{IsSpuriousDragon: true})
 	bal, ok := writes.GetBalance(addr)
 	return ok && bal.Deletes()
 }
@@ -76,7 +76,7 @@ func touchThenRevertRemoves(t *testing.T, addr accounts.Address) bool {
 // touchAccount deliberately bumps ripemd's journal dirty count so a touch
 // outlives the reverting transaction, and serial therefore still sweeps the
 // account under EIP-161. The versioned path derives its write set from
-// versionedWrites, and reverting the touch's zero-balance write dropped that
+// writes, and reverting the touch's zero-balance write dropped that
 // sweep — so the account kept its trie leaf and mainnet's Spurious Dragon
 // clearing blocks re-executed to a wrong state root (first observed at block
 // 2,675,119).

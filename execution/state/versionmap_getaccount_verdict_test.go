@@ -48,15 +48,15 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		reader.accounts[addr].CodeHash = accounts.InternCodeHash(common.HexToHash("0xc0de"))
 
 		vm := NewVersionMap(nil)
-		ibs := newAmsterdamIBS(reader, vm, 0)
-		t.Cleanup(ibs.Close)
+		ts := newAmsterdamIBS(reader, vm, 0)
+		t.Cleanup(ts.Close)
 
-		destroyed, err := ibs.Selfdestruct(addr, false)
+		destroyed, err := ts.Selfdestruct(addr, false)
 		require.NoError(t, err)
 		require.True(t, destroyed)
-		require.NoError(t, ibs.FinalizeTx(sd, NewNoopWriter()))
-		writes := finalizedWrites(t, ibs, sd)
-		vm.FlushVersionedWrites(writes, true)
+		ts.EndTransaction()
+		writes := finalizedWrites(t, ts, sd)
+		vm.FlushWrites(writes, true)
 
 		_, ok, _ := vm.View(1, reader).GetAccount(addr)
 		require.False(t, ok, "a destroyed pre-existing contract must project as absent")
@@ -67,17 +67,17 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
 
 		vm := NewVersionMap(nil)
-		ibs := newAmsterdamIBS(reader, vm, 0)
-		t.Cleanup(ibs.Close)
+		ts := newAmsterdamIBS(reader, vm, 0)
+		t.Cleanup(ts.Close)
 
-		require.NoError(t, ibs.CreateAccount(addr, true))
-		require.NoError(t, ibs.SetNonce(addr, 1, tracing.NonceChangeNewContract))
-		destroyed, err := ibs.Selfdestruct(addr, false)
+		require.NoError(t, ts.CreateAccount(addr, true))
+		require.NoError(t, ts.SetNonce(addr, 1, tracing.NonceChangeNewContract))
+		destroyed, err := ts.Selfdestruct(addr, false)
 		require.NoError(t, err)
 		require.True(t, destroyed)
-		require.NoError(t, ibs.FinalizeTx(sd, NewNoopWriter()))
-		writes := finalizedWrites(t, ibs, sd)
-		vm.FlushVersionedWrites(writes, true)
+		ts.EndTransaction()
+		writes := finalizedWrites(t, ts, sd)
+		vm.FlushWrites(writes, true)
 
 		_, ok, _ := vm.View(1, reader).GetAccount(addr)
 		require.False(t, ok, "an account created and destroyed in one tx must project as absent")
@@ -96,16 +96,16 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 		destroyed, err := destroyer.Selfdestruct(addr, false)
 		require.NoError(t, err)
 		require.True(t, destroyed)
-		require.NoError(t, destroyer.FinalizeTx(sd, NewNoopWriter()))
-		vm.FlushVersionedWrites(finalizedWrites(t, destroyer, sd), true)
+		destroyer.EndTransaction()
+		vm.FlushWrites(finalizedWrites(t, destroyer, sd), true)
 
 		recreator := newAmsterdamIBS(reader, vm, 1)
 		t.Cleanup(recreator.Close)
 		require.NoError(t, recreator.CreateAccount(addr, true))
 		require.NoError(t, recreator.SetNonce(addr, 1, tracing.NonceChangeNewContract))
 		require.NoError(t, recreator.SetCode(addr, code, tracing.CodeChangeContractCreation))
-		require.NoError(t, recreator.FinalizeTx(sd, NewNoopWriter()))
-		vm.FlushVersionedWrites(finalizedWrites(t, recreator, sd), true)
+		recreator.EndTransaction()
+		vm.FlushWrites(finalizedWrites(t, recreator, sd), true)
 
 		acc, ok, _ := vm.View(2, reader).GetAccount(addr)
 		require.True(t, ok, "a recreated account must project as live after the recreate tx")
@@ -113,18 +113,43 @@ func TestGetAccountVerdict_SelfDestructAndEmpty(t *testing.T) {
 			"the recreated account carries the new code hash")
 	})
 
+	// The recreating tx runs before the lower tx's removal of the touched account is flushed,
+	// and creates the account from an absent base as an EIP-7702 authority.
+	t.Run("recreate run before a lower tx's EIP-161 removal projects live", func(t *testing.T) {
+		addr := accounts.InternAddress(common.HexToAddress("0x7004c4"))
+		reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
+
+		vm := NewVersionMap(nil)
+
+		recreator := newAmsterdamIBS(reader, vm, 1)
+		t.Cleanup(recreator.Close)
+		require.NoError(t, recreator.SetNonce(addr, 1, tracing.NonceChangeAuthorization))
+		recreator.EndTransaction()
+		vm.FlushWrites(finalizedWrites(t, recreator, sd), true)
+
+		toucher := newAmsterdamIBS(reader, vm, 0)
+		t.Cleanup(toucher.Close)
+		require.NoError(t, toucher.AddBalance(addr, uint256.Int{}, tracing.BalanceChangeUnspecified))
+		toucher.EndTransaction()
+		vm.FlushWrites(finalizedWrites(t, toucher, sd), true)
+
+		acc, ok, _ := vm.View(2, reader).GetAccount(addr)
+		require.True(t, ok, "the recreated account must project as live")
+		require.Equal(t, uint64(1), acc.Nonce)
+	})
+
 	t.Run("funded account survives as live", func(t *testing.T) {
 		addr := accounts.InternAddress(common.HexToAddress("0xa11e"))
 		reader := newAccountStateReader(addr) // balance 100
 
 		vm := NewVersionMap(nil)
-		ibs := newAmsterdamIBS(reader, vm, 0)
-		t.Cleanup(ibs.Close)
+		ts := newAmsterdamIBS(reader, vm, 0)
+		t.Cleanup(ts.Close)
 
-		require.NoError(t, ibs.AddBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified))
-		require.NoError(t, ibs.FinalizeTx(sd, NewNoopWriter()))
-		writes := finalizedWrites(t, ibs, sd)
-		vm.FlushVersionedWrites(writes, true)
+		require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified))
+		ts.EndTransaction()
+		writes := finalizedWrites(t, ts, sd)
+		vm.FlushWrites(writes, true)
 
 		acc, ok, _ := vm.View(1, reader).GetAccount(addr)
 		require.True(t, ok, "a funded account must project as live")
@@ -198,7 +223,7 @@ func TestVersionMapView_GetAccountTable(t *testing.T) {
 		return func(vm *VersionMap) {
 			ws := &WriteSet{}
 			ws.SetEmptyRemoval(addr, v(0))
-			vm.FlushVersionedWrites(ws, complete)
+			vm.FlushWrites(ws, complete)
 		}
 	}
 
@@ -281,19 +306,21 @@ func TestVersionMapView_GetAccountTable(t *testing.T) {
 		{name: "EIP-161 removal at the view's txIdx is not visible", setup: func(vm *VersionMap) {
 			ws := &WriteSet{}
 			ws.SetEmptyRemoval(addr, v(2))
-			vm.FlushVersionedWrites(ws, true)
+			vm.FlushWrites(ws, true)
 		}, base: &committed, acc: committed, ok: true, baseReads: 1},
 		{
+			// SELFDESTRUCT means deleted: a lone SD cell with no preserving balance cell
+			// is a full wipe, so the account is gone — not kept at its committed balance.
 			name: "self-destruct cell only", setup: func(vm *VersionMap) { vm.WriteSelfDestruct(addr, v(0), true, true) },
-			base: &committed, acc: committed, ok: true, wasDeleted: true, baseReads: 1,
+			base: &committed, wasDeleted: true, baseReads: 1,
 		},
-		{name: "EIP-8246 destruct keeps raw floors below it", setup: func(vm *VersionMap) {
+		{name: "self-destruct wipes nonce and code hash below it", setup: func(vm *VersionMap) {
 			vm.WriteNonce(addr, v(0), 9, true)
 			vm.WriteCodeHash(addr, v(0), cellCode, true)
 			vm.WriteSelfDestruct(addr, v(1), true, true)
 			vm.WriteBalance(addr, v(1), *uint256.NewInt(3), true)
 		}, base: &committed, acc: with(committed, func(a *accounts.Account) {
-			a.Balance, a.Nonce, a.CodeHash = *uint256.NewInt(3), 9, cellCode
+			a.Balance, a.Nonce, a.CodeHash = *uint256.NewInt(3), 0, accounts.EmptyCodeHash
 		}), ok: true, wasDeleted: true, baseReads: 1},
 		{name: "BAL marker over base", setup: func(vm *VersionMap) {
 			vm.WriteAddressExists(addr, v(0), &marker)

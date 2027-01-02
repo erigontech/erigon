@@ -20,7 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sync"
+	"slices"
 
 	"github.com/holiman/uint256"
 
@@ -67,10 +67,6 @@ var (
 // Note: After the Merge the work is mostly done on the Consensus Layer, so nothing much is to be added on this side.
 type Merge struct {
 	eth1Engine rules.Engine // Original rules engine used in eth1, e.g. ethash
-
-	// Reusable buffer for collecting logs in Finalize - protected by logsBufMu
-	logsBufMu sync.Mutex
-	logsBuf   types.Logs
 }
 
 // New creates a new instance of the Merge Engine with the given embedded eth1 engine.
@@ -84,6 +80,15 @@ func New(eth1Engine rules.Engine) *Merge {
 // InnerEngine returns the embedded eth1 rules engine.
 func (s *Merge) InnerEngine() rules.Engine {
 	return s.eth1Engine
+}
+
+// ForReplay returns the engine for one request that replays or simulates blocks. Only an AuRa inner engine needs its
+// own copy, which rebuilds its epochs from history.
+func (s *Merge) ForReplay(history aura.ChainHistory) rules.Engine {
+	if auraEngine, ok := s.eth1Engine.(*aura.AuRa); ok {
+		return New(auraEngine.ForReplay(history))
+	}
+	return s
 }
 
 // Type returns the type of the underlying rules engine.
@@ -116,7 +121,7 @@ func (s *Merge) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header
 		return rules.ErrUnknownAncestor
 	}
 
-	return s.verifyHeader(chain, header, parent)
+	return VerifyHeaderWithParent(chain.Config(), header, parent)
 }
 
 // VerifyUncles implements rules.Engine, always returning an error for any
@@ -154,7 +159,7 @@ func (s *Merge) CalculateRewards(config *chain.Config, header *types.Header, unc
 	return []rules.Reward{}, nil
 }
 
-func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *state.TransactionState,
 	uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal,
 	chain rules.ChainReader, syscall rules.SystemCall, skipReceiptsEval bool, logger log.Logger,
 ) (types.FlatRequests, error) {
@@ -198,74 +203,64 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 
 	var rs types.FlatRequests
 	if config.IsPrague(header.Time) && !skipReceiptsEval {
-		reqCap := 3
-		if config.IsAmsterdam(header.Time) {
-			reqCap = 5
+		amsterdam := config.IsAmsterdam(header.Time)
+		bogota := config.IsBogota(header.Time)
+		reqCap := 3 // Deposits, withdrawals, and consolidations.
+		if amsterdam {
+			reqCap += 2 // Builder deposits and exits.
 		}
-		rs = make(types.FlatRequests, 0, reqCap) // deposit, withdrawal, consolidation, plus builder_deposit, builder_exit if Amsterdam is active
+		if bogota {
+			reqCap += 2 // Validator and builder PQ registrations.
+		}
+		rs = make(types.FlatRequests, 0, reqCap)
 
-		// Try to reuse buffer, fall back to allocation if concurrent access
-		var allLogs types.Logs
-		reuseBuffer := s.logsBufMu.TryLock()
-		if reuseBuffer {
-			allLogs = s.logsBuf[:0]
-		} else {
-			allLogs = make(types.Logs, 0, len(receipts)*4)
+		if i := slices.Index(receipts, nil); i >= 0 {
+			return nil, fmt.Errorf("nil receipt: block %d, txId %d, receipts %s", header.Number, i, receipts)
 		}
-
-		for i, rec := range receipts {
-			if rec == nil {
-				if reuseBuffer {
-					s.logsBuf = allLogs
-					s.logsBufMu.Unlock()
-				}
-				return nil, fmt.Errorf("nil receipt: block %d, txId %d, receipts %s", header.Number, i, receipts)
-			}
-			allLogs = append(allLogs, rec.Logs...)
-		}
-		depositReqs, err := misc.ParseDepositLogs(allLogs, config.DepositContract)
-		if reuseBuffer {
-			s.logsBuf = allLogs // save back (might have grown)
-			s.logsBufMu.Unlock()
-		}
+		depositReqs, err := misc.ParseDepositReceipts(receipts, config.DepositContract)
 		if err != nil {
 			return nil, fmt.Errorf("error: could not parse requests logs: %w", err)
 		}
 		if depositReqs != nil {
 			rs = append(rs, *depositReqs)
 		}
-		withdrawalReq, err := misc.DequeueWithdrawalRequests7002(syscall, state, config.GetWithdrawalRequestContract())
-		if err != nil {
+		appendRequest := func(req *types.FlatRequest, err error) error {
+			if err == nil && req != nil {
+				rs = append(rs, *req)
+			}
+			return err
+		}
+		if err := appendRequest(misc.DequeueWithdrawalRequests7002(syscall, state, config.GetWithdrawalRequestContract())); err != nil {
 			return nil, err
 		}
-		if withdrawalReq != nil {
-			rs = append(rs, *withdrawalReq)
-		}
-		consolidations, err := misc.DequeueConsolidationRequests7251(syscall, state, config.GetConsolidationRequestContract())
-		if err != nil {
+		if err := appendRequest(misc.DequeueConsolidationRequests7251(syscall, state, config.GetConsolidationRequestContract())); err != nil {
 			return nil, err
-		}
-		if consolidations != nil {
-			rs = append(rs, *consolidations)
 		}
 
-		if config.IsAmsterdam(header.Time) {
+		if amsterdam {
 			// EIP-8282
-			builderDepositReq, err := misc.DequeueBuilderDepositRequests(syscall, state, config.GetBuilderDepositContract())
-			if err != nil {
+			if err := appendRequest(misc.DequeueBuilderDepositRequests(syscall, state, config.GetBuilderDepositContract())); err != nil {
 				return nil, err
-			}
-			if builderDepositReq != nil {
-				rs = append(rs, *builderDepositReq)
 			}
 
 			// EIP-8282
-			builderExitReq, err := misc.DequeueBuilderExitRequests(syscall, state, config.GetBuilderExitContract())
-			if err != nil {
+			if err := appendRequest(misc.DequeueBuilderExitRequests(syscall, state, config.GetBuilderExitContract())); err != nil {
 				return nil, err
 			}
-			if builderExitReq != nil {
-				rs = append(rs, *builderExitReq)
+		}
+		if bogota {
+			// EIP-8483 requires the validator call (request type 0x05) before the builder call (0x06).
+			if err := appendRequest(misc.DequeuePQRegistrationRequests(
+				syscall, state,
+				config.GetValidatorPQRegistrationContract(), types.ValidatorPQRegistrationRequestType,
+			)); err != nil {
+				return nil, err
+			}
+			if err := appendRequest(misc.DequeuePQRegistrationRequests(
+				syscall, state,
+				config.GetBuilderPQRegistrationContract(), types.BuilderPQRegistrationRequestType,
+			)); err != nil {
+				return nil, err
 			}
 		}
 		if header.RequestsHash != nil {
@@ -279,7 +274,7 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 	return rs, nil
 }
 
-func (s *Merge) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.IntraBlockState,
+func (s *Merge) FinalizeAndAssemble(config *chain.Config, header *types.Header, state *state.TransactionState,
 	txs types.Transactions, uncles []*types.Header, receipts types.Receipts, withdrawals []*types.Withdrawal, chain rules.ChainReader, syscall rules.SystemCall, call rules.Call, logger log.Logger,
 ) (*types.Block, types.FlatRequests, error) {
 	if !misc.IsPoSHeader(header) {
@@ -315,9 +310,9 @@ func (s *Merge) TxDependencies(h *types.Header) [][]int {
 	return nil
 }
 
-// verifyHeader checks whether a Proof-of-Stake header conforms to the consensus rules of the
+// VerifyHeaderWithParent checks whether a Proof-of-Stake header conforms to the consensus rules of the
 // stock Ethereum rules engine with EIP-3675 modifications.
-func (s *Merge) verifyHeader(chain rules.ChainHeaderReader, header, parent *types.Header) error {
+func VerifyHeaderWithParent(config *chain.Config, header, parent *types.Header) error {
 	if uint64(len(header.Extra)) > params.MaximumExtraDataSize {
 		return fmt.Errorf("extra-data longer than %d bytes (%d)", params.MaximumExtraDataSize, len(header.Extra))
 	}
@@ -352,15 +347,15 @@ func (s *Merge) verifyHeader(chain rules.ChainHeaderReader, header, parent *type
 		return errInvalidUncleHash
 	}
 
-	if err := misc.VerifyEip1559Header(chain.Config(), parent, header); err != nil {
+	if err := misc.VerifyEip1559Header(config, parent, header); err != nil {
 		return err
 	}
-	if err := misc.VerifyParentGasLimit(chain.Config(), parent, header); err != nil {
+	if err := misc.VerifyParentGasLimit(config, parent, header); err != nil {
 		return err
 	}
 
 	// Verify existence / non-existence of withdrawalsHash
-	shanghai := chain.Config().IsShanghai(header.Time)
+	shanghai := config.IsShanghai(header.Time)
 	if shanghai && header.WithdrawalsHash == nil {
 		return errors.New("missing withdrawalsHash")
 	}
@@ -368,19 +363,15 @@ func (s *Merge) verifyHeader(chain rules.ChainHeaderReader, header, parent *type
 		return rules.ErrUnexpectedWithdrawals
 	}
 
-	if !chain.Config().IsCancun(header.Time) {
+	if !config.IsCancun(header.Time) {
 		return misc.VerifyAbsenceOfCancunHeaderFields(header)
 	}
-	if err := misc.VerifyPresenceOfCancunHeaderFields(header); err != nil {
+	if err := misc.VerifyCancunHeaderFields(config, parent, header); err != nil {
 		return err
-	}
-	expectedExcessBlobGas := misc.CalcExcessBlobGas(chain.Config(), parent, header.Time)
-	if *header.ExcessBlobGas != expectedExcessBlobGas {
-		return fmt.Errorf("invalid excessBlobGas: have %d, want %d", *header.ExcessBlobGas, expectedExcessBlobGas)
 	}
 
 	// Verify existence / non-existence of requestsHash
-	prague := chain.Config().IsPrague(header.Time)
+	prague := config.IsPrague(header.Time)
 	if prague && header.RequestsHash == nil {
 		return errors.New("missing requestsHash")
 	}
@@ -389,12 +380,12 @@ func (s *Merge) verifyHeader(chain rules.ChainHeaderReader, header, parent *type
 	}
 
 	// Verify existence / non-existence of slotNumber & blockAccessListHash
-	amsterdam := chain.Config().IsAmsterdam(header.Time)
+	amsterdam := config.IsAmsterdam(header.Time)
 	if amsterdam {
 		if header.SlotNumber == nil {
 			return rules.ErrMissingSlotNumber
 		}
-		if chain.Config().IsEIPEnabled(7928, header.Time) {
+		if config.IsEIPEnabled(7928, header.Time) {
 			if header.BlockAccessListHash == nil {
 				return rules.ErrMissingBlockAccessListHash
 			}
@@ -436,7 +427,7 @@ func (s *Merge) IsServiceTransaction(sender accounts.Address, syscall rules.Syst
 }
 
 func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
-	state *state.IntraBlockState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+	state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
 ) error {
 	if !misc.IsPoSHeader(header) {
 		return s.eth1Engine.Initialize(config, chain, header, state, syscall, logger, tracer)
@@ -465,13 +456,13 @@ func (s *Merge) Initialize(config *chain.Config, chain rules.ChainHeaderReader, 
 		execCtx := evmtypes.BlockContext{BlockNumber: header.Number.Uint64(), Time: header.Time}
 		// GasPrice is intentionally zero — system calls have no gas price.
 		vmContext = &tracing.VMContext{
-			Coinbase:        accounts.InternAddress(header.Coinbase),
-			BlockNumber:     header.Number.Uint64(),
-			Time:            header.Time,
-			Random:          &random,
-			ChainConfig:     config,
-			IntraBlockState: state,
-			Rules:           execCtx.Rules(config),
+			Coinbase:         accounts.InternAddress(header.Coinbase),
+			BlockNumber:      header.Number.Uint64(),
+			Time:             header.Time,
+			Random:           &random,
+			ChainConfig:      config,
+			TransactionState: state,
+			Rules:            execCtx.Rules(config),
 		}
 	}
 	if config.IsCancun(header.Time) && header.ParentBeaconBlockRoot != nil {

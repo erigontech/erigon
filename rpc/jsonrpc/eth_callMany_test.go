@@ -180,6 +180,102 @@ func TestCapEVMTimeout(t *testing.T) {
 	}
 }
 
+func TestCallManyAppliesTheReturnDataLimit(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api, _ := newCallManyApisForTest(m)
+	api.ReturnDataLimit = 16
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	returns32 := common.HexToAddress("0x00000000000000000000000000000000000000ab")
+	code := hexutil.Bytes(hexutil.MustDecode("0x60206000f3"))
+	overrides := ethapi.StateOverrides{accounts.InternAddress(returns32): {Code: &code}}
+
+	_, err := api.CallMany(context.Background(), []Bundle{{Transactions: []ethapi.CallArgs{{To: &returns32}}}}, stateCtx, &overrides, nil)
+	require.ErrorContains(t, err, "--rpc.returndata.limit")
+}
+
+func TestCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api, _ := newCallManyApisForTest(m)
+	api.GasCap = 100_000
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	burner, cheap := common.HexToAddress("0x00000000000000000000000000000000000000ac"), common.HexToAddress("0x00000000000000000000000000000000000000ad")
+	code := hexutil.Bytes(hexutil.MustDecode("0x5b600056"))
+	overrides := ethapi.StateOverrides{accounts.InternAddress(burner): {Code: &code}}
+
+	aboveBudget := hexutil.Uint64(api.GasCap)
+	for name, gas := range map[string]*hexutil.Uint64{"default gas": nil, "gas above the remaining budget": &aboveBudget} {
+		t.Run(name, func(t *testing.T) {
+			_, err := api.CallMany(context.Background(), []Bundle{{Transactions: []ethapi.CallArgs{{To: &cheap}, {To: &burner, Gas: gas}, {To: &burner, Gas: gas}}}}, stateCtx, &overrides, nil)
+			require.ErrorContains(t, err, "--rpc.gascap")
+		})
+	}
+}
+
+// A transaction capped to a budget left below its intrinsic gas finds the budget used up, as in
+// debug_traceCallMany.
+func TestCallManyBudgetBelowIntrinsicGas(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api, _ := newCallManyApisForTest(m)
+	api.GasCap = 110_000 // 10,000 left for the second transaction
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	burner := common.HexToAddress("0x00000000000000000000000000000000000000ac")
+	code := hexutil.Bytes(hexutil.MustDecode("0x5b600056"))
+	overrides := ethapi.StateOverrides{accounts.InternAddress(burner): {Code: &code}}
+	gas := hexutil.Uint64(100_000)
+	burn := ethapi.CallArgs{To: &burner, Gas: &gas}
+
+	_, err := api.CallMany(context.Background(), []Bundle{{Transactions: []ethapi.CallArgs{burn, burn}}}, stateCtx, &overrides, nil)
+	require.ErrorContains(t, err, "--rpc.gascap")
+	requireErrorCode(t, err, rpc.ErrCodeClientLimitExceeded)
+}
+
+func TestCallManyWithoutAGasCapRunsTheCalls(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api, _ := newCallManyApisForTest(m)
+	api.GasCap = 0
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	to := common.HexToAddress("0x00000000000000000000000000000000000000ae")
+
+	results, err := api.CallMany(context.Background(), []Bundle{{Transactions: []ethapi.CallArgs{{To: &to}}}}, stateCtx, nil, nil)
+	require.NoError(t, err)
+	require.NotContains(t, results[0][0], "error")
+}
+
+// All transactions of a debug_traceCallMany request share one --rpc.gascap budget, as in eth_callMany.
+func TestDebugTraceCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	_, debugApi := newCallManyApisForTest(m)
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	burner := common.HexToAddress("0x00000000000000000000000000000000000000ac")
+	code := hexutil.Bytes(hexutil.MustDecode("0x5b600056"))
+	config := &tracersConfig.TraceConfig{StateOverrides: &ethapi.StateOverrides{accounts.InternAddress(burner): {Code: &code}}}
+	gas := hexutil.Uint64(100_000)
+	burn := ethapi.CallArgs{To: &burner, Gas: &gas}
+	bundles := []Bundle{{Transactions: []ethapi.CallArgs{burn, burn}}, {Transactions: []ethapi.CallArgs{burn}}}
+
+	t.Run("budget used up", func(t *testing.T) {
+		// The second transaction gets the 50,000 left, so the third, in the next bundle, finds the budget used up.
+		debugApi.GasCap = 150_000
+		err := debugApi.TraceCallMany(t.Context(), bundles, stateCtx, config, jsonstream.New(io.Discard))
+		require.ErrorContains(t, err, "--rpc.gascap")
+		requireErrorCode(t, err, rpc.ErrCodeClientLimitExceeded)
+	})
+	t.Run("budget below intrinsic gas", func(t *testing.T) {
+		debugApi.GasCap = 110_000 // 10,000 left for the second transaction
+		err := debugApi.TraceCallMany(t.Context(), []Bundle{{Transactions: []ethapi.CallArgs{burn, burn}}}, stateCtx, config, jsonstream.New(io.Discard))
+		requireErrorCode(t, err, rpc.ErrCodeClientLimitExceeded)
+	})
+	t.Run("no gas cap", func(t *testing.T) {
+		debugApi.GasCap = 0
+		require.NoError(t, debugApi.TraceCallMany(t.Context(), bundles, stateCtx, config, jsonstream.New(io.Discard)))
+	})
+}
+
 func TestCallManyEmptyBundles(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api, debugApi := newCallManyApisForTest(m)
@@ -348,6 +444,46 @@ func TestCallMany(t *testing.T) {
 	if addr1Balance != 100 || addr2Balance != 0 {
 		t.Errorf("eth_callMany: %s", "balanceUnmatch")
 	}
+}
+
+// A state override applies after the replayed transactions, so a replayed tx neither
+// sees it nor hides it with its own write.
+func TestCallManyStateOverrideAppliesAfterReplay(t *testing.T) {
+	key, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	key1, _ := crypto.HexToECDSA("49a7b37aa6f6645917e7b807e9d1c00d4fa71f18343b0d4122a4d2df64dd6fee")
+	address := crypto.PubkeyToAddress(key.PublicKey)
+	address1 := crypto.PubkeyToAddress(key1.PublicKey)
+	backend := backends.NewSimulatedBackend(t, types.GenesisAlloc{
+		address:  {Balance: big.NewInt(9000000000000000000)},
+		address1: {Balance: big.NewInt(200000000000000000)},
+	}, 10000000)
+	defer backend.Close()
+	chainID := uint256.NewInt(1337)
+	opts, _ := bind.NewKeyedTransactorWithChainID(key, chainID)
+	opts1, _ := bind.NewKeyedTransactorWithChainID(key1, chainID)
+	_, _, token, err := contracts.DeployToken(opts, backend, address1)
+	require.NoError(t, err)
+	_, err = token.Mint(opts1, address, big.NewInt(1)) // tx 1 of block 1: address1 pays its gas
+	require.NoError(t, err)
+	backend.Commit()
+	api := newEthApiForTest(NewBaseApi(nil, kvcache.New(kvcache.DefaultCoherentConfig), backend.BlockReader(), backend.Engine(), &rpccfg.BaseApiConfig{Dirs: datadir.New(t.TempDir())}), backend.DB(), nil, nil)
+
+	// PUSH20 address1 BALANCE PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
+	code := hexutil.Bytes(append(append([]byte{0x73}, address1[:]...), 0x31, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3))
+	probe := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	want := uint256.NewInt(12345)
+	balance := (*hexutil.U256)(want)
+	overrides := ethapi.StateOverrides{
+		accounts.InternAddress(probe):    {Code: &code},
+		accounts.InternAddress(address1): {Balance: &balance},
+	}
+	txIndex := 2 // replay the deployment and the mint, then run the bundle
+	timeout := int64(50000)
+	res, err := api.CallMany(context.Background(), []Bundle{{Transactions: []ethapi.CallArgs{{From: &address, To: &probe}}}},
+		StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(1), TransactionIndex: &txIndex}, &overrides, &timeout)
+	require.NoError(t, err)
+	require.NotContains(t, res[0][0], "error")
+	require.Equal(t, hex.EncodeToString(want.PaddedBytes(32)), res[0][0]["value"])
 }
 
 // countingWriter counts the transport writes a stream makes, and can fail one.
@@ -520,4 +656,78 @@ func TestCallManyBundleCrossingForkUsesItsPrecompiles(t *testing.T) {
 			require.Equal(t, pointAtInfinity, hex.EncodeToString(traces[0][0].Output))
 		})
 	}
+}
+
+// eth_callMany and debug_traceCallMany price each call as eth_call does: a call without fee fields skips the fee checks
+// and sees no base fee, and a call naming blob hashes without a blob fee sees no blob base fee, without changing the
+// fees the next call of the bundle sees.
+func TestCallManyPricesCallsAsEthCall(t *testing.T) {
+	m, bankAddr, contractAddr, _ := chainWithDeployedContractAndConfig(t, chain.TestChainOsakaConfig)
+	api, debugApi := newCallManyApisForTest(m)
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)}
+	unfunded := common.HexToAddress("0x0000000000000000000000000000000000077777")
+	oneWei, priced := (*hexutil.U256)(uint256.NewInt(1)), (*hexutil.U256)(uint256.NewInt(1e12))
+	callTracer := "callTracer"
+	unpricedBlobCall := ethapi.CallArgs{From: &unfunded, To: &contractAddr, BlobVersionedHashes: []common.Hash{{1}}}
+	for _, op := range []vm.OpCode{vm.BASEFEE, vm.BLOBBASEFEE} {
+		code := hexutil.Bytes(runtimeReturningOpcode(byte(op)))
+		overrides := ethapi.StateOverrides{accounts.InternAddress(contractAddr): {Code: &code}}
+		for name, args := range map[string]ethapi.CallArgs{
+			"no fee fields, unfunded sender": {From: &unfunded, To: &contractAddr},
+			"priced":                         {From: &bankAddr, To: &contractAddr, MaxFeePerGas: priced},
+			"priced below the base fee":      {From: &bankAddr, To: &contractAddr, MaxFeePerGas: oneWei},
+			"blob hashes without a blob fee": unpricedBlobCall,
+		} {
+			t.Run(fmt.Sprintf("%s/%s", op, name), func(t *testing.T) {
+				want, wantErr := ethCall(api, m.Ctx, args, nil, &overrides, nil)
+				bundles := []Bundle{{Transactions: []ethapi.CallArgs{unpricedBlobCall, args}}}
+				results, err := api.CallMany(m.Ctx, bundles, stateCtx, &overrides, nil)
+				traceCallMany := func(stream *jsonstream.Stream) error {
+					return debugApi.TraceCallMany(m.Ctx, bundles, stateCtx, &tracersConfig.TraceConfig{Tracer: &callTracer, StateOverrides: &overrides}, stream)
+				}
+				if wantErr != nil {
+					require.ErrorContains(t, err, wantErr.Error())
+					require.ErrorContains(t, traceCallMany(jsonstream.New(io.Discard)), wantErr.Error())
+					return
+				}
+				require.NoError(t, err)
+				value, ok := results[0][1]["value"].(string)
+				require.True(t, ok, "%v", results[0][1])
+				require.Equal(t, want.String(), "0x"+value)
+				var traces [][]struct{ Output hexutil.Bytes }
+				readGasTrace(t, &traces, traceCallMany)
+				require.Equal(t, want, traces[0][1].Output)
+			})
+		}
+	}
+}
+
+func TestCallManyRejectsBlockNumberOverrideAbove64Bits(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api, debugApi := newCallManyApisForTest(m)
+	ctx := context.Background()
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	to := common.HexToAddress("0x00000000000000000000000000000000000000af")
+	above := new(uint256.Int).Lsh(uint256.NewInt(1), 64)
+	above.AddUint64(above, 5)
+	override := ethapi.BlockOverrides{Number: (*hexutil.U256)(above)}
+	calls := []ethapi.CallArgs{{To: &to}}
+	withOverride := []Bundle{{Transactions: calls, BlockOverride: override}}
+	var invalid *rpc.InvalidParamsError
+
+	_, err := api.CallMany(ctx, withOverride, stateCtx, nil, nil)
+	require.ErrorAs(t, err, &invalid, "eth_callMany bundle override")
+
+	err = debugApi.TraceCallMany(ctx, withOverride, stateCtx, nil, jsonstream.New(io.Discard))
+	require.ErrorAs(t, err, &invalid, "debug_traceCallMany bundle override")
+
+	err = debugApi.TraceCallMany(ctx, []Bundle{{Transactions: calls}}, stateCtx, &tracersConfig.TraceConfig{BlockOverrides: &override}, jsonstream.New(io.Discard))
+	require.ErrorAs(t, err, &invalid, "debug_traceCallMany global override")
+
+	callTracer := "callTracer"
+	w := &countingWriter{}
+	err = debugApi.TraceCallMany(ctx, []Bundle{{Transactions: calls}, withOverride[0]}, stateCtx, &tracersConfig.TraceConfig{Tracer: &callTracer}, jsonstream.New(w))
+	require.ErrorAs(t, err, &invalid, "debug_traceCallMany later bundle override")
+	require.Zero(t, w.writes, "debug_traceCallMany later bundle override")
 }

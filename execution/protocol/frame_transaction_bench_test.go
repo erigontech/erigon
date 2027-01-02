@@ -35,27 +35,27 @@ func BenchmarkFrameTransactionLogs(b *testing.B) {
 	for _, frames := range []int{1, 16, 63} {
 		b.Run(fmt.Sprint(frames), func(b *testing.B) {
 			evm, tx := frameTestEnv(b)
-			ibs := evm.IntraBlockState()
+			ts := evm.TransactionState()
 			target := common.HexToAddress("0x2000")
-			require.NoError(b, ibs.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(b, ts.SetCode(accounts.InternAddress(tx.SenderAddress), program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 			code := program.New()
 			for range 16 {
 				code.Push(1024).Push0().Op(vm.LOG0)
 			}
-			require.NoError(b, ibs.SetCode(accounts.InternAddress(target), code.Bytes(), tracing.CodeChangeUnspecified))
+			require.NoError(b, ts.SetCode(accounts.InternAddress(target), code.Bytes(), tracing.CodeChangeUnspecified))
 			tx.Frames = []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}}
 			for range frames {
 				tx.Frames = append(tx.Frames, types.Frame{Mode: types.FrameSender, Target: &target, Limits: mdgas.MdGas{Execution: 150_000}})
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				snapshot := ibs.PushSnapshot()
+				snapshot := ts.PushSnapshot()
 				result, err := applyFrameTest(b, evm, tx)
 				require.NoError(b, err)
 				require.NoError(b, result.Err)
 				require.Len(b, result.FrameReceipts[len(tx.Frames)-1].Logs, 16)
-				ibs.RevertToSnapshot(snapshot, nil)
-				ibs.PopSnapshot(snapshot)
+				ts.RevertToSnapshot(snapshot, nil)
+				ts.PopSnapshot(snapshot)
 			}
 		})
 	}

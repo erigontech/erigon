@@ -26,7 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
@@ -68,7 +68,7 @@ func NewDecryptionKeysProcessor(
 		decryptedTxnsPool: decryptedTxnsPool,
 		blockListener:     blockListener,
 		slotCalculator:    slotCalculator,
-		txnParseCtx:       txpool.NewTxnParseContext(*config.ChainId).ChainIDRequired(),
+		txnParseCtx:       txpool.NewTxnParseContext(*config.ChainId).ChainIDRequired().WithSenderCache(types.NodeSenderCache()),
 		queue:             make(chan *proto.DecryptionKeys),
 		processed:         mapset.NewSet[ProcessedMark](),
 	}
@@ -287,7 +287,7 @@ func (dkp *DecryptionKeysProcessor) threadSafeParseTxn(rlp []byte) (*txpool.TxnS
 
 func (dkp *DecryptionKeysProcessor) cleanupLoop(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
-	blockEventC := make(chan BlockEvent)
+	blockEventC := make(chan BlockEvent, 1)
 	unregister := dkp.blockListener.RegisterObserver(func(event BlockEvent) {
 		select {
 		case <-ctx.Done():
@@ -312,6 +312,9 @@ func (dkp *DecryptionKeysProcessor) cleanupLoop(ctx context.Context) error {
 
 func (dkp *DecryptionKeysProcessor) processBlockEventCleanup(blockEvent BlockEvent) error {
 	slot, err := dkp.slotCalculator.CalcSlot(blockEvent.LatestBlockTime)
+	if errors.Is(err, ErrTimestampBeforeGenesis) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

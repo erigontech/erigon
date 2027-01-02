@@ -56,9 +56,9 @@ func TestVersionedWritesMatchStateObjects(t *testing.T) {
 	_, tx, domains := NewTestRwTx(t)
 	mvhm := NewVersionMap(nil)
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
-	ibs := NewWithVersionMap(reader, mvhm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ts := NewWithVersionMap(reader, mvhm)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
 
 	addr1 := accounts.InternAddress(common.HexToAddress("0x1111"))
 	addr2 := accounts.InternAddress(common.HexToAddress("0x2222"))
@@ -67,56 +67,56 @@ func TestVersionedWritesMatchStateObjects(t *testing.T) {
 	code1 := []byte{0xde, 0xad, 0xbe, 0xef}
 
 	// addr1: balance + nonce + code + two storage slots
-	err := ibs.SetBalance(addr1, *uint256.NewInt(100), tracing.BalanceChangeUnspecified)
+	err := ts.SetBalance(addr1, *uint256.NewInt(100), tracing.BalanceChangeUnspecified)
 	require.NoError(t, err)
-	err = ibs.SetNonce(addr1, 7, tracing.NonceChangeUnspecified)
+	err = ts.SetNonce(addr1, 7, tracing.NonceChangeUnspecified)
 	require.NoError(t, err)
-	err = ibs.SetCode(addr1, code1, tracing.CodeChangeUnspecified)
+	err = ts.SetCode(addr1, code1, tracing.CodeChangeUnspecified)
 	require.NoError(t, err)
-	err = ibs.SetState(addr1, key1, *uint256.NewInt(42))
+	err = ts.SetState(addr1, key1, *uint256.NewInt(42))
 	require.NoError(t, err)
-	err = ibs.SetState(addr1, key2, *uint256.NewInt(99))
+	err = ts.SetState(addr1, key2, *uint256.NewInt(99))
 	require.NoError(t, err)
 
 	// addr2: CreateAccount + balance only
-	err = ibs.CreateAccount(addr2, true)
+	err = ts.CreateAccount(addr2, true)
 	require.NoError(t, err)
-	err = ibs.SetBalance(addr2, *uint256.NewInt(200), tracing.BalanceChangeUnspecified)
+	err = ts.SetBalance(addr2, *uint256.NewInt(200), tracing.BalanceChangeUnspecified)
 	require.NoError(t, err)
 
 	// Capture VersionedWrites BEFORE FinalizeTx (journal.dirties still intact).
-	writes := ibs.VersionedWrites()
+	writes := ts.Writes()
 
 	// — addr1 checks —
 	idx1 := addrWriteIndex(writes, addr1)
 
 	wbal1, ok := idx1[AccountKey{Path: BalancePath, Key: accounts.NilKey}]
 	require.True(t, ok, "addr1: BalancePath write missing from VersionedWrites")
-	bal1, err := ibs.GetBalance(addr1)
+	bal1, err := ts.GetBalance(addr1)
 	require.NoError(t, err)
 	require.Equal(t, bal1, wbal1.(uint256.Int), "addr1: balance mismatch between stateObject and VersionedWrites")
 
 	wnonce1, ok := idx1[AccountKey{Path: NoncePath, Key: accounts.NilKey}]
 	require.True(t, ok, "addr1: NoncePath write missing from VersionedWrites")
-	nonce1, err := ibs.GetNonce(addr1)
+	nonce1, err := ts.GetNonce(addr1)
 	require.NoError(t, err)
 	require.Equal(t, nonce1, wnonce1.(uint64), "addr1: nonce mismatch between stateObject and VersionedWrites")
 
 	wcode1, ok := idx1[AccountKey{Path: CodePath, Key: accounts.NilKey}]
 	require.True(t, ok, "addr1: CodePath write missing from VersionedWrites")
-	gotCode1, err := ibs.GetCode(addr1)
+	gotCode1, err := ts.GetCode(addr1)
 	require.NoError(t, err)
 	require.Equal(t, gotCode1, wcode1.(accounts.Code).Bytes, "addr1: code mismatch between stateObject and VersionedWrites")
 
 	wstor1, ok := idx1[AccountKey{Path: StoragePath, Key: key1}]
 	require.True(t, ok, "addr1: StoragePath[key1] write missing from VersionedWrites")
-	stor1, err := ibs.GetState(addr1, key1)
+	stor1, err := ts.GetState(addr1, key1)
 	require.NoError(t, err)
 	require.Equal(t, stor1, wstor1.(uint256.Int), "addr1: storage[key1] mismatch between stateObject and VersionedWrites")
 
 	wstor2, ok := idx1[AccountKey{Path: StoragePath, Key: key2}]
 	require.True(t, ok, "addr1: StoragePath[key2] write missing from VersionedWrites")
-	stor2, err := ibs.GetState(addr1, key2)
+	stor2, err := ts.GetState(addr1, key2)
 	require.NoError(t, err)
 	require.Equal(t, stor2, wstor2.(uint256.Int), "addr1: storage[key2] mismatch between stateObject and VersionedWrites")
 
@@ -125,7 +125,7 @@ func TestVersionedWritesMatchStateObjects(t *testing.T) {
 
 	wbal2, ok := idx2[AccountKey{Path: BalancePath, Key: accounts.NilKey}]
 	require.True(t, ok, "addr2: BalancePath write missing from VersionedWrites")
-	bal2, err := ibs.GetBalance(addr2)
+	bal2, err := ts.GetBalance(addr2)
 	require.NoError(t, err)
 	require.Equal(t, bal2, wbal2.(uint256.Int), "addr2: balance mismatch between stateObject and VersionedWrites")
 }
@@ -147,47 +147,47 @@ func TestSnapshotRandomWithVersionMap(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xAAAA"))
 	key := accounts.InternKey(common.HexToHash("0x0001"))
 
-	ibs := NewWithVersionMap(reader, mvhm)
-	defer ibs.Close()
-	ibs.SetTxContext(1, 0)
+	ts := NewWithVersionMap(reader, mvhm)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
 
 	// Pre-snapshot state
-	err := ibs.SetBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified)
+	err := ts.SetBalance(addr, *uint256.NewInt(50), tracing.BalanceChangeUnspecified)
 	require.NoError(t, err)
-	err = ibs.SetNonce(addr, 3, tracing.NonceChangeUnspecified)
+	err = ts.SetNonce(addr, 3, tracing.NonceChangeUnspecified)
 	require.NoError(t, err)
-	err = ibs.SetState(addr, key, *uint256.NewInt(11))
+	err = ts.SetState(addr, key, *uint256.NewInt(11))
 	require.NoError(t, err)
 
-	snap := ibs.PushSnapshot()
+	snap := ts.PushSnapshot()
 
 	// Post-snapshot modifications
-	err = ibs.SetBalance(addr, *uint256.NewInt(999), tracing.BalanceChangeUnspecified)
+	err = ts.SetBalance(addr, *uint256.NewInt(999), tracing.BalanceChangeUnspecified)
 	require.NoError(t, err)
-	err = ibs.SetNonce(addr, 42, tracing.NonceChangeUnspecified)
+	err = ts.SetNonce(addr, 42, tracing.NonceChangeUnspecified)
 	require.NoError(t, err)
-	err = ibs.SetState(addr, key, *uint256.NewInt(77))
+	err = ts.SetState(addr, key, *uint256.NewInt(77))
 	require.NoError(t, err)
 
 	// Revert to snapshot
-	ibs.RevertToSnapshot(snap, nil)
-	ibs.PopSnapshot(snap)
+	ts.RevertToSnapshot(snap, nil)
+	ts.PopSnapshot(snap)
 
 	// stateObject accessors must reflect pre-snapshot values
-	bal, err := ibs.GetBalance(addr)
+	bal, err := ts.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint256.NewInt(50), &bal, "balance should be reverted to pre-snapshot value")
 
-	nonce, err := ibs.GetNonce(addr)
+	nonce, err := ts.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(3), nonce, "nonce should be reverted to pre-snapshot value")
 
-	stor, err := ibs.GetState(addr, key)
+	stor, err := ts.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, uint256.NewInt(11), &stor, "storage should be reverted to pre-snapshot value")
 
 	// VersionedWrites must reflect the same reverted values.
-	writes := ibs.VersionedWrites()
+	writes := ts.Writes()
 	idx := addrWriteIndex(writes, addr)
 
 	wbal, ok := idx[AccountKey{Path: BalancePath, Key: accounts.NilKey}]
@@ -229,19 +229,19 @@ func TestCommittedStateWithVersionMap(t *testing.T) {
 	// — tx0 (txIndex 0) — writes val1, flushes to versionMap —
 	ibs0 := NewWithVersionMap(reader, mvhm)
 	defer ibs0.Close()
-	ibs0.SetTxContext(1, 0)
+	ibs0.WithTxContext(1, 0)
 
 	err := ibs0.SetState(addr, key, val1)
 	require.NoError(t, err)
 
 	// Capture and flush before FinalizeTx (journal.dirties still populated).
-	writes0 := ibs0.VersionedWrites()
-	mvhm.FlushVersionedWrites(writes0, true)
+	writes0 := ibs0.Writes()
+	mvhm.FlushWrites(writes0, true)
 
 	// — tx1 (txIndex 1) — reads committed state before modifying —
 	ibs1 := NewWithVersionMap(reader, mvhm)
 	defer ibs1.Close()
-	ibs1.SetTxContext(1, 1)
+	ibs1.WithTxContext(1, 1)
 
 	// Before tx1 writes anything, committed state must be val1.
 	committed, err := ibs1.GetCommittedState(addr, key)
@@ -281,20 +281,20 @@ func TestCrossBlockStateReadConsistency(t *testing.T) {
 
 	// — Block N: write state then commit to domains via Writer —
 	{
-		ibsN := New(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-		defer ibsN.Close()
-		ibsN.SetTxContext(1, 0)
+		tsN := New(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
+		defer tsN.Close()
+		tsN.WithTxContext(1, 0)
 
-		err := ibsN.SetBalance(addr, *wantBalance, tracing.BalanceChangeUnspecified)
+		err := tsN.SetBalance(addr, *wantBalance, tracing.BalanceChangeUnspecified)
 		require.NoError(t, err)
-		err = ibsN.SetNonce(addr, wantNonce, tracing.NonceChangeUnspecified)
+		err = tsN.SetNonce(addr, wantNonce, tracing.NonceChangeUnspecified)
 		require.NoError(t, err)
-		err = ibsN.SetState(addr, key, wantStorage)
+		err = tsN.SetState(addr, key, wantStorage)
 		require.NoError(t, err)
 
-		w := NewWriter(domains.AsPutDel(tx), nil, 2)
-		err = ibsN.FinalizeTx(&chain.Rules{}, w)
+		writes, err := tsN.FinalizedWrites(&chain.Rules{})
 		require.NoError(t, err)
+		require.NoError(t, ApplyWrites(writes, domains, tx, 1, 2, false))
 	}
 
 	// — Block N+1: fresh IBS reads state that block N wrote to domains —
@@ -312,65 +312,4 @@ func TestCrossBlockStateReadConsistency(t *testing.T) {
 	gotStorage, err := ibsN1.GetState(addr, key)
 	require.NoError(t, err)
 	require.Equal(t, wantStorage, gotStorage, "block N+1 must read block N's committed storage")
-}
-
-// TestDomainApplyFromVersionedWrites verifies that applying VersionedWrites
-// through the existing round-trip path (ApplyVersionedWrites → IBS →
-// FinalizeTx → Writer) produces the correct domain state.
-//
-// This is the baseline that Phase 2's StateUpdatesFromVersionedWrites must
-// reproduce without the IBS round-trip.
-func TestDomainApplyFromVersionedWrites(t *testing.T) {
-	t.Parallel()
-
-	_, tx, domains := NewTestRwTx(t)
-	mvhm := NewVersionMap(nil)
-	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
-
-	addr := accounts.InternAddress(common.HexToAddress("0xEEEE"))
-	key := accounts.InternKey(common.HexToHash("0x0001"))
-	wantBalance := *uint256.NewInt(321)
-	wantNonce := uint64(9)
-	wantStorage := *uint256.NewInt(456)
-
-	// — Step 1: produce VersionedWrites via a tx —
-	ibsTx := NewWithVersionMap(reader, mvhm)
-	defer ibsTx.Close()
-	ibsTx.SetTxContext(1, 0)
-
-	err := ibsTx.SetBalance(addr, wantBalance, tracing.BalanceChangeUnspecified)
-	require.NoError(t, err)
-	err = ibsTx.SetNonce(addr, wantNonce, tracing.NonceChangeUnspecified)
-	require.NoError(t, err)
-	err = ibsTx.SetState(addr, key, wantStorage)
-	require.NoError(t, err)
-
-	writes := ibsTx.VersionedWrites()
-	require.NotEmpty(t, writes, "VersionedWrites must not be empty")
-
-	// — Step 2: apply VersionedWrites through existing round-trip path —
-	ibsApply := New(reader)
-	defer ibsApply.Close()
-	err = ibsApply.ApplyVersionedWrites(writes)
-	require.NoError(t, err)
-
-	w := NewWriter(domains.AsPutDel(tx), nil, 3)
-	err = ibsApply.FinalizeTx(&chain.Rules{}, w)
-	require.NoError(t, err)
-
-	// — Step 3: read back from domains, assert correct state —
-	ibsRead := New(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
-	defer ibsRead.Close()
-
-	gotBal, err := ibsRead.GetBalance(addr)
-	require.NoError(t, err)
-	require.Equal(t, wantBalance, gotBal, "domain must contain balance from VersionedWrites")
-
-	gotNonce, err := ibsRead.GetNonce(addr)
-	require.NoError(t, err)
-	require.Equal(t, wantNonce, gotNonce, "domain must contain nonce from VersionedWrites")
-
-	gotStorage, err := ibsRead.GetState(addr, key)
-	require.NoError(t, err)
-	require.Equal(t, wantStorage, gotStorage, "domain must contain storage from VersionedWrites")
 }

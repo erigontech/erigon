@@ -18,17 +18,21 @@ package tests
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
 	"errors"
 	"fmt"
 	"io/fs"
 	"strconv"
+	"sync"
 	"testing"
 
+	"github.com/golang/snappy"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/spectest/spectest"
@@ -134,6 +138,8 @@ type MockBlockReader struct {
 	U                map[uint64]*cltypes.SignedBeaconBlock
 	CachedBodies     []uint64
 	CachedBodyHashes []common.Hash
+	FrozenFrom       uint64
+	FrozenTo         uint64
 }
 
 func NewMockBlockReader() *MockBlockReader {
@@ -144,8 +150,20 @@ func (m *MockBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot ui
 	return m.U[slot], nil
 }
 
+func (m *MockBlockReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, bool, error) {
+	return m.U[slot], slot >= m.FrozenFrom && slot < m.FrozenTo, nil
+}
+
 func (m *MockBlockReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
 	return m.U[slot], nil
+}
+
+func (m *MockBlockReader) ReadBlindedBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBlindedBeaconBlock, error) {
+	block := m.U[slot]
+	if block == nil {
+		return nil, nil
+	}
+	return block.Blinded()
 }
 
 func (m *MockBlockReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, blockRoot common.Hash) (*cltypes.SignedBeaconBlock, error) {
@@ -169,6 +187,14 @@ func (m *MockBlockReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, blockR
 		return nil, err
 	}
 	if block == nil {
+		return nil, nil
+	}
+	return block.SignedBeaconBlockHeader(), nil
+}
+
+func (m *MockBlockReader) ReadFrozenHeaderBySlot(slot uint64) (*cltypes.SignedBeaconBlockHeader, error) {
+	block := m.U[slot]
+	if block == nil || slot < m.FrozenFrom || slot >= m.FrozenTo {
 		return nil, nil
 	}
 	return block.SignedBeaconBlockHeader(), nil
@@ -199,6 +225,54 @@ func LoadChain(blocks []*cltypes.SignedBeaconBlock, db kv.RwDB, t *testing.T) *M
 	return m
 }
 
+func PadReplayRows(tx kv.RwTx, blocks []*cltypes.SignedBeaconBlock, slots, slotsPerEpoch uint64, genesisStateRoot common.Hash) error {
+	head := blocks[len(blocks)-1].Block
+	headRoot, err := head.HashSSZ()
+	if err != nil {
+		return err
+	}
+	for slot := range slots {
+		pads := map[string]common.Hash{kv.BlockRoot: blocks[0].Block.ParentRoot, kv.StateRoot: genesisStateRoot}
+		if slot >= head.Slot {
+			pads[kv.BlockRoot], pads[kv.StateRoot] = headRoot, head.StateRoot
+		}
+		if slot%slotsPerEpoch == 0 {
+			pads[kv.RandaoMixes] = common.Hash{0xba, 0xdd, byte(slot), byte(slot >> 8)}
+		}
+		key := base_encoding.Encode64ToBytes4(slot)
+		for table, pad := range pads {
+			v, getErr := tx.GetOne(table, key)
+			if getErr != nil {
+				return getErr
+			}
+			if len(v) != 0 {
+				continue
+			}
+			if putErr := tx.Put(table, key, pad[:]); putErr != nil {
+				return putErr
+			}
+		}
+	}
+	return nil
+}
+
+var stateFixtureBytes sync.Map
+
+func decodeStateFixture(src []byte, version clparams.StateVersion) *state.CachingBeaconState {
+	cached, _ := stateFixtureBytes.LoadOrStore(sha256.Sum256(src), sync.OnceValues(func() ([]byte, error) {
+		return snappy.Decode(nil, src)
+	}))
+	decoded, err := cached.(func() ([]byte, error))()
+	if err != nil {
+		panic(err)
+	}
+	result := state.New(&clparams.MainnetBeaconConfig)
+	if err := result.DecodeSSZ(decoded, int(version)); err != nil {
+		panic(err)
+	}
+	return result
+}
+
 func GetElectraRandom() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState, *state.CachingBeaconState) {
 	block1 := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.ElectraVersion)
 	block2 := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.ElectraVersion)
@@ -211,14 +285,8 @@ func GetElectraRandom() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState
 		panic(err)
 	}
 
-	preState := state.New(&clparams.MainnetBeaconConfig)
-	if err := utils.DecodeSSZSnappy(preState, electra_pre_state_ssz_snappy, int(clparams.ElectraVersion)); err != nil {
-		panic(err)
-	}
-	postState := state.New(&clparams.MainnetBeaconConfig)
-	if err := utils.DecodeSSZSnappy(postState, electra_post_state_ssz_snappy, int(clparams.ElectraVersion)); err != nil {
-		panic(err)
-	}
+	preState := decodeStateFixture(electra_pre_state_ssz_snappy, clparams.ElectraVersion)
+	postState := decodeStateFixture(electra_post_state_ssz_snappy, clparams.ElectraVersion)
 	return []*cltypes.SignedBeaconBlock{block1, block2}, preState, postState
 }
 
@@ -234,14 +302,8 @@ func GetCapellaRandom() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState
 		panic(err)
 	}
 
-	preState := state.New(&clparams.MainnetBeaconConfig)
-	if err := utils.DecodeSSZSnappy(preState, capella_pre_state_ssz_snappy, int(clparams.CapellaVersion)); err != nil {
-		panic(err)
-	}
-	postState := state.New(&clparams.MainnetBeaconConfig)
-	if err := utils.DecodeSSZSnappy(postState, capella_post_state_ssz_snappy, int(clparams.CapellaVersion)); err != nil {
-		panic(err)
-	}
+	preState := decodeStateFixture(capella_pre_state_ssz_snappy, clparams.CapellaVersion)
+	postState := decodeStateFixture(capella_post_state_ssz_snappy, clparams.CapellaVersion)
 	return []*cltypes.SignedBeaconBlock{block1, block2}, preState, postState
 }
 
@@ -257,14 +319,8 @@ func GetPhase0Random() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconState,
 		panic(err)
 	}
 
-	preState := state.New(&clparams.MainnetBeaconConfig)
-	if err := utils.DecodeSSZSnappy(preState, phase0_pre_state_ssz_snappy, int(clparams.Phase0Version)); err != nil {
-		panic(err)
-	}
-	postState := state.New(&clparams.MainnetBeaconConfig)
-	if err := utils.DecodeSSZSnappy(postState, phase0_post_state_ssz_snappy, int(clparams.Phase0Version)); err != nil {
-		panic(err)
-	}
+	preState := decodeStateFixture(phase0_pre_state_ssz_snappy, clparams.Phase0Version)
+	postState := decodeStateFixture(phase0_post_state_ssz_snappy, clparams.Phase0Version)
 	return []*cltypes.SignedBeaconBlock{block1, block2}, preState, postState
 }
 
@@ -283,21 +339,50 @@ func GetBellatrixRandom() ([]*cltypes.SignedBeaconBlock, *state.CachingBeaconSta
 		}
 		ret = append(ret, block)
 	}
-	preState := state.New(&clparams.MainnetBeaconConfig)
 	b, err := bellatrixFS.ReadFile("test_data/bellatrix/pre.ssz_snappy")
 	if err != nil {
 		panic(err)
 	}
-	if err := utils.DecodeSSZSnappy(preState, b, int(clparams.BellatrixVersion)); err != nil {
-		panic(err)
-	}
-	postState := state.New(&clparams.MainnetBeaconConfig)
+	preState := decodeStateFixture(b, clparams.BellatrixVersion)
 	b, err = bellatrixFS.ReadFile("test_data/bellatrix/post.ssz_snappy")
 	if err != nil {
 		panic(err)
 	}
-	if err := utils.DecodeSSZSnappy(postState, b, int(clparams.BellatrixVersion)); err != nil {
-		panic(err)
-	}
+	postState := decodeStateFixture(b, clparams.BellatrixVersion)
 	return ret, preState, postState
+}
+
+func copyFixtureState(t testing.TB, st *state.CachingBeaconState) *state.CachingBeaconState {
+	t.Helper()
+	out, err := st.Copy()
+	require.NoError(t, err)
+	return out
+}
+
+// StatesPerFork returns one state per fork up to Gloas, reaching forks without a fixture through the upgrade chain.
+func StatesPerFork(t testing.TB) map[clparams.StateVersion]*state.CachingBeaconState {
+	t.Helper()
+	_, phase0, _ := GetPhase0Random()
+	altair := copyFixtureState(t, phase0)
+	require.NoError(t, altair.UpgradeToAltair())
+	bellatrix := copyFixtureState(t, altair)
+	require.NoError(t, bellatrix.UpgradeToBellatrix())
+	_, capella, _ := GetCapellaRandom()
+	deneb := copyFixtureState(t, capella)
+	require.NoError(t, deneb.UpgradeToDeneb())
+	_, electra, _ := GetElectraRandom()
+	fulu := copyFixtureState(t, electra)
+	require.NoError(t, fulu.UpgradeToFulu())
+	gloas := copyFixtureState(t, fulu)
+	require.NoError(t, gloas.UpgradeToGloas())
+	return map[clparams.StateVersion]*state.CachingBeaconState{
+		clparams.Phase0Version:    phase0,
+		clparams.AltairVersion:    altair,
+		clparams.BellatrixVersion: bellatrix,
+		clparams.CapellaVersion:   capella,
+		clparams.DenebVersion:     deneb,
+		clparams.ElectraVersion:   electra,
+		clparams.FuluVersion:      fulu,
+		clparams.GloasVersion:     gloas,
+	}
 }

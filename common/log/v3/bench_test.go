@@ -47,20 +47,6 @@ func BenchmarkCallerFuncHandler(b *testing.B) {
 	}
 }
 
-func BenchmarkLogfmtNoCtx(b *testing.B) {
-	r := Record{
-		Time: time.Now(),
-		Lvl:  LvlInfo,
-		Msg:  "test message",
-		Ctx:  []any{},
-	}
-
-	logfmt := LogfmtFormat()
-	for b.Loop() {
-		logfmt.Format(&r)
-	}
-}
-
 func BenchmarkJsonNoCtx(b *testing.B) {
 	r := Record{
 		Time: time.Now(),
@@ -83,37 +69,6 @@ func BenchmarkMultiLevelFilter(b *testing.B) {
 
 	lg := New()
 	lg.SetHandler(handler)
-	for b.Loop() {
-		lg.Info("test message")
-	}
-}
-
-func BenchmarkDescendant1(b *testing.B) {
-	lg := New()
-	lg.SetHandler(DiscardHandler())
-	lg = lg.New()
-	for b.Loop() {
-		lg.Info("test message")
-	}
-}
-
-func BenchmarkDescendant2(b *testing.B) {
-	lg := New()
-	lg.SetHandler(DiscardHandler())
-	for range 2 {
-		lg = lg.New()
-	}
-	for b.Loop() {
-		lg.Info("test message")
-	}
-}
-
-func BenchmarkDescendant4(b *testing.B) {
-	lg := New()
-	lg.SetHandler(DiscardHandler())
-	for range 4 {
-		lg = lg.New()
-	}
 	for b.Loop() {
 		lg.Info("test message")
 	}
@@ -170,37 +125,6 @@ func BenchmarkLog15AddingFields(b *testing.B) {
 				"user-defined type", _jane,
 				"another string", "done!",
 			)
-		}
-	})
-}
-
-func BenchmarkLog15WithAccumulatedContext(b *testing.B) {
-	logger := newLog15().New(
-		"int", 1,
-		"int64", int64(1),
-		"float", 3.0,
-		"string", "four!",
-		"bool", true,
-		"time", time.Unix(0, 0),
-		"error", errExample.Error(),
-		"duration", time.Second,
-		"user-defined type", _jane,
-		"another string", "done!",
-	)
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			logger.Info("Go really fast.")
-		}
-	})
-}
-
-func BenchmarkLog15WithoutFields(b *testing.B) {
-	logger := newLog15()
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			logger.Info("Go fast.")
 		}
 	})
 }

@@ -355,7 +355,7 @@ func (c *PagedWriter) compressionWorker(ctx context.Context) error {
 		select {
 		case item, ok := <-c.workCh:
 			if !ok {
-				return nil // channel closed
+				return ctx.Err() // channel closed
 			}
 			processItem(item)
 
@@ -397,7 +397,18 @@ func (c *PagedWriter) Empty() bool              { return c.pairs == 0 }
 func (c *PagedWriter) IsAsyncCompression() bool { return c.workCh != nil }
 func (c *PagedWriter) PagesCompressed() int     { return c.pagesCompressed }
 func (c *PagedWriter) Close() {
+	if c.workCh != nil {
+		c.stopWorkers() //nolint:errcheck
+	}
 	c.parent.Close()
+}
+
+func (c *PagedWriter) stopWorkers() error {
+	if !c.workersShutdown {
+		close(c.workCh)
+		c.workersShutdown = true
+	}
+	return c.eg.Wait()
 }
 
 func (c *PagedWriter) Compress() error {
@@ -468,7 +479,7 @@ func (c *PagedWriter) writePage() error {
 		return nil
 	case <-c.egCtx.Done():
 		putPageWorkItem(item)
-		return c.egCtx.Err()
+		return context.Cause(c.egCtx)
 	}
 }
 
@@ -508,15 +519,7 @@ func (c *PagedWriter) Flush() error {
 		return nil
 	}
 	// Signal workers to stop; reducer drains resultCh and writes in order
-	if !c.workersShutdown {
-		close(c.workCh)
-		c.workersShutdown = true
-	}
-	defer func() {
-		c.eg.Wait() //nolint:errcheck
-		c.resetPage()
-	}()
-	return c.eg.Wait()
+	return c.stopWorkers()
 }
 
 func (c *PagedWriter) bytesUncompressed() (wholePage []byte, notEmpty bool) {
@@ -604,7 +607,10 @@ func putPageResult(r *pageResult) {
 func drainResultCh(ch chan *pageResult) {
 	for {
 		select {
-		case r := <-ch:
+		case r, ok := <-ch:
+			if !ok {
+				return
+			}
 			putPageResult(r)
 		default:
 			return

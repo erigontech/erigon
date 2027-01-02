@@ -23,10 +23,14 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/common/snappypool"
 )
 
 const maxErrorMessageBytes = 256
+
+// MaxErrorResponseBytes bounds the wire size of a valid error response body: one error message chunk.
+var MaxErrorResponseBytes = communication.MaxWireResponseBytes(maxErrorMessageBytes, 1)
 
 var errMalformedErrorMessageLength = errors.New("malformed reqresp error message length")
 
@@ -46,6 +50,11 @@ type PeerResponseError struct {
 
 func (e *PeerResponseError) Error() string {
 	return fmt.Sprintf("peer error code: %d (%s). Error message: %s", e.Code, e.Code.String(), e.Message)
+}
+
+func IsResourceUnavailable(err error) bool {
+	peerErr, ok := errors.AsType[*PeerResponseError](err)
+	return ok && peerErr.Code == ResponseCodeResourceUnavailable
 }
 
 type ResponseCode int

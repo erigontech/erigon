@@ -83,7 +83,7 @@ func TestListSSZUnmarshalJSONRejectsNullElement(t *testing.T) {
 }
 
 func TestListSSZUnmarshalJSONAcceptsValueElement(t *testing.T) {
-	list := NewStaticListSSZ[Validator](1, validatorSize)
+	list := NewStaticListSSZ[Validator](1, ValidatorSize)
 
 	err := list.UnmarshalJSON([]byte(`[{}]`))
 

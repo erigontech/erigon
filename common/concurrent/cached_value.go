@@ -65,7 +65,7 @@ func (c *CachedValue[T]) Load() (value T, observed, fresh bool) {
 // through the caller's transaction needs: the pass cannot outlive the caller that owns it.
 // A caller that only waits is released by ctx, since the pass is not its to abandon.
 func (c *CachedValue[T]) Produce(ctx context.Context, produce func() (value T, store bool, err error)) (value T, ran bool, err error) {
-	r, mine := c.claim()
+	r, mine := c.claim(false)
 	if mine {
 		value, err = c.run(r, produce)
 		return value, true, err
@@ -79,11 +79,31 @@ func (c *CachedValue[T]) Produce(ctx context.Context, produce func() (value T, s
 	}
 }
 
+// ProduceAsync starts or joins a background producer and waits for its result.
+// Canceling ctx stops only the wait; the producer must own its lifetime and resources.
+func (c *CachedValue[T]) ProduceAsync(ctx context.Context, produce func() (value T, store bool, err error)) (value T, started bool, err error) {
+	r, started := c.start(produce, false)
+	select {
+	case <-r.done:
+		return r.value, started, r.err
+	case <-ctx.Done():
+		var zero T
+		return zero, started, ctx.Err()
+	}
+}
+
 // Go runs produce on a goroutine of its own, or joins the pass already running, and
 // returns the channel closed when that pass ends. It is for a caller that must not pay
-// for the refresh it triggers; the value is read back with Load.
+// for the refresh it triggers; the value is read back with Load. When the last attempt
+// is still fresh, nothing runs and the channel is already closed, so a caller that saw a
+// stale value just before a pass published does not start another one.
 func (c *CachedValue[T]) Go(produce func() (value T, store bool, err error)) <-chan struct{} {
-	r, mine := c.claim()
+	r, _ := c.start(produce, true)
+	return r.done
+}
+
+func (c *CachedValue[T]) start(produce func() (value T, store bool, err error), skipFresh bool) (*run[T], bool) {
+	r, mine := c.claim(skipFresh)
 	if mine {
 		go func() {
 			// The pass owns this goroutine, where an escaping panic would take the
@@ -96,14 +116,19 @@ func (c *CachedValue[T]) Go(produce func() (value T, store bool, err error)) <-c
 			_, _ = c.run(r, produce)
 		}()
 	}
-	return r.done
+	return r, mine
 }
 
-func (c *CachedValue[T]) claim() (*run[T], bool) {
+func (c *CachedValue[T]) claim(skipFresh bool) (*run[T], bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.running != nil {
 		return c.running, false
+	}
+	if skipFresh && time.Since(c.attempted) < c.ttl {
+		done := make(chan struct{})
+		close(done)
+		return &run[T]{done: done}, false
 	}
 	c.running = &run[T]{done: make(chan struct{})}
 	return c.running, true

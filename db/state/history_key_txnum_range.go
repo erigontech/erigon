@@ -187,6 +187,7 @@ type HistoryKeyTxNumIterDB struct {
 	limit, endTxNum int
 	startTxNum      uint64
 	startTxKey      [8]byte // startTxNum encoded as big-endian for cursor seeks
+	seek            []byte
 
 	nextKey   []byte
 	nextTxNum uint64
@@ -228,13 +229,10 @@ func (hi *HistoryKeyTxNumIterDB) seekNextSmallKey(k []byte) error {
 				return nil
 			}
 		}
-		// After SeekBothRange returns nil, cursor position is indeterminate;
-		// use NextSubtree+Seek (not NextNoDup) to safely advance.
-		next, ok := kv.NextSubtree(k)
-		if !ok {
-			break
-		}
-		k, _, err = hi.valsCDup.Seek(next)
+		// After SeekBothRange returns nil, cursor position is indeterminate, so Seek
+		// to k+0x00: the smallest key after k. NextSubtree(k) would skip keys that have k as a prefix.
+		hi.seek = append(append(hi.seek[:0], k...), 0)
+		k, _, err = hi.valsCDup.Seek(hi.seek)
 		if err != nil {
 			return err
 		}
@@ -288,8 +286,8 @@ func (hi *HistoryKeyTxNumIterDB) advanceLargeVals() error {
 			hi.nextKey = nil
 			return nil
 		}
-		seek := append(bytes.Clone(k[:len(k)-8]), hi.startTxKey[:]...)
-		k, _, err = hi.valsC.Seek(seek)
+		hi.seek = historySeekKey(hi.seek, k[:len(k)-8], hi.startTxKey)
+		k, _, err = hi.valsC.Seek(hi.seek)
 		if err != nil {
 			return err
 		}
@@ -305,8 +303,8 @@ func (hi *HistoryKeyTxNumIterDB) advanceLargeVals() error {
 		return nil
 	}
 	if hi.nextKey != nil && !bytes.Equal(k[:len(k)-8], hi.nextKey) {
-		seek := append(bytes.Clone(k[:len(k)-8]), hi.startTxKey[:]...)
-		k, _, err = hi.valsC.Seek(seek)
+		hi.seek = historySeekKey(hi.seek, k[:len(k)-8], hi.startTxKey)
+		k, _, err = hi.valsC.Seek(hi.seek)
 		if err != nil {
 			return err
 		}
@@ -318,24 +316,22 @@ func (hi *HistoryKeyTxNumIterDB) scanLargeVals(k []byte) error {
 	for k != nil {
 		txNum := binary.BigEndian.Uint64(k[len(k)-8:])
 		if hi.endTxNum >= 0 && int(txNum) >= hi.endTxNum {
-			next, ok := kv.NextSubtree(k[:len(k)-8])
-			if !ok {
+			hi.seek = nextHistorySeek(hi.seek, k[:len(k)-8], hi.startTxKey)
+			if hi.seek == nil {
 				hi.nextKey = nil
 				return nil
 			}
-			seek := next
-			seek = append(seek, hi.startTxKey[:]...)
 			var err error
-			k, _, err = hi.valsC.Seek(seek)
+			k, _, err = hi.valsC.Seek(hi.seek)
 			if err != nil {
 				return err
 			}
 			continue
 		}
 		if txNum < binary.BigEndian.Uint64(hi.startTxKey[:]) {
-			seek := append(bytes.Clone(k[:len(k)-8]), hi.startTxKey[:]...)
+			hi.seek = historySeekKey(hi.seek, k[:len(k)-8], hi.startTxKey)
 			var err error
-			k, _, err = hi.valsC.Seek(seek)
+			k, _, err = hi.valsC.Seek(hi.seek)
 			if err != nil {
 				return err
 			}

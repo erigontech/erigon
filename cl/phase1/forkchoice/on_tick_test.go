@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -93,34 +94,36 @@ func TestFinalizedCheckpointEmittedOutsideLock(t *testing.T) {
 }
 
 func TestTickBuildsUnrealizedJustifiedCheckpointState(t *testing.T) {
-	f := buildExAnteStore(t)
-	justified := f.JustifiedCheckpoint()
-	_, root := decodeDiffBlock(t, diffBlockc2Enc)
-	next := solid.Checkpoint{Epoch: justified.Epoch + 1, Root: root}
-	f.unrealizedJustifiedCheckpoint.Store(next)
+	synctest.Test(t, func(t *testing.T) {
+		f := buildExAnteStore(t)
+		justified := f.JustifiedCheckpoint()
+		_, root := decodeDiffBlock(t, diffBlockc2Enc)
+		next := solid.Checkpoint{Epoch: justified.Epoch + 1, Root: root}
+		f.unrealizedJustifiedCheckpoint.Store(next)
 
-	f.OnTick((f.beaconCfg.SlotsPerEpoch - 1) * f.beaconCfg.SecondsPerSlot * 1000)
+		f.OnTick((f.beaconCfg.SlotsPerEpoch - 1) * f.beaconCfg.SecondsPerSlot * 1000)
 
-	require.Equal(t, justified, f.JustifiedCheckpoint())
-	require.Eventually(t, func() bool {
+		require.Equal(t, justified, f.JustifiedCheckpoint())
+		synctest.Wait()
 		_, ok := f.checkpointStates.Load(next)
-		return ok
-	}, 10*time.Second, 10*time.Millisecond)
+		require.True(t, ok)
+	})
 }
 
 func TestEpochStartTickBuildsPromotedCheckpointState(t *testing.T) {
-	f := buildExAnteStore(t)
-	_, root := decodeDiffBlock(t, diffBlockc2Enc)
-	next := solid.Checkpoint{Epoch: f.JustifiedCheckpoint().Epoch + 1, Root: root}
-	f.unrealizedJustifiedCheckpoint.Store(next)
+	synctest.Test(t, func(t *testing.T) {
+		f := buildExAnteStore(t)
+		_, root := decodeDiffBlock(t, diffBlockc2Enc)
+		next := solid.Checkpoint{Epoch: f.JustifiedCheckpoint().Epoch + 1, Root: root}
+		f.unrealizedJustifiedCheckpoint.Store(next)
 
-	f.OnTick(f.beaconCfg.SlotsPerEpoch * f.beaconCfg.SecondsPerSlot * 1000)
+		f.OnTick(f.beaconCfg.SlotsPerEpoch * f.beaconCfg.SecondsPerSlot * 1000)
 
-	require.Equal(t, next, f.JustifiedCheckpoint())
-	require.Eventually(t, func() bool {
+		require.Equal(t, next, f.JustifiedCheckpoint())
+		synctest.Wait()
 		_, ok := f.checkpointStates.Load(next)
-		return ok
-	}, 10*time.Second, 10*time.Millisecond)
+		require.True(t, ok)
+	})
 }
 
 func TestTickSkipsCheckpointStateBuild(t *testing.T) {
@@ -135,17 +138,18 @@ func TestTickSkipsCheckpointStateBuild(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := buildExAnteStore(t)
-			_, root := decodeDiffBlock(t, diffBlockc2Enc)
-			next := solid.Checkpoint{Epoch: f.JustifiedCheckpoint().Epoch + 1, Root: root}
-			f.unrealizedJustifiedCheckpoint.Store(next)
+			synctest.Test(t, func(t *testing.T) {
+				f := buildExAnteStore(t)
+				_, root := decodeDiffBlock(t, diffBlockc2Enc)
+				next := solid.Checkpoint{Epoch: f.JustifiedCheckpoint().Epoch + 1, Root: root}
+				f.unrealizedJustifiedCheckpoint.Store(next)
 
-			f.OnTick(tt.tick(f))
+				f.OnTick(tt.tick(f))
 
-			require.Never(t, func() bool {
+				synctest.Wait()
 				_, ok := f.checkpointStates.Load(next)
-				return ok
-			}, time.Second, 10*time.Millisecond)
+				require.False(t, ok)
+			})
 		})
 	}
 }
@@ -166,35 +170,37 @@ func (g *blockingStateForkGraph) ReplayState(blockRoot common.Hash) (*state.Cach
 }
 
 func TestConcurrentCheckpointStateMissesBuildOnce(t *testing.T) {
-	f := buildExAnteStore(t)
-	_, root := decodeDiffBlock(t, diffBlockc2Enc)
-	next := solid.Checkpoint{Epoch: f.JustifiedCheckpoint().Epoch + 1, Root: root}
-	graph := &blockingStateForkGraph{ForkGraph: f.forkGraph, root: root, release: make(chan struct{})}
-	f.forkGraph = graph
-	release := sync.OnceFunc(func() { close(graph.release) })
-	defer release()
-	f.unrealizedJustifiedCheckpoint.Store(next)
+	synctest.Test(t, func(t *testing.T) {
+		f := buildExAnteStore(t)
+		_, root := decodeDiffBlock(t, diffBlockc2Enc)
+		next := solid.Checkpoint{Epoch: f.JustifiedCheckpoint().Epoch + 1, Root: root}
+		graph := &blockingStateForkGraph{ForkGraph: f.forkGraph, root: root, release: make(chan struct{})}
+		f.forkGraph = graph
+		release := sync.OnceFunc(func() { close(graph.release) })
+		defer release()
+		f.unrealizedJustifiedCheckpoint.Store(next)
 
-	slot := f.Slot()
-	var ticks sync.WaitGroup
-	for i := uint64(1); i <= 3; i++ {
-		ticks.Go(func() { f.OnTick((slot + i) * f.beaconCfg.SecondsPerSlot * 1000) })
-	}
-	ticks.Wait()
-	built := make(chan error, 1)
-	go func() {
-		_, err := f.getCheckpointState(next)
-		built <- err
-	}()
+		slot := f.Slot()
+		var ticks sync.WaitGroup
+		for i := uint64(1); i <= 3; i++ {
+			ticks.Go(func() { f.OnTick((slot + i) * f.beaconCfg.SecondsPerSlot * 1000) })
+		}
+		ticks.Wait()
+		built := make(chan error, 1)
+		go func() {
+			_, err := f.getCheckpointState(next)
+			built <- err
+		}()
 
-	require.Eventually(t, func() bool { return graph.calls.Load() >= 1 }, 10*time.Second, time.Millisecond)
-	require.Never(t, func() bool { return graph.calls.Load() > 1 }, 300*time.Millisecond, 5*time.Millisecond)
-	release()
+		synctest.Wait()
+		require.Equal(t, int32(1), graph.calls.Load())
+		release()
 
-	require.NoError(t, <-built)
-	_, ok := f.checkpointStates.Load(next)
-	require.True(t, ok)
-	require.Equal(t, int32(1), graph.calls.Load())
+		require.NoError(t, <-built)
+		_, ok := f.checkpointStates.Load(next)
+		require.True(t, ok)
+		require.Equal(t, int32(1), graph.calls.Load())
+	})
 }
 
 func TestFinalizationDropsCheckpointStateBelowIt(t *testing.T) {
@@ -504,7 +510,8 @@ func TestOnTickAdvancesSlotWhileForkChoiceLocked(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("OnTick did not finish")
 	}
-	require.Zero(t, f.ProposerBoostRoot())
+	// The slot-start work of a tick that found f.mu held runs once f.mu is free.
+	require.Eventually(t, func() bool { return f.ProposerBoostRoot() == (common.Hash{}) }, 5*time.Second, time.Millisecond)
 }
 
 func TestConcurrentOnTickKeepsLatestTime(t *testing.T) {

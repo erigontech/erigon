@@ -3,6 +3,7 @@ package cltypes
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,6 +11,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -43,8 +45,39 @@ func TestParseExecutionPayloadEnvelopeVersion(t *testing.T) {
 
 func TestValidateExecutionPayloadEnvelopeVersion(t *testing.T) {
 	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.GloasVersion))
+	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.HezeVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.FuluVersion))
+	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.PQVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.StateVersion(255)))
+}
+
+func TestExecutionPayloadEnvelopeDecodeRejectsUnimplementedVersions(t *testing.T) {
+	envelope := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, version := range []int{-1, int(clparams.PQVersion), int(clparams.PQVersion) + 1, 256 + int(clparams.GloasVersion)} {
+		decoded := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+		want := fmt.Sprintf("unsupported execution payload envelope consensus version %d", version)
+		require.EqualError(t, decoded.DecodeSSZ(encoded, version), want)
+		require.EqualError(t, decoded.DecodeSSZStrict(encoded, version), want)
+	}
+}
+
+func TestUnsignedEnvelopeRejectsHezeBytesAsPQ(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	encoded, err := NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion).EncodeSSZ(nil)
+	require.NoError(t, err)
+	for name, decode := range map[string]func(*ExecutionPayloadEnvelope, []byte, int) error{
+		"DecodeSSZ":       (*ExecutionPayloadEnvelope).DecodeSSZ,
+		"DecodeSSZStrict": (*ExecutionPayloadEnvelope).DecodeSSZStrict,
+	} {
+		t.Run(name, func(t *testing.T) {
+			decoded := NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion)
+			require.NoError(t, decode(decoded, encoded, int(clparams.HezeVersion)))
+			require.EqualError(t, decode(decoded, encoded, int(clparams.PQVersion)), "unsupported execution payload envelope consensus version 9")
+			require.Equal(t, clparams.HezeVersion, decoded.Payload.Version())
+		})
+	}
 }
 
 func TestValidateExecutionPayloadEnvelopeBuilderIndex(t *testing.T) {
@@ -199,6 +232,8 @@ func TestExecutionPayloadEnvelopeValidationSeparatesProtocolAndPersistenceBounds
 	progressiveTransactions := validTestExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)
 	progressiveTransactions.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}, {2}})
 	require.NoError(t, progressiveTransactions.ValidateForConfig(&cfg))
+	require.Error(t, progressiveTransactions.ValidateForPersistence(&cfg))
+	progressiveTransactions.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
 	require.NoError(t, progressiveTransactions.ValidateForPersistence(&cfg))
 
 	for _, test := range []struct {
@@ -230,7 +265,7 @@ func TestExecutionPayloadEnvelopeValidateForPersistenceRejectsOversizedEncoding(
 	require.ErrorContains(t, err, "exceeds max")
 }
 
-func TestExecutionPayloadEnvelopeValidateForPersistenceAllowsProgressiveListsPastConfiguredLimit(t *testing.T) {
+func TestExecutionPayloadEnvelopeValidateForPersistenceRejectsProgressiveListsPastConfiguredLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxWithdrawalRequestsPerPayload = 1
 	cfg.MaxConsolidationRequestsPerPayload = 1
@@ -262,7 +297,7 @@ func TestExecutionPayloadEnvelopeValidateForPersistenceAllowsProgressiveListsPas
 			envelope := validTestExecutionPayloadEnvelope(&cfg)
 			test.mutate(envelope)
 
-			require.NoError(t, envelope.ValidateForPersistence(&cfg))
+			require.Error(t, envelope.ValidateForPersistence(&cfg))
 		})
 	}
 }
@@ -370,7 +405,7 @@ func TestBuilderPendingPaymentCloneCopiesFields(t *testing.T) {
 func TestExecutionPayloadBidDecodePreservesProgressiveLimit(t *testing.T) {
 	encoded := encodedExecutionPayloadBidWithCommitments(t, 17)
 	target := &ExecutionPayloadBid{
-		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](1, 48),
+		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](2, 48),
 	}
 
 	require.ErrorIs(t, target.DecodeSSZ(encoded, 0), ssz.ErrTooBigList)
@@ -436,7 +471,7 @@ func TestExecutionPayloadBidJSONPreservesPreseededProgressiveLimit(t *testing.T)
 	input, err := json.Marshal(executionPayloadBidWithCommitments(2))
 	require.NoError(t, err)
 	target := &ExecutionPayloadBid{
-		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](1, 48),
+		BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](2, 48),
 	}
 	require.NoError(t, json.Unmarshal(input, target))
 
@@ -470,4 +505,217 @@ func TestExecutionPayloadEnvelopeHashSSZRejectsIncompleteEnvelope(t *testing.T) 
 		Message: &ExecutionPayloadEnvelope{Payload: &Eth1Block{}},
 	}).HashSSZ()
 	require.Error(t, errNilRequests)
+}
+
+func TestIndexedPayloadAttestationPreservesLimit(t *testing.T) {
+	for _, limit := range []int{16, 32, 512} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.PtcSize = uint64(limit)
+			source := NewIndexedPayloadAttestation(&cfg)
+			require.Equal(t, limit, source.AttestingIndices.Cap())
+			for _, index := range []uint64{1, 2, 3} {
+				source.AttestingIndices.Append(index)
+			}
+			source.Data.Slot = 42
+			source.Signature[0] = 9
+			roots := map[int]string{
+				16:  "ed114baf42aac42d5c115ed017862e26138544d8e8fbd9b58466da9dfa0b2f55",
+				32:  "eac541ed75add596f34e7d491f512397ad78e73126db30505ac611ea7eeca09c",
+				512: "f273bb09e1c6e64f67d52646a780c2a19a2ef6621e724b4ed7982ca505c9bada",
+			}
+			listRoot, err := source.AttestingIndices.HashSSZ()
+			require.NoError(t, err)
+			require.Equal(t, common.HexToHash(roots[limit]), common.Hash(listRoot))
+			expected, err := source.HashSSZ()
+			require.NoError(t, err)
+			encoded, err := source.EncodeSSZ(nil)
+			require.NoError(t, err)
+			t.Run("decode", func(t *testing.T) {
+				cfg := clparams.MainnetBeaconConfig
+				cfg.PtcSize = uint64(limit)
+				decoded := NewIndexedPayloadAttestation(&cfg)
+				require.Equal(t, limit, decoded.AttestingIndices.Cap())
+				require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.GloasVersion)))
+				root, err := decoded.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, expected, root)
+				require.Equal(t, limit, decoded.AttestingIndices.Cap())
+			})
+			t.Run("clone", func(t *testing.T) {
+				cloned := source.Clone().(*IndexedPayloadAttestation)
+				root, err := cloned.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, expected, root)
+				require.Equal(t, limit, cloned.AttestingIndices.Cap())
+				cloned.AttestingIndices.Set(0, 99)
+				cloned.Data.Slot++
+				require.Equal(t, uint64(1), source.AttestingIndices.Get(0))
+				require.Equal(t, uint64(42), source.Data.Slot)
+			})
+		})
+	}
+}
+
+func TestIndexedPayloadAttestationDecodeLimit(t *testing.T) {
+	for _, limit := range []int{16, 32, 512} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			for _, size := range []int{0, limit, limit + 1} {
+				source := NewIndexedPayloadAttestation(nil)
+				source.AttestingIndices = solid.NewRawUint64List(limit+1, make([]uint64, size))
+				encoded, err := source.EncodeSSZ(nil)
+				require.NoError(t, err)
+				cfg := clparams.MainnetBeaconConfig
+				cfg.PtcSize = uint64(limit)
+				decoded := NewIndexedPayloadAttestation(&cfg)
+				require.Equal(t, limit, decoded.AttestingIndices.Cap())
+				err = decoded.DecodeSSZ(encoded, int(clparams.GloasVersion))
+				if size > limit {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+		})
+	}
+}
+
+func TestIndexedPayloadAttestationDecodeMainnetDefault(t *testing.T) {
+	source := NewIndexedPayloadAttestation(nil)
+	source.AttestingIndices.Append(1)
+	encoded, err := source.EncodeSSZ(nil)
+	require.NoError(t, err)
+	var decoded IndexedPayloadAttestation
+	require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.GloasVersion)))
+	require.Equal(t, int(clparams.MainnetBeaconConfig.PtcSize), decoded.AttestingIndices.Cap())
+	expected, err := source.HashSSZ()
+	require.NoError(t, err)
+	root, err := decoded.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, expected, root)
+}
+
+func TestIndexedPayloadAttestationEmptyConfig(t *testing.T) {
+	att := NewIndexedPayloadAttestation(&clparams.BeaconChainConfig{})
+	require.Equal(t, int(clparams.MaxPtcSize), att.AttestingIndices.Cap())
+	root, err := att.HashSSZ()
+	require.NoError(t, err)
+	expected, err := NewIndexedPayloadAttestation(nil).HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, expected, root)
+}
+
+func TestIndexedPayloadAttestationDecodeZeroLimit(t *testing.T) {
+	source := NewIndexedPayloadAttestation(nil)
+	source.AttestingIndices.Append(1)
+	encoded, err := source.EncodeSSZ(nil)
+	require.NoError(t, err)
+	expected, err := source.HashSSZ()
+	require.NoError(t, err)
+	decoded := &IndexedPayloadAttestation{AttestingIndices: solid.NewRawUint64List(0, nil)}
+	require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.GloasVersion)))
+	require.Equal(t, int(clparams.MaxPtcSize), decoded.AttestingIndices.Cap())
+	root, err := decoded.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, expected, root)
+}
+
+func TestIndexedPayloadAttestationCloneZeroLimit(t *testing.T) {
+	source := IndexedPayloadAttestation{AttestingIndices: solid.NewRawUint64List(0, []uint64{1}), Data: &PayloadAttestationData{}}
+	require.Equal(t, 0, source.AttestingIndices.Cap())
+	cloned := source.Clone().(*IndexedPayloadAttestation)
+	require.Equal(t, int(clparams.MaxPtcSize), cloned.AttestingIndices.Cap())
+	expected := NewIndexedPayloadAttestation(nil)
+	expected.AttestingIndices.Append(1)
+	expectedRoot, err := expected.HashSSZ()
+	require.NoError(t, err)
+	root, err := cloned.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, expectedRoot, root)
+	require.Equal(t, 0, source.AttestingIndices.Cap())
+}
+
+func TestGloasExecutionHeaderHashesBlockAccessListBytes(t *testing.T) {
+	payload := NewEth1Block(clparams.GloasVersion, &clparams.MainnetBeaconConfig)
+	payload.Withdrawals = solid.NewStaticListSSZ[*Withdrawal](16, 44)
+	payload.Transactions = solid.NewProgressiveTransactionsSSZ()
+	payload.Extra = solid.NewExtraData()
+	for _, encoded := range [][]byte{{}, {0xc0}} {
+		require.NoError(t, payload.BlockAccessList.SetBytes(encoded))
+		header, err := payload.rlpHeader(&common.Hash{}, common.Hash{}, nil)
+		require.NoError(t, err)
+		require.Equal(t, crypto.Keccak256Hash(encoded), *header.BlockAccessListHash)
+	}
+}
+
+func TestValidateGloasEnvelopeAgainstBidMarksMismatches(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0, 0
+	blockRoot := common.HexToHash("0x31")
+	envelope := validTestExecutionPayloadEnvelope(&cfg)
+	envelope.Message.BeaconBlockRoot = blockRoot
+	envelope.Message.ParentBeaconBlockRoot = common.HexToHash("0x11")
+	envelope.Message.BuilderIndex = 7
+	payload := envelope.Message.Payload
+	payload.SlotNumber = 9
+	payload.ParentHash = common.HexToHash("0x21")
+	payload.PrevRandao = common.HexToHash("0x23")
+	payload.GasLimit = 30_000_000
+	requestsRoot, err := envelope.Message.ExecutionRequests.HashSSZ()
+	require.NoError(t, err)
+	requestsHash := ComputeExecutionRequestHash(GetExecutionRequestsList(&cfg, envelope.Message.ExecutionRequests))
+	payload.BlockHash, err = payload.ComputeBlockHash(&envelope.Message.ParentBeaconBlockRoot, requestsHash, nil)
+	require.NoError(t, err)
+	bid := &ExecutionPayloadBid{
+		ParentBlockHash:       payload.ParentHash,
+		ParentBlockRoot:       envelope.Message.ParentBeaconBlockRoot,
+		BlockHash:             payload.BlockHash,
+		PrevRandao:            payload.PrevRandao,
+		GasLimit:              payload.GasLimit,
+		BuilderIndex:          envelope.Message.BuilderIndex,
+		Slot:                  payload.SlotNumber,
+		ExecutionRequestsRoot: requestsRoot,
+	}
+	require.NoError(t, ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, envelope))
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*SignedExecutionPayloadEnvelope)
+	}{
+		{"beacon block root", func(e *SignedExecutionPayloadEnvelope) { e.Message.BeaconBlockRoot[0]++ }},
+		{"parent beacon block root", func(e *SignedExecutionPayloadEnvelope) { e.Message.ParentBeaconBlockRoot[0]++ }},
+		{"builder index", func(e *SignedExecutionPayloadEnvelope) { e.Message.BuilderIndex++ }},
+		{"block hash", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.BlockHash[0]++ }},
+		{"parent hash", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.ParentHash[0]++ }},
+		{"prev randao", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.PrevRandao[0]++ }},
+		{"gas limit", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.GasLimit++ }},
+		{"slot", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.SlotNumber++ }},
+		{"execution requests root", func(e *SignedExecutionPayloadEnvelope) {
+			e.Message.ExecutionRequests.BuilderDeposits.Append(&solid.BuilderDepositRequest{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := envelope.Clone().(*SignedExecutionPayloadEnvelope)
+			tc.mutate(mutated)
+			require.ErrorIs(t, ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, mutated), ErrEnvelopeBidMismatch)
+		})
+	}
+
+	derivedHashMismatch := envelope.Clone().(*SignedExecutionPayloadEnvelope)
+	derivedHashMismatch.Message.Payload.GasUsed++
+	err = ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, derivedHashMismatch)
+	require.ErrorContains(t, err, "mismatching hash")
+	require.NotErrorIs(t, err, ErrEnvelopeBidMismatch)
+
+	for name, err := range map[string]error{
+		"nil config":   ValidateGloasEnvelopeAgainstBid(nil, blockRoot, bid, envelope),
+		"nil bid":      ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, nil, envelope),
+		"nil envelope": ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, nil),
+		"nil message":  ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, &SignedExecutionPayloadEnvelope{}),
+		"nil payload":  ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, &SignedExecutionPayloadEnvelope{Message: &ExecutionPayloadEnvelope{}}),
+	} {
+		require.Error(t, err, name)
+		require.NotErrorIs(t, err, ErrEnvelopeBidMismatch, name)
+	}
 }

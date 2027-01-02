@@ -135,7 +135,8 @@ echo "Running migrations..."
 
 echo "Starting rpcdaemon..."
 mkdir -p "$RESULT_DIR"
-"$BUILD_BIN/rpcdaemon" --datadir "$DATADIR" \
+# The expected responses were recorded with a 50M gas cap.
+"$BUILD_BIN/rpcdaemon" --datadir "$DATADIR" --rpc.gascap=50000000 \
   --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net \
   --ws > "$RESULT_DIR/rpcdaemon.log" 2>&1 &
 RPC_DAEMON_PID=$!
@@ -163,7 +164,7 @@ echo
 if [ $TEST_EXIT -eq 0 ]; then
   echo "All RPC integration tests passed."
 else
-  echo "Some tests failed. Results: $RESULT_DIR/output.log"
+  echo "RPC integration failed. Check the command output above and the logs in $RESULT_DIR."
   # Keep auto-created result dir on failure so user can inspect
   OWN_RESULT_DIR=false
 fi

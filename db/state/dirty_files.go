@@ -69,6 +69,19 @@ func (df *DirtyFiles) copy() *DirtyFiles {
 	return &DirtyFiles{*df.BTreeG.Copy()}
 }
 
+// Replaced files must be retired with the outgoing visible generation, without
+// deleting the paths now owned by their replacements.
+func (df *DirtyFiles) replace(item *FilesItem) retiredFiles {
+	if item == nil {
+		return nil
+	}
+	previous, replaced := df.Set(item)
+	if !replaced || previous == item {
+		return nil
+	}
+	return retiredFiles{previous}
+}
+
 func (df *DirtyFiles) CloseItems(items []*FilesItem) {
 	for _, item := range items {
 		df.Delete(item)
@@ -129,8 +142,7 @@ type FilesItem struct {
 	startTxNum, endTxNum uint64 //[startTxNum, endTxNum)
 
 	// version is the file's parsed on-disk version, used as a per-file regime marker.
-	version  version.Version
-	refcount atomic.Int32
+	version version.Version
 
 	canDelete atomic.Bool
 }
@@ -139,8 +151,7 @@ func newFilesItem(startTxNum, endTxNum uint64) *FilesItem {
 	return &FilesItem{startTxNum: startTxNum, endTxNum: endTxNum}
 }
 
-// retiredFiles will close in near future (or deleted from disk). `retiredFiles` already was removed from `dirtyFiles` list.
-// See `mvcc.RetireReason`
+// retiredFiles holds mappings detached from dirtyFiles and awaiting reclamation.
 type retiredFiles []*FilesItem
 
 func (i *FilesItem) Segment() *seg.Decompressor { return i.decompressor }
@@ -323,14 +334,40 @@ func (i *FilesItem) closeFilesAndRemove() {
 
 var filterDirtyFilesReCache sync.Map // pattern string → *regexp.Regexp
 
-func filterDirtyFiles(fileNames []string, stepSize uint64, filenameBase, ext string, logger log.Logger) (res []*FilesItem) {
+func dirtyFilePattern(filenameBase, ext string) *regexp.Regexp {
 	pattern := `^v(\d+(?:\.\d+)?)-` + filenameBase + `\.(\d+)-(\d+)\.` + ext + `$`
 	reVal, ok := filterDirtyFilesReCache.Load(pattern)
 	if !ok {
 		re := regexp.MustCompile(pattern)
 		reVal, _ = filterDirtyFilesReCache.LoadOrStore(pattern, re)
 	}
-	re := reVal.(*regexp.Regexp)
+	return reVal.(*regexp.Regexp)
+}
+
+func checkFileVersions(names []string, base, ext string, supported version.Versions) error {
+	pattern := dirtyFilePattern(base, ext)
+	for _, name := range names {
+		if !pattern.MatchString(name) {
+			continue
+		}
+		v, err := version.ParseVersion(name)
+		if err != nil {
+			return fmt.Errorf("snapshot %s: %w: %w", name, version.ErrVersionIsNotSupported, err)
+		}
+		if err := supported.CheckSupported(v, name); err != nil {
+			if v.Major <= 3 {
+				if mismatch := checkCommitmentFileTrie(name, v.Major); mismatch != nil {
+					return fmt.Errorf("%w: %w", version.ErrVersionIsNotSupported, mismatch)
+				}
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func filterDirtyFiles(fileNames []string, stepSize uint64, filenameBase, ext string, logger log.Logger) (res []*FilesItem) {
+	re := dirtyFilePattern(filenameBase, ext)
 	var err error
 
 	for _, name := range fileNames {
@@ -369,10 +406,8 @@ func filterDirtyFiles(fileNames []string, stepSize uint64, filenameBase, ext str
 	return res
 }
 
-// retire removes outs from dirtyFiles; the caller still owns outs and must attach it
-// to the outgoing visible generation itself. Physical reclaim happens once the last
-// reader of that generation closes — so readers still pinning these files are never
-// surprised.
+// retire detaches matching entries from dirtyFiles. The caller must attach the
+// returned files to the outgoing visible generation.
 func retire(reason mvcc.RetireReason, dirtyFiles *DirtyFiles, outs []*FilesItem, filenameBase string, logger log.Logger) (detached []*FilesItem) {
 	// canDelete decides whether reclaim also deletes the file from disk, or only closes it.
 	var canDelete bool
@@ -482,7 +517,7 @@ func (d *Domain) openDirtyFiles(ctx context.Context, dirEntries []string) error 
 		}
 		if item.existence == nil && d.Accessors.Has(statecfg.AccessorExistence) {
 			openDirtyAccessor(d.kvExistenceIdxFileNameMask(fromStep, toStep), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorKVEI, func(fPath string, _ version.Version) (err error) {
-				item.existence, err = d.openExistenceFilter(fPath)
+				item.existence, err = d.openExistenceFilter(fPath, fromStep)
 				return err
 			}, tag, d.logger)
 		}
@@ -569,7 +604,6 @@ func (ii *InvertedIndex) openDirtyFiles(ctx context.Context, dataEntries, access
 // visibleFile is like filesItem but only for good/visible files (indexed, not overlaped, not marked for deletion, etc...)
 // it's ok to store visibleFile in array
 type visibleFile struct {
-	getter     *seg.Getter
 	reader     *recsplit.IndexReader
 	startTxNum uint64
 	endTxNum   uint64
@@ -580,6 +614,14 @@ type visibleFile struct {
 
 func (i visibleFile) Fullpath() string {
 	return i.src.decompressor.FilePath()
+}
+
+func VisibleKviPair(file kv.VisibleFile) (*seg.Decompressor, *recsplit.Index) {
+	f, ok := file.(visibleFile)
+	if !ok || f.src == nil {
+		return nil, nil
+	}
+	return f.src.decompressor, f.src.index
 }
 
 func (i visibleFile) Version() version.Version {
@@ -624,12 +666,17 @@ func calcVisibleFiles(files *DirtyFiles, l statecfg.Accessors, checker func(star
 				log.Warn("[dbg] calcVisibleFiles: marked as garbage (is subset)", "item", item.decompressor.FileName(),
 					"of", newVisibleFiles[len(newVisibleFiles)-1].src.decompressor.FileName())
 			}
-			newVisibleFiles[len(newVisibleFiles)-1].src = nil
+			newVisibleFiles[len(newVisibleFiles)-1] = visibleFile{}
 			newVisibleFiles = newVisibleFiles[:len(newVisibleFiles)-1]
 		}
 
 		// log.Warn("willBeVisible", "newVisibleFile", item.decompressor.FileName())
+		var reader *recsplit.IndexReader
+		if item.index != nil {
+			reader = item.index.Reader()
+		}
 		newVisibleFiles = append(newVisibleFiles, visibleFile{
+			reader:     reader,
 			startTxNum: item.startTxNum,
 			endTxNum:   item.endTxNum,
 			i:          len(newVisibleFiles),
@@ -790,14 +837,6 @@ func (files visibleFiles) String(stepSize uint64) string {
 
 func (files visibleFiles) Len() int {
 	return len(files)
-}
-
-func (files visibleFiles) VisibleFiles() []VisibleFile {
-	res := make([]VisibleFile, 0, len(files))
-	for _, file := range files {
-		res = append(res, file)
-	}
-	return res
 }
 
 // dirListing holds a directory path and its pre-read entry names.

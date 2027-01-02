@@ -30,13 +30,6 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 )
 
-func BenchmarkBloom9(b *testing.B) {
-	test := []byte("testestestest")
-	for b.Loop() {
-		Bloom9(test)
-	}
-}
-
 func BenchmarkBloom9Lookup(b *testing.B) {
 	toTest := []byte("testtest")
 	bloom := new(Bloom)
@@ -114,6 +107,34 @@ func BenchmarkCreateBloom(b *testing.B) {
 		got := crypto.Keccak256Hash(bl.Bytes())
 		if got != exp {
 			b.Errorf("Got %x, exp %x", got, exp)
+		}
+	})
+	contract, transfer := common.HexToAddress("0xcc"), common.HexToHash("0xddf252ad")
+	rErc20 := Receipts{&Receipt{}}
+	for i := range 5000 {
+		rErc20[0].Logs = append(rErc20[0].Logs, &Log{Address: contract, Topics: []common.Hash{transfer, common.BigToHash(big.NewInt(int64(i))), common.BigToHash(big.NewInt(int64(i + 1)))}})
+	}
+	b.Run("erc20-transfers", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			CreateBloom(rErc20)
+		}
+	})
+	b.Run("erc20-transfers-cold", func(b *testing.B) {
+		// 64 blocks of distinct transfers: more inputs than the keccak cache holds, so most hashes miss it.
+		cold := make([]Receipts, 64)
+		for c := range cold {
+			cold[c] = Receipts{&Receipt{}}
+			for i := range 5000 {
+				from, to := int64(c*10_000+2*i), int64(c*10_000+2*i+1)
+				cold[c][0].Logs = append(cold[c][0].Logs, &Log{Address: contract, Topics: []common.Hash{transfer, common.BigToHash(big.NewInt(from)), common.BigToHash(big.NewInt(to))}})
+			}
+		}
+		b.ReportAllocs()
+		c := 0
+		for b.Loop() {
+			CreateBloom(cold[c%len(cold)])
+			c++
 		}
 	})
 	b.Run("large/or-receipt-blooms", func(b *testing.B) {

@@ -36,6 +36,10 @@ import (
 
 // ProcessBlock processes a block with the block processor
 func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.GenericBeaconBlock) error {
+	return ProcessBlockWithSignatureValidation(impl, s, block, true)
+}
+
+func ProcessBlockWithSignatureValidation(impl BlockProcessor, s abstract.BeaconState, block cltypes.GenericBeaconBlock, validateSignatures bool) error {
 	var (
 		version                                = s.Version()
 		body                                   = block.GetBody()
@@ -124,8 +128,10 @@ func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.Gen
 	signatures, messages, publicKeys = append(signatures, sigs...), append(messages, msgs...), append(publicKeys, pubKeys...)
 
 	// 5. process_eth1_data
-	if err := impl.ProcessEth1Data(s, body.GetEth1Data()); err != nil {
-		return fmt.Errorf("processBlock: failed to process Eth1 data: %w", err)
+	if !version.IsHezeLineage() {
+		if err := impl.ProcessEth1Data(s, body.GetEth1Data()); err != nil {
+			return fmt.Errorf("processBlock: failed to process Eth1 data: %w", err)
+		}
 	}
 
 	// 6. process_operations
@@ -136,27 +142,32 @@ func ProcessBlock(impl BlockProcessor, s abstract.BeaconState, block cltypes.Gen
 	signatures, messages, publicKeys = append(signatures, sigs...), append(messages, msgs...), append(publicKeys, pubKeys...)
 
 	// process signature validation
-	if len(signatures) != 0 {
-		valid, err := bls.VerifyMultipleSignatures(signatures, messages, publicKeys)
-		if err != nil || !valid {
-			if bidSignature != nil {
-				bidValid, bidErr := bls.Verify(bidSignature, bidMessage, bidPublicKey)
-				if bidErr != nil {
-					return fmt.Errorf("processBlock: failed to verify bid signature: %w", bidErr)
+	if validateSignatures && len(signatures) != 0 {
+		if err := impl.CheckSignatures(func() error {
+			valid, err := bls.VerifyMultipleSignatures(signatures, messages, publicKeys)
+			if err != nil || !valid {
+				if bidSignature != nil {
+					bidValid, bidErr := bls.Verify(bidSignature, bidMessage, bidPublicKey)
+					if bidErr != nil {
+						return fmt.Errorf("processBlock: failed to verify bid signature: %w", bidErr)
+					}
+					if !bidValid {
+						return fmt.Errorf("processBlock: %w: invalid bid signature", ErrInvalidExecutionPayloadBid)
+					}
 				}
-				if !bidValid {
-					return fmt.Errorf("processBlock: %w: invalid bid signature", ErrInvalidExecutionPayloadBid)
+				if err != nil {
+					return err
 				}
+				return errors.New("block signature validation failed")
 			}
-			if err != nil {
-				return err
-			}
-			return errors.New("block signature validation failed")
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 
 	// 7. process_sync_aggregate
-	if version >= clparams.AltairVersion {
+	if version.HasSyncCommittee() {
 		if err := impl.ProcessSyncAggregate(s, body.GetSyncAggregate()); err != nil {
 			return fmt.Errorf("processBlock: failed to process sync aggregate: %w", err)
 		}
@@ -184,7 +195,7 @@ func ProcessOperations(impl BlockOperationProcessor, s abstract.BeaconState, blo
 				return nil, nil, nil, errors.New("no deposits allowed after deposit contract limit")
 			}
 		}
-	case blockBody.GetDeposits().Len() != 0:
+	case !s.Version().IsHezeLineage() && blockBody.GetDeposits().Len() != 0:
 		return nil, nil, nil, errors.New("old-style deposits are not allowed after Fulu")
 	}
 	if s.Version() >= clparams.GloasVersion {
@@ -342,26 +353,11 @@ func processRandao(impl BlockProcessor, s abstract.BeaconState, body cltypes.Gen
 func processProposerSlashings(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
 	// Process each proposer slashing
 	err = solid.RangeErr[*cltypes.ProposerSlashing](blockBody.GetProposerSlashings(), func(index int, propSlashing *cltypes.ProposerSlashing, length int) error {
-		for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{propSlashing.Header1, propSlashing.Header2} {
-			proposer, err := s.ValidatorForValidatorIndex(int(propSlashing.Header1.Header.ProposerIndex))
-			if err != nil {
-				return err
-			}
-
-			domain, err := s.GetDomain(
-				s.BeaconConfig().DomainBeaconProposer,
-				state.GetEpochAtSlot(s.BeaconConfig(), signedHeader.Header.Slot),
-			)
-			if err != nil {
-				return fmt.Errorf("unable to get domain: %w", err)
-			}
-			signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
-			if err != nil {
-				return fmt.Errorf("unable to compute signing root: %w", err)
-			}
-			pk := proposer.PublicKey()
-			sigs, msgs, pubKeys = append(sigs, signedHeader.Signature[:]), append(msgs, signingRoot[:]), append(pubKeys, pk[:])
+		slashingSigs, slashingMsgs, slashingPubKeys, err := ProposerSlashingSignatures(s, propSlashing)
+		if err != nil {
+			return err
 		}
+		sigs, msgs, pubKeys = append(sigs, slashingSigs...), append(msgs, slashingMsgs...), append(pubKeys, slashingPubKeys...)
 
 		if err = impl.ProcessProposerSlashing(s, propSlashing); err != nil {
 			return fmt.Errorf("ProcessProposerSlashing: %w", err)
@@ -370,6 +366,30 @@ func processProposerSlashings(impl BlockOperationProcessor, s abstract.BeaconSta
 	})
 
 	return
+}
+
+// ProposerSlashingSignatures returns the signatures, signing roots and public keys of both headers of a proposer slashing.
+func ProposerSlashingSignatures(s abstract.BeaconState, propSlashing *cltypes.ProposerSlashing) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
+	proposer, err := s.ValidatorForValidatorIndex(int(propSlashing.Header1.Header.ProposerIndex))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pk := proposer.PublicKey()
+	for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{propSlashing.Header1, propSlashing.Header2} {
+		domain, err := s.GetDomain(
+			s.BeaconConfig().DomainBeaconProposer,
+			state.GetEpochAtSlot(s.BeaconConfig(), signedHeader.Header.Slot),
+		)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("unable to get domain: %w", err)
+		}
+		signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("unable to compute signing root: %w", err)
+		}
+		sigs, msgs, pubKeys = append(sigs, signedHeader.Signature[:]), append(msgs, signingRoot[:]), append(pubKeys, pk[:])
+	}
+	return sigs, msgs, pubKeys, nil
 }
 
 func processVoluntaryExits(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {

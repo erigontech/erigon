@@ -4,16 +4,6 @@ import (
 	"testing"
 )
 
-func BenchmarkKeyToHexNibbleHash(b *testing.B) {
-	key := make([]byte, 20)
-	for i := range key {
-		key[i] = byte(i)
-	}
-	for b.Loop() {
-		KeyToHexNibbleHash(key)
-	}
-}
-
 func Benchmark_KeyNibbleHash_NoCache(b *testing.B) {
 	for _, w := range benchWorkloads {
 		keys := benchKeys(w.numAddr, w.slots)
@@ -34,9 +24,9 @@ func Benchmark_KeyNibbleHash_Cached(b *testing.B) {
 		b.Run(w.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				var c addrHashCache
+				var c AddrHashCache
 				for _, k := range keys {
-					_ = keyToHexNibbleHashCached(k, &c)
+					_ = KeyToHexNibbleHashCached(k, &c)
 				}
 			}
 		})

@@ -18,6 +18,8 @@ package merge
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -30,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
@@ -88,10 +91,7 @@ func TestVerifyHeaderDifficulty(t *testing.T) {
 
 	parent := &types.Header{}
 
-	var eth1Engine rules.Engine
-	mergeEngine := New(eth1Engine)
-
-	err := mergeEngine.verifyHeader(readerMock{}, header, parent)
+	err := VerifyHeaderWithParent(nil, header, parent)
 	if !errors.Is(err, errInvalidDifficulty) {
 		if err != nil {
 			t.Fatalf("Merge engine should not accept non-zero difficulty, got %s", err.Error())
@@ -110,10 +110,7 @@ func TestVerifyHeaderNonce(t *testing.T) {
 
 	parent := &types.Header{}
 
-	var eth1Engine rules.Engine
-	mergeEngine := New(eth1Engine)
-
-	err := mergeEngine.verifyHeader(readerMock{}, header, parent)
+	err := VerifyHeaderWithParent(nil, header, parent)
 	if !errors.Is(err, errInvalidNonce) {
 		if err != nil {
 			t.Fatalf("Merge engine should not accept non-zero difficulty, got %s", err.Error())
@@ -160,8 +157,55 @@ func TestVerifyHeaderRequiresSlotNumberAfterAmsterdam(t *testing.T) {
 		BlockAccessListHash:   &emptyHash,
 	}
 
-	err := New(nil).verifyHeader(readerMock{config: config}, header, parent)
+	err := VerifyHeaderWithParent(config, header, parent)
 	require.ErrorIs(t, err, rules.ErrMissingSlotNumber)
+}
+
+func TestVerifyHeaderBlobGasFields(t *testing.T) {
+	config := &chain.Config{
+		LondonBlock:  new(uint64),
+		ShanghaiTime: new(uint64),
+		CancunTime:   new(uint64),
+		PragueTime:   common.NewUint64(1),
+	}
+	// At a fork boundary, excess blob gas uses the child's target.
+	parent := &types.Header{
+		BaseFee:       uint256.NewInt(1),
+		GasLimit:      30_000_000,
+		GasUsed:       15_000_000,
+		BlobGasUsed:   common.NewUint64(6 * params.GasPerBlob),
+		ExcessBlobGas: common.NewUint64(params.GasPerBlob),
+	}
+	header := &types.Header{
+		Number:                *uint256.NewInt(1),
+		Time:                  *config.PragueTime,
+		GasLimit:              parent.GasLimit,
+		BaseFee:               parent.BaseFee,
+		UncleHash:             empty.UncleHash,
+		WithdrawalsHash:       new(common.Hash),
+		ParentBeaconBlockRoot: new(common.Hash),
+		ExcessBlobGas:         common.NewUint64(params.GasPerBlob),
+		RequestsHash:          new(common.Hash),
+	}
+	limit := config.GetMaxBlobGasPerBlock(header.Time)
+	header.BlobGasUsed = &limit
+	require.NoError(t, VerifyHeaderWithParent(config, header, parent))
+
+	header.BlobGasUsed = common.NewUint64(limit + params.GasPerBlob)
+	err := VerifyHeaderWithParent(config, header, parent)
+	require.ErrorContains(t, err, "blobGasUsed")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
+
+	header.BlobGasUsed = common.NewUint64(limit - 1)
+	err = VerifyHeaderWithParent(config, header, parent)
+	require.ErrorContains(t, err, "multiple")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
+
+	header.BlobGasUsed = &limit
+	header.ExcessBlobGas = new(uint64)
+	err = VerifyHeaderWithParent(config, header, parent)
+	require.EqualError(t, err, "invalid excessBlobGas: have 0, want 131072")
+	assert.ErrorIs(t, err, rules.ErrInvalidBlock)
 }
 
 func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {
@@ -172,11 +216,11 @@ func TestNullParentBeaconBlockRootDoesNotPanic(t *testing.T) {
 	}
 	logger := log.New()
 	chainReader := consensuschain.NewReader(chainConfig, nil, nil, logger) // tx and blockReader don't care
-	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
+	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
 		return nil, nil
 	}
-	var intraBlockState state.IntraBlockState // don't care
-	var tracer tracing.Hooks                  // don't care
+	var intraBlockState state.TransactionState // don't care
+	var tracer tracing.Hooks                   // don't care
 	var eth1Engine rules.Engine
 	mergeEngine := New(eth1Engine)
 	err := mergeEngine.Initialize(chainConfig, chainReader, header, &intraBlockState, systemCallCustom, logger, &tracer)
@@ -208,7 +252,7 @@ func TestFinalizeWithdrawalStateErrorPropagates(t *testing.T) {
 	}
 	recipient := common.HexToAddress("0x2222222222222222222222222222222222222222")
 	boom := errors.New("domain read failed")
-	ibs := state.New(withdrawalErrReader{
+	ts := state.New(withdrawalErrReader{
 		StateReader: state.NewNoopReader(),
 		fail:        accounts.InternAddress(recipient),
 		err:         boom,
@@ -220,11 +264,133 @@ func TestFinalizeWithdrawalStateErrorPropagates(t *testing.T) {
 	withdrawals := []*types.Withdrawal{{Index: 7, Address: recipient, Amount: 1_000}}
 	syscall := func(accounts.Address, []byte) ([]byte, error) { return nil, nil }
 
-	_, err := mergeEngine.Finalize(chainConfig, header, ibs, nil, nil, withdrawals,
+	_, err := mergeEngine.Finalize(chainConfig, header, ts, nil, nil, withdrawals,
 		consensuschain.NewReader(chainConfig, nil, nil, logger), syscall, false, logger)
 
 	require.ErrorIs(t, err, boom)
 	require.Contains(t, err.Error(), "withdrawal 7")
+}
+
+func depositLog(t testing.TB, seed byte) (*types.Log, []byte) {
+	t.Helper()
+	event := misc.DepositABI.Events["DepositEvent"]
+	flat := make([]byte, 192)
+	for i := range flat {
+		flat[i] = seed + byte(i)
+	}
+	data, err := event.Inputs.Pack(flat[:48], flat[48:80], flat[80:88], flat[88:184], flat[184:])
+	require.NoError(t, err)
+	return &types.Log{Address: chainspec.Mainnet.Config.DepositContract, Topics: []common.Hash{event.ID}, Data: data}, flat
+}
+
+func pragueState(t testing.TB) *state.TransactionState {
+	t.Helper()
+	cfg := chainspec.Mainnet.Config
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	for _, addr := range []accounts.Address{cfg.GetWithdrawalRequestContract(), cfg.GetConsolidationRequestContract()} {
+		if err := ts.SetCode(addr, []byte{0}, tracing.CodeChangeGenesis); err != nil {
+			t.Error(err)
+		}
+	}
+	return ts
+}
+
+func TestDepositLogLayout(t *testing.T) {
+	deposit, want := depositLog(t, 1)
+	data := deposit.Data
+	require.Len(t, data, 576)
+	receipts := types.Receipts{{Logs: types.Logs{deposit}}}
+	for _, size := range []int{575, 577} {
+		deposit.Data = make([]byte, size)
+		copy(deposit.Data, data)
+		got, err := misc.ParseDepositReceipts(receipts, deposit.Address)
+		require.ErrorIs(t, err, misc.ErrInvalidDepositLog, "length %d", size)
+		require.Nil(t, got)
+	}
+	deposit.Data = data
+	for _, word := range []int{0, 32, 64, 96, 128, 160, 256, 320, 384, 512} {
+		for _, i := range []int{word, word + 31} {
+			data[i] ^= 1
+			got, err := misc.ParseDepositReceipts(receipts, deposit.Address)
+			require.ErrorIs(t, err, misc.ErrInvalidDepositLog, "byte %d", i)
+			require.Nil(t, got)
+			data[i] ^= 1
+		}
+	}
+	data[240], data[360], data[552] = 1, 2, 3
+	got, err := misc.ParseDepositReceipts(receipts, deposit.Address)
+	require.NoError(t, err)
+	clear(data)
+	require.Equal(t, &types.FlatRequest{Type: types.DepositRequestType, RequestData: want}, got)
+}
+
+func TestFinalizeDepositRequests(t *testing.T) {
+	cfg := chainspec.Mainnet.Config
+	a, first := depositLog(t, 1)
+	b, second := depositLog(t, 2)
+	c, third := depositLog(t, 3)
+	other := types.Logs{{Topics: a.Topics}, {Address: a.Address}, {Address: a.Address, Topics: []common.Hash{{}}}}
+	receipts := types.Receipts{{Logs: types.Logs{a, other[0], b}}, {}, {Status: types.ReceiptStatusSuccessful, Logs: types.Logs{other[1], c, other[2]}}}
+	want := types.FlatRequests{
+		{Type: types.DepositRequestType, RequestData: slices.Concat(first, second, third)},
+		{Type: types.WithdrawalRequestType, RequestData: []byte{1}},
+		{Type: types.ConsolidationRequestType, RequestData: []byte{2}},
+	}
+	var calls []accounts.Address
+	syscall := func(addr accounts.Address, _ []byte) ([]byte, error) {
+		calls = append(calls, addr)
+		return []byte{byte(len(calls))}, nil
+	}
+	engine := New(nil)
+	ts := pragueState(t)
+	header := &types.Header{Time: *cfg.PragueTime, RequestsHash: want.Hash()}
+	got, err := engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, false, log.New())
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, []accounts.Address{cfg.GetWithdrawalRequestContract(), cfg.GetConsolidationRequestContract()}, calls)
+
+	flat, err := misc.ParseDepositLogs(types.Logs{a, b, c}, cfg.DepositContract)
+	require.NoError(t, err)
+	require.Equal(t, &want[0], flat)
+
+	header.RequestsHash = types.FlatRequests{}.Hash()
+	empty := func(accounts.Address, []byte) ([]byte, error) { return nil, nil }
+	got, err = engine.Finalize(cfg, header, ts, nil, types.Receipts{{Logs: other}}, nil, nil, empty, false, log.New())
+	require.NoError(t, err)
+	require.Equal(t, types.FlatRequests{}, got)
+}
+
+func TestFinalizeDepositErrors(t *testing.T) {
+	cfg := chainspec.Mainnet.Config
+	header := &types.Header{Number: *uint256.NewInt(7), Time: *cfg.PragueTime}
+	valid, _ := depositLog(t, 1)
+	bad, _ := depositLog(t, 2)
+	bad.Data[0] = 1
+	receipts := types.Receipts{{Logs: types.Logs{valid, bad}}, nil, nil}
+	engine := New(nil)
+	ts := pragueState(t)
+	syscall := func(accounts.Address, []byte) ([]byte, error) {
+		t.Fatal("unexpected request syscall")
+		return nil, nil
+	}
+	got, err := engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, false, log.New())
+	require.Nil(t, got)
+	require.EqualError(t, err, fmt.Sprintf("nil receipt: block [7 0 0 0], txId 1, receipts %s", receipts))
+
+	got, err = engine.Finalize(cfg, header, ts, nil, receipts[:1], nil, nil, syscall, false, log.New())
+	require.Nil(t, got)
+	require.ErrorIs(t, err, misc.ErrInvalidDepositLog)
+	require.EqualError(t, err, "error: could not parse requests logs: unable to parse deposit data: "+misc.ErrInvalidDepositLog.Error())
+
+	got, err = engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, true, log.New())
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	header.Time = *cfg.PragueTime - 1
+	got, err = engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, false, log.New())
+	require.NoError(t, err)
+	require.Nil(t, got)
 }
 
 type blockDerivedL2 struct{}
@@ -271,10 +437,10 @@ func TestInitializeTracesTheRulesTheSystemCallResolves(t *testing.T) {
 
 			logger := log.New()
 			chainReader := consensuschain.NewReader(&chainConfig, nil, nil, logger)
-			systemCallCustom := func(accounts.Address, []byte, *state.IntraBlockState, *types.Header, bool) ([]byte, error) {
+			systemCallCustom := func(accounts.Address, []byte, *state.TransactionState, *types.Header, bool) ([]byte, error) {
 				return nil, nil
 			}
-			var intraBlockState state.IntraBlockState
+			var intraBlockState state.TransactionState
 			var eth1Engine rules.Engine
 
 			require.NoError(t, New(eth1Engine).Initialize(&chainConfig, chainReader, header,
@@ -297,14 +463,14 @@ func TestInitializeTracesHistoryStorageCall(t *testing.T) {
 		Time:       1,
 		ParentHash: common.HexToHash("0x1234"),
 	}
-	var intraBlockState state.IntraBlockState
+	var intraBlockState state.TransactionState
 	var callOrder []string
 	tracer := tracing.Hooks{
 		OnSystemCallStartV2: func(env *tracing.VMContext) {
 			callOrder = append(callOrder, "start")
 			require.NotNil(t, env)
 			require.Same(t, chainConfig, env.ChainConfig)
-			require.Same(t, &intraBlockState, env.IntraBlockState)
+			require.Same(t, &intraBlockState, env.TransactionState)
 			require.Equal(t, header.Number.Uint64(), env.BlockNumber)
 			require.Equal(t, header.Time, env.Time)
 			require.NotNil(t, env.Rules)
@@ -313,11 +479,11 @@ func TestInitializeTracesHistoryStorageCall(t *testing.T) {
 		OnSystemCallStart: func() { t.Fatal("legacy hook called when V2 is available") },
 		OnSystemCallEnd:   func() { callOrder = append(callOrder, "end") },
 	}
-	syscall := func(addr accounts.Address, data []byte, ibs *state.IntraBlockState, gotHeader *types.Header, constCall bool) ([]byte, error) {
+	syscall := func(addr accounts.Address, data []byte, ts *state.TransactionState, gotHeader *types.Header, constCall bool) ([]byte, error) {
 		callOrder = append(callOrder, "call")
 		require.Equal(t, params.HistoryStorageAddress, addr)
 		require.Equal(t, header.ParentHash[:], data)
-		require.Same(t, &intraBlockState, ibs)
+		require.Same(t, &intraBlockState, ts)
 		require.Same(t, header, gotHeader)
 		require.False(t, constCall)
 		return nil, errors.New("system call failed")

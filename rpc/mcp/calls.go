@@ -237,13 +237,18 @@ func buildTxArgs(withBlock bool) func(req mcp.CallToolRequest) ([]any, error) {
 // snippet to execute (execution/tracing/tracers/js/goja.go), so allowlisting
 // keeps a read-only MCP surface from becoming arbitrary on-node code execution.
 var allowedTracers = map[string]struct{}{
-	"callTracer":     {},
-	"prestateTracer": {},
-	"flatCallTracer": {},
-	"4byteTracer":    {},
-	"muxTracer":      {},
-	"noopTracer":     {},
+	"callTracer":              {},
+	"prestateTracer":          {},
+	"flatCallTracer":          {},
+	"4byteTracer":             {},
+	"erc7562Tracer":           {},
+	"keccak256PreimageTracer": {},
+	"muxTracer":               {},
+	"noopTracer":              {},
 }
+
+// allowedTracerNames lists allowedTracers in sorted order, for the tracer parameter and its error.
+var allowedTracerNames = strings.Join(slices.Sorted(maps.Keys(allowedTracers)), ", ")
 
 // tracerConfig returns the debug_trace* config argument. The default is
 // callTracer rather than the RPC default (struct logger) because full opcode
@@ -255,8 +260,7 @@ func tracerConfig(req mcp.CallToolRequest) (map[string]any, bool, error) {
 		return nil, false, nil
 	}
 	if _, ok := allowedTracers[tracer]; !ok {
-		allowed := slices.Sorted(maps.Keys(allowedTracers))
-		return nil, false, fmt.Errorf("unsupported tracer %q; allowed: %s", tracer, strings.Join(allowed, ", "))
+		return nil, false, fmt.Errorf("unsupported tracer %q; allowed: %s", tracer, allowedTracerNames)
 	}
 	return map[string]any{"tracer": tracer}, true, nil
 }
@@ -499,6 +503,7 @@ func rpcToolCalls() []toolCall {
 	optBlockNumberParam := param{name: "blockNumber", desc: "Block number (default: latest)", kind: pBlockNum, def: "latest"}
 	blockHashParam := param{name: "blockHash", desc: "Block hash", kind: pString, required: true}
 	txHashParam := param{name: "txHash", desc: "Transaction hash", kind: pString, required: true}
+	tracerParam := param{name: "tracer", desc: "Built-in tracer: " + allowedTracerNames + " (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"}
 	addressParam := param{name: "address", desc: "Address", kind: pString, required: true}
 	fullTxParam := param{name: "fullTransactions", desc: "Return full tx objects", kind: pBool}
 
@@ -744,7 +749,7 @@ func rpcToolCalls() []toolCall {
 			name: "debug_traceTransaction", desc: "Trace a transaction with a tracer (default: callTracer call tree)",
 			params: []param{
 				txHashParam,
-				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
+				tracerParam,
 			},
 			build: buildTraceArgs(txHashParam),
 			raw:   true,
@@ -753,7 +758,7 @@ func rpcToolCalls() []toolCall {
 			name: "debug_traceBlockByNumber", desc: "Trace all transactions in a block with a tracer (default: callTracer)",
 			params: []param{
 				blockNumberParam,
-				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
+				tracerParam,
 			},
 			build: buildTraceArgs(blockNumberParam),
 			raw:   true,
@@ -767,7 +772,7 @@ func rpcToolCalls() []toolCall {
 				{name: "value", desc: "Value (hex)", kind: pString},
 				{name: "gas", desc: "Gas limit (hex)", kind: pString},
 				{name: "blockNumber", desc: "Block number (default: latest)", kind: pString},
-				{name: "tracer", desc: "Built-in tracer: callTracer, prestateTracer, flatCallTracer, 4byteTracer, muxTracer, noopTracer (default: callTracer; empty string for raw struct logs)", kind: pString, def: "callTracer"},
+				tracerParam,
 			},
 			build: buildTraceCall,
 			raw:   true,
@@ -792,7 +797,7 @@ func rpcToolCalls() []toolCall {
 		{
 			name: "trace_filter", desc: "Search Parity-style traces by block range and addresses",
 			params: []param{
-				{name: "fromBlock", desc: "Start block (default: latest executed; earliest scans from genesis)", kind: pString},
+				{name: "fromBlock", desc: "Start block (default: latest executed; earliest scans from the lowest block the node keeps)", kind: pString},
 				{name: "toBlock", desc: "End block (default: latest executed)", kind: pString},
 				{name: "blockHash", desc: "Single block hash, instead of fromBlock and toBlock", kind: pString},
 				{name: "fromAddress", desc: "Sender address(es), single or JSON array", kind: pString},

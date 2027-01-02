@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,15 +42,28 @@ import (
 )
 
 // stubP2P satisfies p2p.P2PManager with only the host the connection handler needs.
-type stubP2P struct{ host host.Host }
+type stubP2P struct {
+	host          host.Host
+	ps            *pubsub.PubSub
+	lastUseful    map[peer.ID]time.Time
+	lostDuplicate bool
+}
 
-func (s stubP2P) Pubsub() *pubsub.PubSub                      { return nil }
+func (s stubP2P) Pubsub() *pubsub.PubSub                      { return s.ps }
 func (s stubP2P) Host() host.Host                             { return s.host }
 func (s stubP2P) SetDialPolicy(func(peer.ID) bool)            {}
+func (s stubP2P) SetRefusePolicy(func(peer.ID) bool)          {}
 func (s stubP2P) BandwidthCounter() *metrics.BandwidthCounter { return nil }
 func (s stubP2P) UDPv5Listener() *discover.UDPv5              { return nil }
 func (s stubP2P) SetENRAttSubnets(subnets []uint64)           {}
 func (s stubP2P) UpdateENRSyncNets(subnetIndex int, on bool)  {}
+func (s stubP2P) MarkPeerUseful(peer.ID)                      {}
+func (s stubP2P) PeerLastUseful(pid peer.ID) (time.Time, bool) {
+	t, ok := s.lastUseful[pid]
+	return t, ok
+}
+func (s stubP2P) PeerHeads() *p2p.PeerHeads         { return nil }
+func (s stubP2P) ConsumeDuplicateLoss(peer.ID) bool { return s.lostDuplicate }
 
 func testSentinel(t *testing.T, h host.Host) *Sentinel {
 	t.Helper()
@@ -105,8 +119,6 @@ func TestBannedPeerIsClosedInsteadOfHandshaked(t *testing.T) {
 	waitDisconnected(t, local, remote.ID())
 }
 
-// The connection callback must route through that check: onConnection is what libp2p calls,
-// and it is the only path an inbound connection takes.
 func TestOnConnectionClosesABannedPeer(t *testing.T) {
 	local, remote := connectedPair(t)
 	s := testSentinel(t, local)
@@ -117,6 +129,63 @@ func TestOnConnectionClosesABannedPeer(t *testing.T) {
 	s.onConnection(local.Network(), conns[0])
 
 	waitDisconnected(t, local, remote.ID())
+}
+
+// Closing a duplicate connection can cut a status handshake that ran over it. The peer is still
+// connected, so the handshake is retried instead of counted as a failure.
+func TestHandshakeCutByADuplicateCloseIsRetried(t *testing.T) {
+	for _, lostDuplicate := range []bool{true, false} {
+		local, remote := connectedPair(t)
+		s := testSentinel(t, local)
+		s.p2p = stubP2P{host: local, lostDuplicate: lostDuplicate}
+		calls := 0
+		kept := s.handleNewConnection(remote.ID(), network.DirOutbound, nil, func() (bool, error) {
+			calls++
+			if calls == 1 {
+				return false, errors.New("stream reset")
+			}
+			return true, nil
+		})
+		require.True(t, kept)
+		failures, _ := s.peers.RecordHandshakeFailure(remote.ID())
+		if lostDuplicate {
+			require.Equal(t, 2, calls)
+			require.Equal(t, 1, failures, "the cut handshake must not count as a failure")
+		} else {
+			require.Equal(t, 1, calls)
+			require.Equal(t, 2, failures)
+		}
+	}
+}
+
+// A status response cut while its body is read fails to decode, which ValidatePeer reports like a
+// fork mismatch. Right after a duplicate close it is retried, so the peer keeps its connection.
+func TestStatusReadCutByADuplicateCloseIsRetried(t *testing.T) {
+	local, remote := connectedPair(t)
+	s := testSentinel(t, local)
+	s.p2p = stubP2P{host: local, lostDuplicate: true}
+	calls := 0
+	kept := s.handleNewConnection(remote.ID(), network.DirOutbound, nil, func() (bool, error) {
+		calls++
+		return calls > 1, nil
+	})
+	require.True(t, kept)
+	require.Equal(t, 2, calls)
+	require.Equal(t, network.Connected, local.Network().Connectedness(remote.ID()))
+
+	kept = s.handleNewConnection(remote.ID(), network.DirOutbound, nil, func() (bool, error) { return false, nil })
+	require.False(t, kept, "a fork mismatch on the retry still disconnects the peer")
+}
+
+// A duplicate close leaves the peer connected, so a peer with no connection left is not excused.
+func TestDuplicateLossDoesNotExcuseAPeerThatIsGone(t *testing.T) {
+	local, remote := connectedPair(t)
+	s := testSentinel(t, local)
+	s.p2p = stubP2P{host: local, lostDuplicate: true}
+	require.True(t, s.ConsumeDuplicateLoss(remote.ID()))
+	require.NoError(t, local.Network().ClosePeer(remote.ID()))
+	waitDisconnected(t, local, remote.ID())
+	require.False(t, s.ConsumeDuplicateLoss(remote.ID()))
 }
 
 func TestOnConnectionLogsActualTransport(t *testing.T) {
@@ -199,6 +268,58 @@ func TestNewInstallsDialPolicy(t *testing.T) {
 	err = sentinel.Host().Connect(t.Context(), peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()})
 	require.ErrorIs(t, err, swarm.ErrGaterDisallowedConnection)
 	require.Equal(t, network.NotConnected, sentinel.Host().Network().Connectedness(remote.ID()))
+}
+
+func TestNewRejectsRefusedPeerBeforeItsConnectionOpens(t *testing.T) {
+	ethClock := getEthClock(t)
+	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	manager := newTestP2PManager(t, ethClock)
+	sentinel, err := New(t.Context(), &SentinelConfig{
+		P2PConfig: p2p.P2PConfig{
+			NetworkConfig: networkConfig,
+			BeaconConfig:  beaconConfig,
+			MaxPeerCount:  100,
+		},
+	}, ethClock, nil, nil, nil, log.New(), nil, nil, nil, manager)
+	require.NoError(t, err)
+	t.Cleanup(sentinel.cancel)
+	local := sentinel.Host()
+
+	opened := make(chan peer.ID, 4)
+	local.Network().Notify(&network.NotifyBundle{
+		ConnectedF: func(_ network.Network, conn network.Conn) { opened <- conn.RemotePeer() },
+	})
+
+	for _, transport := range []string{"/tcp/", "/quic-v1"} {
+		t.Run(transport, func(t *testing.T) {
+			info := peer.AddrInfo{ID: local.ID()}
+			for _, addr := range local.Network().ListenAddresses() {
+				if strings.Contains(addr.String(), transport) {
+					info.Addrs = append(info.Addrs, addr)
+				}
+			}
+			require.NotEmpty(t, info.Addrs)
+			newRemote := func() host.Host {
+				remote, err := libp2p.New(libp2p.NoListenAddrs)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, remote.Close()) })
+				return remote
+			}
+
+			refused, accepted := newRemote(), newRemote()
+			sentinel.peers.SetBanStatus(refused.ID(), true)
+			_ = refused.Connect(t.Context(), info)
+			require.NoError(t, accepted.Connect(t.Context(), info))
+
+			select {
+			case pid := <-opened:
+				require.Equal(t, accepted.ID(), pid, "the refused peer opened a connection")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the accepted peer did not open a connection")
+			}
+			require.Empty(t, opened)
+		})
+	}
 }
 
 func TestHandshakeFailuresDoNotRefuseThePeersLaterConnection(t *testing.T) {

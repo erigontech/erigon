@@ -17,7 +17,6 @@
 package executiontests
 
 import (
-	"crypto/ecdsa"
 	"math/big"
 	"testing"
 
@@ -26,10 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
@@ -80,24 +76,6 @@ func baseFeePaid(chainPack *blockgen.ChainPack, i int) uint256.Int {
 	return *uint256.NewInt(chainPack.Receipts[0][i].GasUsed * chainPack.TopBlock.BaseFee().Uint64())
 }
 
-// importSerially imports the block with serial execution and checks the resulting state.
-func importSerially(t *testing.T, gspec *types.Genesis, key *ecdsa.PrivateKey, chainPack *blockgen.ChainPack, check func(t *testing.T, st *state.IntraBlockState)) {
-	t.Helper()
-	prevParallel := dbg.Exec3Parallel
-	t.Cleanup(func() { dbg.Exec3Parallel = prevParallel })
-	t.Run("serial", func(t *testing.T) {
-		dbg.Exec3Parallel = false
-		m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(key))
-		require.NoError(t, m.InsertChain(chainPack))
-		require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-			st := state.New(m.NewStateReader(tx))
-			defer st.Close()
-			check(t, st)
-			return nil
-		}))
-	})
-}
-
 // An empty burnt-fee recipient is touched by a zero-value CALL in a tx that pays
 // it a base fee. The fee is credited before the end-of-tx EIP-161 sweep, so the
 // account survives with its storage.
@@ -120,7 +98,7 @@ func TestBurntFeeKeepsTouchedEmptyRecipient(t *testing.T) {
 			keys := revivalKeys(t, alloc, 1)
 			gspec := &types.Genesis{Config: burntFeeConfig(tc.config), GasLimit: 30_000_000, Alloc: alloc}
 			chainPack := buildBlockSerially(t, gspec, keys, common.Address{1}, 10_000_000_000, []revivalCall{{to: toucher}})
-			check := func(t *testing.T, st *state.IntraBlockState) {
+			check := func(t *testing.T, st *state.TransactionState) {
 				balance, err := st.GetBalance(accounts.InternAddress(burntRecipient))
 				require.NoError(t, err)
 				require.Equal(t, baseFeePaid(chainPack, 0), balance)
@@ -128,7 +106,6 @@ func TestBurntFeeKeepsTouchedEmptyRecipient(t *testing.T) {
 					require.Equal(t, *uint256.NewInt(1), storageAt(t, st, burntRecipient, 1))
 				}
 			}
-			importSerially(t, gspec, keys[0], chainPack, check)
 			importInParallel(t, gspec, keys[0], chainPack, check)
 		})
 	}
@@ -177,7 +154,7 @@ func TestBurntFeeBurnedWithDestroyedRecipient(t *testing.T) {
 				{to: tc.destroy},
 				{to: common.HexToAddress("0xbeef")},
 			})
-			check := func(t *testing.T, st *state.IntraBlockState) {
+			check := func(t *testing.T, st *state.TransactionState) {
 				recipient := accounts.InternAddress(tc.recipient)
 				balance, err := st.GetBalance(recipient)
 				require.NoError(t, err)
@@ -190,7 +167,6 @@ func TestBurntFeeBurnedWithDestroyedRecipient(t *testing.T) {
 				require.Equal(t, accounts.EmptyCodeHash, codeHash)
 				require.Equal(t, uint256.Int{}, storageAt(t, st, tc.recipient, 1))
 			}
-			importSerially(t, gspec, keys[0], chainPack, check)
 			importInParallel(t, gspec, keys[0], chainPack, check)
 		})
 	}
@@ -206,13 +182,12 @@ func TestZeroBaseFeeRemovesEmptyBurntRecipient(t *testing.T) {
 	gspec := &types.Genesis{Config: burntFeeConfig(pragueConfig()), GasLimit: 30_000_000, Alloc: alloc, BaseFee: uint256.NewInt(0)}
 	chainPack := buildBlockSerially(t, gspec, keys, common.Address{1}, 1, []revivalCall{{to: common.HexToAddress("0xbeef")}})
 	require.True(t, chainPack.TopBlock.BaseFee().IsZero())
-	check := func(t *testing.T, st *state.IntraBlockState) {
+	check := func(t *testing.T, st *state.TransactionState) {
 		exists, err := st.Exist(accounts.InternAddress(burntRecipient))
 		require.NoError(t, err)
 		require.False(t, exists)
 		require.Equal(t, uint256.Int{}, storageAt(t, st, burntRecipient, 1))
 	}
-	importSerially(t, gspec, keys[0], chainPack, check)
 	importInParallel(t, gspec, keys[0], chainPack, check)
 }
 
@@ -263,7 +238,7 @@ func TestFeeRevivingTouchedRecipientIsVisibleToLaterReads(t *testing.T) {
 				tip.Sub(tip, chainPack.TopBlock.BaseFee())
 				return *tip.Mul(tip, uint256.NewInt(chainPack.Receipts[0][i].GasUsed))
 			}
-			check := func(t *testing.T, st *state.IntraBlockState) {
+			check := func(t *testing.T, st *state.TransactionState) {
 				var balance uint256.Int
 				for i, call := range calls {
 					if call.to == observer {
@@ -283,7 +258,6 @@ func TestFeeRevivingTouchedRecipientIsVisibleToLaterReads(t *testing.T) {
 				}
 				require.Equal(t, *uint256.NewInt(1), storageAt(t, st, recipient, 1))
 			}
-			importSerially(t, gspec, keys[0], chainPack, check)
 			for range importRepeats() {
 				importInParallel(t, gspec, keys[0], chainPack, check)
 			}
@@ -323,7 +297,7 @@ func TestBurntFeeIsVisibleToLaterBalanceReads(t *testing.T) {
 			}
 			gspec := &types.Genesis{Config: burntFeeConfig(tc.config), GasLimit: txCount * 1_000_000, Alloc: alloc}
 			chainPack := buildBlockSerially(t, gspec, keys, common.Address{1}, 10_000_000_000, calls)
-			check := func(t *testing.T, st *state.IntraBlockState) {
+			check := func(t *testing.T, st *state.TransactionState) {
 				balance := *uint256.NewInt(initialBalance)
 				for i, call := range calls {
 					if call.to == observer {
@@ -340,7 +314,6 @@ func TestBurntFeeIsVisibleToLaterBalanceReads(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, balance, final)
 			}
-			importSerially(t, gspec, keys[0], chainPack, check)
 			for range importRepeats() {
 				importInParallel(t, gspec, keys[0], chainPack, check)
 			}

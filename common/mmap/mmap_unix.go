@@ -32,6 +32,19 @@ import (
 
 var osPageSize = uintptr(os.Getpagesize())
 
+// OpenScratch maps the first size bytes of f for temporary use.
+// The size must be positive. The file must be open for reading and writing
+// and already contain at least size bytes.
+//
+// After OpenScratch succeeds, you may close f and keep using the view.
+// To release it, call [Scratch.Unmap] on the original slice.
+func OpenScratch(f *os.File, size int) (Scratch, error) {
+	m, err := OpenRw(f, size)
+	return Scratch(m), err
+}
+
+func (m *Scratch) Unmap() error { return (*Rw)(m).Unmap() }
+
 // pageAligned returns the sub-slice of m starting at a page boundary, which is
 // what madvise(2) requires of its address. The tail is left alone: the kernel
 // rounds the length up to a whole page, and mmap only ever hands out whole pages.

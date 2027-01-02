@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -27,11 +28,195 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
+
+func TestFindEpochRootEmptyEpochZero(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	a := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+	require.ErrorContains(t, db.View(t.Context(), func(tx kv.Tx) error {
+		_, _, err := a.findEpochRoot(tx, 0)
+		return err
+	}), "no block found for epoch 0")
+}
+
+func TestFindEpochRootBoundsEpoch(t *testing.T) {
+	root := common.Hash{1}
+	for _, tt := range []struct {
+		name  string
+		slot  uint64
+		found bool
+	}{
+		{name: "first slot", slot: 32, found: true},
+		{name: "last slot", slot: 63, found: true},
+		{name: "previous epoch", slot: 31},
+		{name: "next epoch", slot: 64},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			a := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.MarkRootCanonical(tx, tt.slot, root)
+			}))
+
+			var gotRoot common.Hash
+			var gotSlot uint64
+			err := db.View(t.Context(), func(tx kv.Tx) (err error) {
+				gotRoot, gotSlot, err = a.findEpochRoot(tx, 1)
+				return err
+			})
+			if !tt.found {
+				require.ErrorContains(t, err, "no block found for epoch 1")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, root, gotRoot)
+			require.Equal(t, tt.slot, gotSlot)
+		})
+	}
+}
+
+func TestGetLighthouseValidatorInclusionRejectsOverflow(t *testing.T) {
+	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	var lowestAvailableSlot uint64 = math.MaxUint64
+	fcu.LowestAvailableSlotVal = &lowestAvailableSlot
+	for _, path := range []string{
+		"/lighthouse/validator_inclusion/576460752303423492/global",
+		"/lighthouse/validator_inclusion/576460752303423492/0",
+	} {
+		t.Run(path, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody)
+			handler.mux.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusNotFound, recorder.Code)
+			require.Contains(t, recorder.Body.String(), "epoch slot range overflows")
+		})
+	}
+}
+
+func TestPostAttestationRewardsRejectsMaxEpoch(t *testing.T) {
+	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/rewards/attestations/18446744073709551615", http.NoBody)
+	handler.mux.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusNotFound, recorder.Code)
+	require.Contains(t, recorder.Body.String(), "epoch is in the future")
+}
+
+func requireAttestationRewardsFinalized(t *testing.T, recorder *httptest.ResponseRecorder, want bool) {
+	t.Helper()
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	var response struct {
+		Finalized *bool `json:"finalized"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	require.NotNil(t, response.Finalized)
+	require.Equal(t, want, *response.Finalized)
+}
+
+func TestPostAttestationRewardsFinalized(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	lastSlot := blocks[len(blocks)-1].Block.Slot
+	roots := make(map[uint64]common.Hash, len(blocks))
+	for _, block := range blocks {
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		fcu.HeadVal = root
+		fcu.StateAtBlockRootVal[root] = postState
+		roots[block.Block.Slot] = root
+	}
+	fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
+		if slot > lastSlot {
+			return forkchoice.ForkChoiceNode{Root: root}
+		}
+		for roots[slot] == (common.Hash{}) {
+			slot--
+		}
+		return forkchoice.ForkChoiceNode{Root: roots[slot]}
+	}
+	setFinalized := func(slot uint64, root common.Hash) {
+		fcu.FinalizedSlotVal = slot
+		fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: slot / handler.beaconChainCfg.SlotsPerEpoch, Root: root}
+	}
+	writeFinalizedCheckpoint(t, db, handler.beaconChainCfg, 160, 192, 1)
+
+	recentSlot, historicalSlot := uint64(64), uint64(160)
+	for _, path := range []struct {
+		name                string
+		lowestAvailableSlot *uint64
+	}{
+		{name: "recent", lowestAvailableSlot: &recentSlot},
+		{name: "historical", lowestAvailableSlot: &historicalSlot},
+	} {
+		for _, tc := range []struct {
+			epoch         uint64
+			headSlot      uint64
+			finalizedSlot uint64
+			finalizedRoot common.Hash
+			want          bool
+		}{
+			{epoch: 4, headSlot: 160, finalizedSlot: 64, want: false},
+			{epoch: 4, headSlot: 160, finalizedSlot: 160, want: false},
+			{epoch: 4, headSlot: 160, finalizedSlot: 160, finalizedRoot: fcu.HeadVal, want: false},
+			{epoch: 4, headSlot: 160, finalizedSlot: 192, finalizedRoot: common.Hash{1}, want: false},
+			{epoch: 4, headSlot: 160, finalizedSlot: 192, finalizedRoot: fcu.HeadVal, want: true},
+			{epoch: 3, headSlot: 160, finalizedSlot: 128, want: false},
+			{epoch: 3, headSlot: 160, finalizedSlot: 160, want: true},
+			{epoch: 3, headSlot: 159, finalizedSlot: 160, finalizedRoot: common.Hash{1}, want: true},
+			{epoch: 2, headSlot: 160, finalizedSlot: 160, want: true},
+		} {
+			t.Run(fmt.Sprintf("%s epoch %d head slot %d finalized slot %d head finalized %t", path.name, tc.epoch, tc.headSlot, tc.finalizedSlot, tc.finalizedRoot == fcu.HeadVal), func(t *testing.T) {
+				fcu.LowestAvailableSlotVal = path.lowestAvailableSlot
+				fcu.HeadSlotVal = tc.headSlot
+				setFinalized(tc.finalizedSlot, tc.finalizedRoot)
+				requireAttestationRewardsFinalized(t, postAttestationRewards(t, handler, tc.epoch), tc.want)
+			})
+		}
+	}
+
+	t.Run("canonical rows behind the head", func(t *testing.T) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.TruncateCanonicalChain(tx, 141)
+		}))
+		fcu.LowestAvailableSlotVal = &recentSlot
+		fcu.HeadSlotVal = lastSlot
+		setFinalized(160, fcu.HeadVal)
+		requireAttestationRewardsFinalized(t, postAttestationRewards(t, handler, 3), false)
+	})
+}
+
+func TestPostAttestationRewardsFinalizedPhase0(t *testing.T) {
+	_, _, postState := tests.GetPhase0Random()
+	finalized := postState.FinalizedCheckpoint().Epoch
+	startSlot := postState.BeaconConfig().RoundSlotToEpoch(postState.Slot())
+	endSlot := startSlot + postState.BeaconConfig().SlotsPerEpoch
+
+	for _, tc := range []struct {
+		finalizedSlot uint64
+		want          bool
+	}{
+		{finalizedSlot: startSlot, want: false},
+		{finalizedSlot: endSlot, want: true},
+	} {
+		t.Run(fmt.Sprintf("finalized slot %d", tc.finalizedSlot), func(t *testing.T) {
+			recorder := postAntiquatedAttestationRewards(t, clparams.Phase0Version, finalized, finalized, tc.finalizedSlot)
+			requireAttestationRewardsFinalized(t, recorder, tc.want)
+		})
+	}
+}
 
 func TestGetBlockRewards(t *testing.T) {
 	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
@@ -86,6 +271,112 @@ func TestGetBlockRewards(t *testing.T) {
 			out, err := io.ReadAll(resp.Body)
 			require.NoError(t, err)
 			require.Equal(t, c.expectedResp, string(out))
+		})
+	}
+}
+
+func TestGetBlockRewardsArchiveRejectsNoncanonicalRoot(t *testing.T) {
+	db, blocks, _, pre, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	fcu.FinalizedSlotVal = post.Slot() + 1
+	readWithoutExecutionBodies(t, h, db, pre)
+	canonicalRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Root: canonicalRoot}
+	for _, blockID := range []string{common.Hash(canonicalRoot).Hex(), fmt.Sprint(post.Slot()), "finalized"} {
+		status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+blockID)
+		require.Equal(t, http.StatusOK, status, "block %s: %s", blockID, body)
+		require.Contains(t, body, `"finalized":true`)
+	}
+
+	sideRoot, err := writeNoncanonicalHeader(t, db, post.Slot()).HashSSZ()
+	require.NoError(t, err)
+	status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
+	require.Equal(t, http.StatusNotFound, status, body)
+	require.Contains(t, body, "state not found")
+
+	// From LowestAvailableSlot on, fork choice has the rewards of the noncanonical block.
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{sideRoot: {Attestations: 7}}
+	for _, tc := range []struct {
+		lowestAvailableSlot uint64
+		status              int
+	}{
+		{post.Slot(), http.StatusOK},
+		{post.Slot() + 1, http.StatusNotFound},
+	} {
+		fcu.LowestAvailableSlotVal = &tc.lowestAvailableSlot
+		status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
+		require.Equal(t, tc.status, status, "lowest available slot %d: %s", tc.lowestAvailableSlot, body)
+	}
+}
+
+func TestPostSyncCommitteeRewardsMissingExecutionBody(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Block
+	var err error
+	fcu.HeadVal, err = block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = block.Slot
+	fcu.FinalizedSlotVal = math.MaxInt64
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 99999999, Root: fcu.HeadVal}
+	fcu.JustifiedCheckpointVal = solid.Checkpoint{Epoch: fcu.HeadSlotVal / 32, Root: fcu.HeadVal}
+	handler.blockReader = noFullReadReader{handler.blockReader, t}
+
+	path := "/eth/v1/beacon/rewards/sync_committee/" + fcu.HeadVal.Hex()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["1","4"]`))
+	req.Header.Set("Content-Type", "application/json")
+	got := httptest.NewRecorder()
+	handler.ServeHTTP(got, req)
+
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	require.Equal(t, `{"data":[{"validator_index":"1","reward":"-698"},{"validator_index":"4","reward":"-698"}],"execution_optimistic":false,"finalized":true}`+"\n", got.Body.String())
+}
+
+type activeBalanceStore struct {
+	forkchoice.ForkChoiceStorage
+}
+
+func (activeBalanceStore) TotalActiveBalance(common.Hash) (uint64, bool) {
+	return 256 * clparams.MainnetBeaconConfig.MaxEffectiveBalance, true
+}
+
+func TestPostSyncCommitteeRewardsImportedBlock(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root] = block
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	fcu.FinalizedSlotVal = block.Block.Slot
+	fcu.GetSyncCommitteesVal[handler.beaconChainCfg.SyncCommitteePeriod(block.Block.Slot)] = [2]*solid.SyncCommittee{postState.CurrentSyncCommittee(), postState.NextSyncCommittee()}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHeaderSlot(tx, root, block.Block.Slot)
+	}))
+	handler.forkchoiceStore = activeBalanceStore{fcu}
+	stored := handler.blockReader.(*tests.MockBlockReader)
+	validated := map[common.Hash]execution_client.PayloadStatus{root: execution_client.PayloadStatusValidated}
+
+	for _, tc := range []struct {
+		name       string
+		reader     freezeblocks.BeaconSnapshotReader
+		statuses   map[common.Hash]execution_client.PayloadStatus
+		optimistic bool
+	}{
+		{name: "not in the block store", reader: stored},
+		{name: "no execution body", reader: executionBodyPrunedBlockReader{stored}, optimistic: true},
+		{name: "no execution body, validated", reader: executionBodyPrunedBlockReader{stored}, statuses: validated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler.blockReader = tc.reader
+			fcu.PayloadStatusByRootMap = tc.statuses
+			path := "/eth/v1/beacon/rewards/sync_committee/" + common.Hash(root).Hex()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(`["1"]`))
+			got := httptest.NewRecorder()
+			handler.ServeHTTP(got, req)
+
+			require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+			require.Contains(t, got.Body.String(), `"validator_index":"1"`)
+			require.Contains(t, got.Body.String(), fmt.Sprintf(`"execution_optimistic":%t,"finalized":false`, tc.optimistic))
 		})
 	}
 }
@@ -158,6 +449,33 @@ func TestPostSyncCommitteeRewards(t *testing.T) {
 			}
 			// Compare the response with the expected result
 			require.Equal(t, c.expected, string(out))
+		})
+	}
+}
+
+func TestPostRewardsWhitespaceBody(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Block
+	var err error
+	fcu.HeadVal, err = block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = block.Slot
+	fcu.FinalizedSlotVal = math.MaxInt64
+
+	for _, path := range []string{
+		"/eth/v1/beacon/rewards/sync_committee/head",
+		"/eth/v1/beacon/rewards/attestations/3",
+	} {
+		t.Run(path, func(t *testing.T) {
+			post := func(body string) string {
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body)))
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				return recorder.Body.String()
+			}
+			all := post("")
+			require.Contains(t, all, `"validator_index":"255"`)
+			require.Equal(t, all, post(" \n"))
 		})
 	}
 }

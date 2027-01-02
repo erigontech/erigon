@@ -18,6 +18,7 @@ package solid
 
 import (
 	"encoding/json"
+	"fmt"
 	"math/bits"
 	"runtime"
 	"slices"
@@ -139,13 +140,23 @@ func (u *ParticipationBitList) Cap() int {
 	return u.c
 }
 
+func (u *ParticipationBitList) checkLimit(length int) error {
+	if length > u.c {
+		return fmt.Errorf("participation list length exceeds limit: %d > %d", length, u.c)
+	}
+	return nil
+}
+
 func (u *ParticipationBitList) HashSSZ() ([32]byte, error) {
-	depth := GetDepth((uint64(u.c) + 31) / 32)
+	if err := u.checkLimit(u.l); err != nil {
+		return [32]byte{}, err
+	}
+	depth := merkle_tree.GetDepth((uint64(u.c) + 31) / 32)
 	baseRoot := [32]byte{}
 	if u.l == 0 {
 		copy(baseRoot[:], merkle_tree.ZeroHashes[depth][:])
 	} else {
-		err := u.getBaseHash(baseRoot[:], depth)
+		err := u.getBaseHash(baseRoot[:], u.Bytes(), depth)
 		if err != nil {
 			return baseRoot, err
 		}
@@ -154,16 +165,34 @@ func (u *ParticipationBitList) HashSSZ() ([32]byte, error) {
 	return crypto.Sha256(baseRoot[:], lengthRoot[:]), nil
 }
 
+// HashSSZProgressive merkleizes each subtree of 1, 4, 16, ... chunks and chains their roots from the last one.
 func (u *ParticipationBitList) HashSSZProgressive() ([32]byte, error) {
-	return merkle_tree.ProgressiveBasicListRoot(u.Bytes(), uint64(u.l))
+	var subtreeRoots [][32]byte
+	data := u.Bytes()
+	for depth := uint8(0); len(data) > 0; depth += 2 {
+		size := min(len(data), length.Hash<<depth)
+		var root [32]byte
+		if err := u.getBaseHash(root[:], data[:size], depth); err != nil {
+			return [32]byte{}, err
+		}
+		subtreeRoots = append(subtreeRoots, root)
+		data = data[size:]
+	}
+	var root [32]byte
+	for _, left := range slices.Backward(subtreeRoots) {
+		root = crypto.Sha256(left[:], root[:])
+	}
+	lengthRoot := merkle_tree.Uint64Root(uint64(u.l))
+	return crypto.Sha256(root[:], lengthRoot[:]), nil
 }
 
 // participationSubtreeChunks is the number of chunks one goroutine hashes. Larger subtrees lower the
 // parallelism; down to 1024 chunks, smaller ones only add goroutines.
 const participationSubtreeChunks = 4096
 
-func (u *ParticipationBitList) getBaseHash(out []byte, depth uint8) error {
-	u.makeBuf((u.l + length.Hash - 1) / length.Hash * length.Hash)
+// getBaseHash writes to out the root of the tree of the given depth over data.
+func (u *ParticipationBitList) getBaseHash(out, data []byte, depth uint8) error {
+	u.makeBuf((len(data) + length.Hash - 1) / length.Hash * length.Hash)
 	subtreeDepth := min(depth, merkle_tree.GetDepth(participationSubtreeChunks))
 	subtreeSize := (1 << subtreeDepth) * length.Hash
 	subtrees := (len(u.buf) + subtreeSize - 1) / subtreeSize
@@ -175,7 +204,7 @@ func (u *ParticipationBitList) getBaseHash(out []byte, depth uint8) error {
 			start := i * subtreeSize
 			// Full regions hold a power-of-two chunk count and never pad, so only the last region can append past its end.
 			region := u.buf[start:min(start+subtreeSize, len(u.buf))]
-			clear(region[copy(region, u.u[start:u.l]):])
+			clear(region[copy(region, data[start:]):])
 			return merkleizeLayers(region, roots[i*length.Hash:], 0, subtreeDepth)
 		})
 	}
@@ -203,12 +232,18 @@ func merkleizeLayers(layer, out []byte, fromDepth, toDepth uint8) error {
 // EncodeSSZ appends the underlying byte slice of the BitList to the destination byte slice.
 // It returns the resulting byte slice.
 func (u *ParticipationBitList) EncodeSSZ(dst []byte) ([]byte, error) {
+	if err := u.checkLimit(u.l); err != nil {
+		return nil, err
+	}
 	return append(dst, u.u[:u.l]...), nil
 }
 
 // DecodeSSZ replaces the underlying byte slice of the BitList with a copy of the input byte slice.
 // It then updates the length of the BitList to match the length of the new byte slice.
 func (u *ParticipationBitList) DecodeSSZ(dst []byte, _ int) error {
+	if err := u.checkLimit(len(dst)); err != nil {
+		return err
+	}
 	u.u = make([]byte, len(dst))
 	copy(u.u, dst)
 	u.l = len(dst)
@@ -260,20 +295,15 @@ func (u *ParticipationBitList) UnmarshalJSON(input []byte) error {
 	// Try spec-compliant format first: array of decimal strings.
 	var list []string
 	if err := json.Unmarshal(input, &list); err == nil {
-		u.l = len(list)
-		if cap(u.u) < u.l+32 {
-			u.u = make([]byte, u.l+32)
-		} else {
-			u.u = u.u[:u.l+32]
-		}
+		values := make([]byte, len(list))
 		for i, s := range list {
 			val, err := strconv.ParseUint(s, 10, 8)
 			if err != nil {
 				return err
 			}
-			u.u[i] = byte(val)
+			values[i] = byte(val)
 		}
-		return nil
+		return u.DecodeSSZ(values, 0)
 	}
 	// Fallback: legacy hex-encoded SSZ format.
 	var hex hexutil.Bytes

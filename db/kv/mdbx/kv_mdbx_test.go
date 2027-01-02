@@ -17,10 +17,17 @@
 package mdbx_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +40,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -57,27 +65,118 @@ func BaseCaseDB(t *testing.T) kv.RwDB {
 }
 
 func TestChaindataReadahead(t *testing.T) {
-	tests := []struct {
-		name            string
+	path := t.TempDir()
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen().Close()
+	mdbx.SetPageCacheMemory(t, 1) // the database does not fit
+	for _, test := range []struct {
 		value           string
 		wantNoReadahead bool
 	}{
-		{name: "default", wantNoReadahead: false},
-		{name: "disabled", value: "false", wantNoReadahead: true},
-		{name: "enabled", value: "true", wantNoReadahead: false},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+		{value: "", wantNoReadahead: true},
+		{value: "false", wantNoReadahead: true},
+		{value: "true", wantNoReadahead: false},
+	} {
+		t.Run("CHAINDATA_READAHEAD="+test.value, func(t *testing.T) {
 			t.Setenv("CHAINDATA_READAHEAD", test.value)
-			opts := mdbx.New(dbcfg.ChainDB, log.New())
-			require.Equal(t, test.wantNoReadahead, opts.HasFlag(mdbxgo.NoReadahead))
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen()
+			t.Cleanup(db.Close)
+			require.Equal(t, test.wantNoReadahead, envHasNoReadahead(t, db))
 		})
 	}
 
 	t.Setenv("CHAINDATA_READAHEAD", "true")
 	opts := mdbx.New(dbcfg.TxPoolDB, log.New())
 	require.True(t, opts.HasFlag(mdbxgo.NoReadahead))
+}
+
+func envHasNoReadahead(t *testing.T, db kv.RwDB) bool {
+	t.Helper()
+	flags, err := db.(*mdbx.MdbxKV).Env().Flags()
+	require.NoError(t, err)
+	return flags&mdbxgo.NoReadahead != 0
+}
+
+func TestChaindataReadaheadDefaultFollowsDatabaseSize(t *testing.T) {
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	path := t.TempDir()
+	open := func() kv.RwDB {
+		return mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen()
+	}
+	open().Close()
+	st, err := os.Stat(filepath.Join(path, "mdbx.dat"))
+	require.NoError(t, err)
+	dbSize := uint64(st.Size())
+	require.NotZero(t, dbSize)
+
+	for _, tc := range []struct {
+		memory          uint64
+		wantNoReadahead bool
+	}{
+		{memory: 2 * dbSize, wantNoReadahead: false},
+		{memory: 2*dbSize - 1, wantNoReadahead: true},
+	} {
+		t.Run(fmt.Sprintf("memory %d, database %d", tc.memory, dbSize), func(t *testing.T) {
+			mdbx.SetPageCacheMemory(t, tc.memory)
+			db := open()
+			t.Cleanup(db.Close)
+			require.Equal(t, tc.wantNoReadahead, envHasNoReadahead(t, db))
+		})
+	}
+}
+
+func TestChaindataReadaheadAddFlagsWins(t *testing.T) {
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	mdbx.SetPageCacheMemory(t, uint64(datasize.TB))
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB).AddFlags(mdbxgo.NoReadahead).MustOpen()
+	t.Cleanup(db.Close)
+	require.True(t, envHasNoReadahead(t, db))
+}
+
+// An Accede open takes the mode flags of a writer in another process: in-process, the second open fails.
+func TestChaindataOpenLogShowsTheAccededReadahead(t *testing.T) {
+	if path := os.Getenv("MDBX_TEST_FIRST_WRITER"); path != "" {
+		t.Setenv("CHAINDATA_READAHEAD", "false")
+		db := mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen()
+		defer db.Close()
+		fmt.Println("first writer open")
+		_, _ = io.ReadAll(os.Stdin) // hold the database until the parent closes stdin
+		return
+	}
+	path := t.TempDir()
+	firstWriter := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestChaindataOpenLogShowsTheAccededReadahead$")
+	firstWriter.Env = append(os.Environ(), "MDBX_TEST_FIRST_WRITER="+path)
+	stdin, err := firstWriter.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := firstWriter.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, firstWriter.Start())
+	t.Cleanup(func() { stdin.Close(); _ = firstWriter.Wait() })
+	for lines := bufio.NewScanner(stdout); ; {
+		require.True(t, lines.Scan(), "the first writer exited before it opened the database")
+		if lines.Text() == "first writer open" {
+			break
+		}
+	}
+
+	t.Setenv("CHAINDATA_READAHEAD", "true")
+	var logs bytes.Buffer
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	db := mdbx.New(dbcfg.ChainDB, logger).Path(path).Accede(true).MustOpen()
+	t.Cleanup(db.Close)
+	require.True(t, envHasNoReadahead(t, db), "an Accede writer takes the flags of the first writer")
+	require.Contains(t, logs.String(), "readaheadAllowed=false")
+}
+
+func TestReadaheadFits(t *testing.T) {
+	const gb = uint64(datasize.GB)
+	require.True(t, mdbx.ReadaheadFits(0, 16*gb), "a new database")
+	require.True(t, mdbx.ReadaheadFits(24*gb, 62*gb))
+	require.True(t, mdbx.ReadaheadFits(24*gb, 48*gb))
+	require.False(t, mdbx.ReadaheadFits(24*gb, 32*gb))
+	require.False(t, mdbx.ReadaheadFits(24*gb, 16*gb))
+	require.True(t, mdbx.ReadaheadFits(24*gb, 0), "unknown memory keeps readahead")
 }
 
 func BaseCase(t *testing.T) (kv.RwDB, kv.RwTx, kv.RwCursorDupSort) {
@@ -122,6 +221,21 @@ func iteration(t *testing.T, c kv.RwCursorDupSort, start []byte, val []byte) ([]
 	return keys, values
 }
 
+// A served request and a caller that must not wait are both refused at the read-tx limit of a local database.
+func TestBeginRoRefusesAtReadTxLimit(t *testing.T) {
+	db := mdbx.New(dbcfg.ChainDB, log.New()).InMem(t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
+	defer db.Close()
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err = db.BeginRo(kv.WithRequestAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+	_, err = db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+}
+
 func TestSeekBothRange(t *testing.T) {
 	_, _, c := BaseCase(t)
 
@@ -133,6 +247,77 @@ func TestSeekBothRange(t *testing.T) {
 	v, err = c.SeekBothRange([]byte("key3"), []byte("value3.2"))
 	require.NoError(t, err)
 	require.Equal(t, "value3.3", string(v))
+}
+
+func TestRangeWriteAtBound(t *testing.T) {
+	db := BaseCaseDB(t)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, key := range []byte{1, 3, 5} {
+			if err := tx.Put(kv.Sequence, []byte{key}, []byte{key}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	it, err := tx.Range(kv.Sequence, nil, []byte{5}, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+
+	require.True(t, it.HasNext())
+	k, _, err := it.Next()
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, k)
+	require.True(t, it.HasNext())
+	require.NoError(t, tx.Delete(kv.Sequence, []byte{3}))
+	require.False(t, it.HasNext())
+}
+
+func TestRangeReadOnly(t *testing.T) {
+	db, tx, _ := BaseCase(t)
+	require.NoError(t, tx.Commit())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ro, err := db.BeginRo(ctx)
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	for _, tc := range []struct {
+		from, to []byte
+		asc      order.By
+		want     []string
+	}{
+		{nil, nil, order.Asc, []string{"1.1", "1.3", "3.1", "3.3"}},
+		{[]byte("key1"), []byte("key3"), order.Asc, []string{"1.1", "1.3"}},
+		{[]byte("key2"), []byte("key1"), order.Desc, nil},
+		{[]byte("key1"), nil, order.Desc, []string{"1.3", "1.1"}},
+		{[]byte("key3"), []byte("key1"), order.Desc, []string{"3.3", "3.1"}},
+		{[]byte{0xff}, nil, order.Desc, []string{"3.3", "3.1", "1.3", "1.1"}},
+	} {
+		t.Run(fmt.Sprintf("%x/%t", tc.from, tc.asc), func(t *testing.T) {
+			it, err := ro.Range("Table", tc.from, tc.to, tc.asc, kv.Unlim)
+			require.NoError(t, err)
+			defer it.Close()
+			for _, suffix := range tc.want {
+				require.True(t, it.HasNext())
+				require.True(t, it.HasNext())
+				k, v, err := it.Next()
+				require.NoError(t, err)
+				require.Equal(t, "key"+suffix[:1], string(k))
+				require.Equal(t, "value"+suffix, string(v))
+			}
+			require.False(t, it.HasNext())
+		})
+	}
+
+	it, err := ro.Range("Table", nil, nil, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+	cancel()
+	_, _, err = it.Next()
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestRange(t *testing.T) {
@@ -199,6 +384,142 @@ func TestRange(t *testing.T) {
 		}
 		require.Equal(t, 2, cnt)
 	})
+}
+
+func TestRangeDupSortReadOnly(t *testing.T) {
+	db, tx, _ := BaseCase(t)
+	require.NoError(t, tx.Put("Table", []byte("key4"), []byte{}))
+	require.NoError(t, tx.Put("Table", []byte{}, []byte("empty")))
+	require.NoError(t, tx.Commit())
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	for _, tc := range []struct {
+		key  []byte
+		from []byte
+		asc  order.By
+		want []string
+	}{
+		{nil, nil, order.Asc, nil},
+		{nil, []byte("e"), order.Desc, nil},
+		{[]byte{}, nil, order.Asc, []string{"empty"}},
+		{[]byte{}, []byte("e"), order.Desc, []string{"empty"}},
+		{[]byte("key1"), nil, order.Asc, []string{"value1.1", "value1.3"}},
+		{[]byte("key1"), []byte("value1.2"), order.Asc, []string{"value1.3"}},
+		{[]byte("key1"), []byte("value1"), order.Desc, []string{"value1.3", "value1.1"}},
+		{[]byte("key1"), []byte("value1.2"), order.Desc, []string{"value1.1"}},
+		{[]byte("key1"), []byte("z"), order.Asc, nil},
+		{[]byte("key1"), []byte("a"), order.Desc, nil},
+		{[]byte("key2"), []byte("value"), order.Asc, nil},
+		{[]byte("key2"), []byte("value"), order.Desc, nil},
+		{[]byte("key1"), []byte{}, order.Asc, []string{"value1.1", "value1.3"}},
+		{[]byte("key4"), nil, order.Asc, []string{""}},
+	} {
+		t.Run(fmt.Sprintf("%#v/%#v/%t", tc.key, tc.from, tc.asc), func(t *testing.T) {
+			it, err := ro.RangeDupSort("Table", tc.key, tc.from, nil, tc.asc, kv.Unlim)
+			require.NoError(t, err)
+			defer it.Close()
+			for _, want := range tc.want {
+				require.True(t, it.HasNext())
+				k, v, err := it.Next()
+				require.NoError(t, err)
+				require.Equal(t, tc.key, k)
+				require.Equal(t, want, string(v))
+			}
+			require.False(t, it.HasNext())
+		})
+	}
+}
+
+func TestRangeDupSortInterleaved(t *testing.T) {
+	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).WithTableCfg(func(_ kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{
+			"Table": kv.TableCfgItem{Flags: kv.DupSort},
+			"Other": kv.TableCfgItem{Flags: kv.DupSort},
+		}
+	}).MapSize(128 * datasize.MB).MustOpen()
+	t.Cleanup(db.Close)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, p := range [][3]string{
+			{"Table", "key1", "value1.1"},
+			{"Table", "key1", "value1.3"},
+			{"Table", "key3", "value3.1"},
+			{"Table", "key3", "value3.3"},
+			{"Other", "key1", "other1.1"},
+			{"Other", "key1", "other1.3"},
+		} {
+			if err := tx.Put(p[0], []byte(p[1]), []byte(p[2])); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	open := func(table, key string, asc order.By) stream.KV {
+		it, err := ro.RangeDupSort(table, []byte(key), nil, nil, asc, kv.Unlim)
+		require.NoError(t, err)
+		return it
+	}
+	next := func(it stream.KV, key, value string) {
+		require.True(t, it.HasNext())
+		k, v, err := it.Next()
+		require.NoError(t, err)
+		require.Equal(t, key, string(k))
+		require.Equal(t, value, string(v))
+	}
+
+	first := open("Table", "key1", order.Asc)
+	second := open("Table", "key3", order.Asc)
+	next(first, "key1", "value1.1")
+	next(second, "key3", "value3.1")
+	first.Close()
+
+	third := open("Table", "key1", order.Desc)
+	first.Close()
+	fourth := open("Table", "key3", order.Desc)
+	next(third, "key1", "value1.3")
+	next(fourth, "key3", "value3.3")
+	next(second, "key3", "value3.3")
+	next(third, "key1", "value1.1")
+	next(fourth, "key3", "value3.1")
+	require.False(t, second.HasNext())
+	require.False(t, third.HasNext())
+	require.False(t, fourth.HasNext())
+	third.Close()
+
+	miss := open("Table", "key2", order.Asc)
+	require.False(t, miss.HasNext())
+	miss.Close()
+
+	other := open("Other", "key1", order.Asc)
+	next(other, "key1", "other1.1")
+	other.Close()
+
+	other = open("Other", "key1", order.Desc)
+	has, err := ro.Has("Other", []byte("key1"))
+	require.NoError(t, err)
+	require.True(t, has)
+	next(other, "key1", "other1.3")
+	next(other, "key1", "other1.1")
+	require.False(t, other.HasNext())
+	other.Close()
+
+	after := open("Table", "key3", order.Asc)
+	next(after, "key3", "value3.1")
+	next(after, "key3", "value3.3")
+	require.False(t, after.HasNext())
+	after.Close()
+
+	left := open("Table", "key1", order.Asc)
+	next(left, "key1", "value1.1")
+	ro.Rollback()
+	left.Close()
+	second.Close()
+	fourth.Close()
 }
 
 func TestRangeDupSort(t *testing.T) {
@@ -271,6 +592,17 @@ func TestRangeDupSort(t *testing.T) {
 	})
 }
 
+func TestRangeDupSortDescFromPrefixWithoutSuccessor(t *testing.T) {
+	_, tx, _ := BaseCase(t)
+	for _, from := range [][]byte{{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, {}} {
+		it, err := tx.RangeDupSort("Table", []byte("key1"), from, nil, order.Desc, -1)
+		require.NoError(t, err)
+		_, vals, err := stream.ToArrayKV(it)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("value1.3"), []byte("value1.1")}, vals, "from=%x", from)
+	}
+}
+
 // TestRangeRwTxInterleavedWrite verifies that Range iterators remain correct
 // when writes are interleaved with Next() calls on a read-write transaction.
 // Without cursor.Current()-based iteration, the stored raw MDBX nextK pointer
@@ -308,14 +640,14 @@ func TestRangeRwTxInterleavedWrite(t *testing.T) {
 	// Write to {3} - the key cursor is now sitting on.
 	// This triggers MDBX copy-on-write page operations that would invalidate a
 	// stored raw nextK pointer (the bug before using cursor.Current()).
-	require.NoError(t, tx.Put(table, []byte{3}, []byte{31}))
+	require.NoError(t, tx.Put(table, []byte{3}, []byte("a longer value")))
 
 	// Iterator must survive the write and reflect the updated value.
 	require.True(t, it.HasNext())
 	k, v, err = it.Next()
 	require.NoError(t, err)
 	require.Equal(t, []byte{3}, k)
-	require.Equal(t, []byte{31}, v)
+	require.Equal(t, []byte("a longer value"), v)
 
 	require.True(t, it.HasNext())
 	k, v, err = it.Next()
@@ -865,6 +1197,40 @@ func TestCloseWaitsAfterTxBegin(t *testing.T) {
 	})
 }
 
+func TestCloseRacesBeginRo(t *testing.T) {
+	for range 200 {
+		db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).MustOpen()
+		start := make(chan struct{})
+		var reads atomic.Int64
+		var wg sync.WaitGroup
+		for range 8 {
+			read := func() bool {
+				tx, err := db.BeginRo(context.Background())
+				if err != nil {
+					assert.EqualError(t, err, "db closed")
+					return false
+				}
+				defer tx.Rollback()
+				_, err = tx.GetOne(kv.Sequence, []byte("k"))
+				assert.NoError(t, err)
+				reads.Add(1)
+				return true
+			}
+			wg.Go(func() {
+				<-start
+				for read() {
+				}
+			})
+		}
+		close(start)
+		for reads.Load() < 8 { // Close only once readers are running
+			runtime.Gosched()
+		}
+		db.Close()
+		wg.Wait()
+	}
+}
+
 // u64tob converts a uint64 into an 8-byte slice.
 func u64tob(v uint64) []byte {
 	b := make([]byte, 8)
@@ -1112,27 +1478,13 @@ func TestMdbxWithSyncBytes(t *testing.T) {
 	t.Cleanup(db.Close)
 }
 
-func TestAutoRemove(t *testing.T) {
-	logger := log.New()
+func TestInMemRemovesFilesOnClose(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.New()).InMem(t.TempDir()).MustOpen()
+	dbPath := db.(*mdbx.MdbxKV).Path()
 
-	t.Run("autoRemove enabled", func(t *testing.T) {
-		db := mdbx.New(dbcfg.TemporaryDB, logger).InMem(t.TempDir()).AutoRemove(true).MustOpen()
-		mdbxDB := db.(*mdbx.MdbxKV)
-		dbPath := mdbxDB.Path()
-
-		require.DirExists(t, dbPath)
-		db.Close()
-		require.NoDirExists(t, dbPath)
-	})
-	t.Run("autoRemove disabled", func(t *testing.T) {
-		db := mdbx.New(dbcfg.TemporaryDB, logger).InMem(t.TempDir()).AutoRemove(false).MustOpen()
-		mdbxDB := db.(*mdbx.MdbxKV)
-		dbPath := mdbxDB.Path()
-
-		require.DirExists(t, dbPath)
-		db.Close()
-		require.DirExists(t, dbPath)
-	})
+	require.DirExists(t, dbPath)
+	db.Close()
+	require.NoDirExists(t, dbPath)
 }
 
 func TestTxnDpLimitFromRealPageSize(t *testing.T) {
@@ -1498,4 +1850,98 @@ func TestCursorUnknownTable(t *testing.T) {
 	defer tx.Rollback()
 	_, err = tx.Cursor("NoSuchTable")
 	require.Error(t, err)
+}
+
+func TestClearTableUnknownNameKeepsGC(t *testing.T) {
+	db := BaseCaseDB(t)
+	ctx := t.Context()
+	val := make([]byte, 1024)
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		for i := range uint64(1000) {
+			if err := tx.Put(kv.Sequence, binary.BigEndian.AppendUint64(nil, i), val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.Sequence) }))
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	gcBefore, err := tx.(*mdbx.MdbxTx).BucketStat("gc")
+	require.NoError(t, err)
+	require.NotZero(t, gcBefore.Entries)
+
+	require.ErrorContains(t, tx.ClearTable("NoSuchTable"), "table NoSuchTable not found")
+
+	gcAfter, err := tx.(*mdbx.MdbxTx).BucketStat("gc")
+	require.NoError(t, err)
+	require.Equal(t, gcBefore.Entries, gcAfter.Entries)
+}
+
+func TestSpaceDirtyWriteTxMatchesReaderScan(t *testing.T) {
+	db := BaseCaseDB(t)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for i := range 1000 {
+		require.NoError(t, tx.Put("Table", fmt.Appendf(nil, "key%04d", i), fmt.Appendf(nil, "value%04d", i)))
+	}
+
+	dirty, _, err := tx.(*mdbx.MdbxTx).SpaceDirty()
+	require.NoError(t, err)
+	scanned, err := mdbx.ScannedSpaceDirty(tx.(*mdbx.MdbxTx))
+	require.NoError(t, err)
+	require.Positive(t, dirty)
+	require.Equal(t, scanned, dirty)
+}
+
+func TestCommitCollectsMetricsOnlyForWrites(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.New()).InMem(t.TempDir()).WithMetrics().MustOpen()
+	t.Cleanup(db.Close)
+	label := string(dbcfg.TemporaryDB)
+	size := kv.MDBXGauges.DbSize.WithLabelValues(label)
+	limit := kv.MDBXGauges.TxLimit.WithLabelValues(label)
+	size.SetUint64(0)
+	limit.SetUint64(0)
+
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+	require.NoError(t, ro.(*mdbx.MdbxTx).Commit())
+	require.Zero(t, size.GetValueUint64())
+	require.Zero(t, limit.GetValueUint64())
+
+	rw, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer rw.Rollback()
+	require.NoError(t, rw.Commit())
+	require.Positive(t, size.GetValueUint64())
+	require.Positive(t, limit.GetValueUint64())
+}
+
+func TestTxnDpLimitNotBelowLibmdbxMinimum(t *testing.T) {
+	path := t.TempDir()
+	logger := log.New()
+	const dirtySpace = uint64(256*datasize.MB) / 42 // automatic budget under a 256 MiB memory limit
+	const libmdbxMinTxnDpLimit = 128
+
+	open := func(requestedPageSize datasize.ByteSize) kv.RwDB {
+		db, err := mdbx.New(dbcfg.ConsensusDB, logger).Path(path).
+			PageSize(requestedPageSize).DirtySpace(dirtySpace).Open(t.Context())
+		require.NoError(t, err)
+		return db
+	}
+
+	db := open(64 * datasize.KB)
+	db.Close()
+
+	db = open(4 * datasize.KB)
+	defer db.Close()
+	require.Equal(t, 64*datasize.KB, db.PageSize())
+
+	dpLimit, err := db.(*mdbx.MdbxKV).Env().GetOption(mdbxgo.OptTxnDpLimit)
+	require.NoError(t, err)
+	require.Equal(t, uint64(libmdbxMinTxnDpLimit), dpLimit)
 }

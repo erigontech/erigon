@@ -1,0 +1,186 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package solid
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
+)
+
+func makeTestHashes(n int, seed byte) []common.Hash {
+	hashes := make([]common.Hash, n)
+	for i := range hashes {
+		for j := range hashes[i] {
+			hashes[i][j] = byte(i*31 + j*17 + int(seed))
+		}
+		binary.BigEndian.PutUint32(hashes[i][:4], uint32(i))
+	}
+	return hashes
+}
+
+func makeTestHashList(limit int, hashes []common.Hash) HashListSSZ {
+	list := NewHashList(limit)
+	for _, h := range hashes {
+		list.Append(h)
+	}
+	return list
+}
+
+func makeTestHashVector(hashes []common.Hash) HashVectorSSZ {
+	vec := NewHashVector(len(hashes))
+	for i, h := range hashes {
+		vec.Set(i, h)
+	}
+	return vec
+}
+
+func requireHashJSONParity(t *testing.T, expected []common.Hash, item json.Marshaler) []byte {
+	t.Helper()
+
+	want, err := json.Marshal(expected)
+	require.NoError(t, err)
+
+	direct, err := item.MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, want, direct)
+
+	viaJSON, err := json.Marshal(item)
+	require.NoError(t, err)
+	require.Equal(t, want, viaJSON)
+
+	return direct
+}
+
+func TestHashListMarshalJSONParity(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 3, 17, 33, 64, 257, 8192} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			hashes := makeTestHashes(n, 0)
+			limit := max(n, 16)
+			list := makeTestHashList(limit, hashes)
+			encoded := requireHashJSONParity(t, hashes, list)
+
+			decoded := NewHashList(limit)
+			require.NoError(t, json.Unmarshal(encoded, decoded))
+			require.Equal(t, list.Bytes(), decoded.Bytes())
+		})
+	}
+}
+
+func TestHashVectorMarshalJSONParity(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 3, 17, 33, 64, 257, 8192} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			hashes := makeTestHashes(n, 0)
+			vec := makeTestHashVector(hashes)
+			encoded := requireHashJSONParity(t, hashes, vec)
+
+			decoded := NewHashVector(n)
+			require.NoError(t, json.Unmarshal(encoded, decoded))
+			require.Equal(t, vec.Bytes(), decoded.Bytes())
+		})
+	}
+}
+
+func TestHashJSONZeroAndNilBehavior(t *testing.T) {
+	var zeroList hashList
+	direct, err := zeroList.MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, []byte("[]"), direct)
+	viaJSON, err := json.Marshal(&zeroList)
+	require.NoError(t, err)
+	require.Equal(t, []byte("[]"), viaJSON)
+
+	var nilList *hashList
+	direct, err = nilList.MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, []byte("null"), direct)
+
+	var zeroVec hashVector
+	direct, err = zeroVec.MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, []byte("null"), direct)
+	viaJSON, err = json.Marshal(zeroVec)
+	require.NoError(t, err)
+	require.Equal(t, []byte("null"), viaJSON)
+
+	emptyZeroCapList := NewHashList(0)
+	requireHashJSONParity(t, []common.Hash{}, emptyZeroCapList)
+}
+
+func TestHashListAndVectorMarshalJSONIgnoresStaleBytes(t *testing.T) {
+	initial := makeTestHashes(8, 1)
+	list := makeTestHashList(16, initial)
+
+	list.Clear()
+	requireHashJSONParity(t, []common.Hash{}, list)
+
+	shorter := makeTestHashes(3, 7)
+	for _, h := range shorter {
+		list.Append(h)
+	}
+	require.Greater(t, len(list.(*hashList).u), list.Length()*length.Hash)
+	requireHashJSONParity(t, shorter, list)
+
+	dst := makeTestHashList(16, makeTestHashes(10, 2))
+	src := makeTestHashList(16, makeTestHashes(2, 11))
+	src.CopyTo(dst)
+	require.Greater(t, len(dst.(*hashList).u), dst.Length()*length.Hash)
+	requireHashJSONParity(t, makeTestHashes(2, 11), dst)
+
+	shorterJSON, err := json.Marshal(makeTestHashes(1, 19))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(shorterJSON, dst))
+	require.Greater(t, len(dst.(*hashList).u), dst.Length()*length.Hash)
+	requireHashJSONParity(t, makeTestHashes(1, 19), dst)
+
+	vec := makeTestHashVector(makeTestHashes(6, 23))
+	makeTestHashVector(shorter).CopyTo(vec)
+	require.Greater(t, len(vec.(*hashVector).u.u), vec.Length()*length.Hash)
+	requireHashJSONParity(t, shorter, vec)
+}
+
+func TestHashJSONMarshalAllocs(t *testing.T) {
+	for _, n := range []int{0, 1, 64, 256} {
+		hashes := makeTestHashes(n, 3)
+		for _, tc := range []struct {
+			name string
+			item json.Marshaler
+		}{
+			{"list", makeTestHashList(max(n, 16), hashes)},
+			{"vector", makeTestHashVector(hashes)},
+		} {
+			t.Run(fmt.Sprintf("%s_%d", tc.name, n), func(t *testing.T) {
+				allocs := testing.AllocsPerRun(100, func() {
+					out, err := tc.item.MarshalJSON()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(out) == 0 {
+						t.Fatal("MarshalJSON returned empty output")
+					}
+				})
+				require.Equal(t, float64(1), allocs)
+			})
+		}
+	}
+}

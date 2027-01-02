@@ -26,6 +26,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/golang/snappy"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -56,11 +57,6 @@ func Bytes4ToUint32(bytes4 [4]byte) uint32 {
 	return binary.BigEndian.Uint32(bytes4[:])
 }
 
-func BytesToBytes4(b []byte) (ret [4]byte) {
-	copy(ret[:], b)
-	return
-}
-
 func Uint64ToLE(i uint64) []byte {
 	buf := make([]byte, 8)
 	binary.LittleEndian.PutUint64(buf, i)
@@ -88,6 +84,23 @@ func DecompressSnappyWithLimit(data []byte, maxDecodedLen uint64) ([]byte, error
 		return nil, errSnappyDecodedTooLarge
 	}
 	return snappy.Decode(make([]byte, lenDecoded), data)
+}
+
+// AppendSnappyDecodedWithLimit is DecompressSnappyWithLimit that appends the decoded data to dst.
+// dst[:cap(dst)] and data must not overlap. On error the result holds the bytes of dst, maybe in a grown array.
+func AppendSnappyDecodedWithLimit(dst, data []byte, maxDecodedLen uint64) ([]byte, error) {
+	lenDecoded, err := snappy.DecodedLen(data)
+	if err != nil {
+		return dst, err
+	}
+	if uint64(lenDecoded) > maxDecodedLen {
+		return dst, errSnappyDecodedTooLarge
+	}
+	out := common.EnsureEnoughSize(dst, len(dst)+lenDecoded)
+	if _, err := snappy.Decode(out[len(dst):], data); err != nil {
+		return out[:len(dst)], err
+	}
+	return out, nil
 }
 
 func CompressSnappy(data []byte) []byte {
@@ -150,21 +163,17 @@ func IsBitOn(b []byte, idx int) bool {
 	return b[idx/8]&i == i
 }
 
-// IsNonStrictSupersetBitlist checks if bitlist 'a' is a non-strict superset of bitlist 'b'
+// IsNonStrictSupersetBitlist reports whether the SSZ bitlists have the same bit length
+// and a contains every bit set in b. Equal bitlists satisfy the test.
 func IsNonStrictSupersetBitlist(a, b []byte) bool {
-	// Ensure 'a' is at least as long as 'b'
-	if len(a) < len(b) {
+	if len(a) != len(b) || GetBitlistLength(a) != GetBitlistLength(b) {
 		return false
 	}
-
-	// Check each bit in 'b' to ensure it is also set in 'a'
 	for i := range b {
-		if (a[i] & b[i]) != b[i] {
+		if a[i]&b[i] != b[i] {
 			return false
 		}
 	}
-
-	// If all bits required by 'b' are present in 'a', return true
 	return true
 }
 

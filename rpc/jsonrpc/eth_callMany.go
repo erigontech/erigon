@@ -27,7 +27,6 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -55,6 +54,9 @@ type StateContext struct {
 func validateBundles(bundles []Bundle, chainID *uint256.Int) error {
 	empty := true
 	for b, bundle := range bundles {
+		if err := bundle.BlockOverride.CheckNumber(); err != nil {
+			return fmt.Errorf("bundle %d: %w", b, err)
+		}
 		for i := range bundle.Transactions {
 			if err := ethapi.CheckChainID(bundle.Transactions[i].ChainID, chainID); err != nil {
 				return fmt.Errorf("bundle %d, transaction %d: %w", b, i, err)
@@ -112,7 +114,17 @@ func setupEVMTimeout(ctx context.Context, timeout time.Duration) (context.Contex
 	}
 }
 
-func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateContext StateContext, stateOverride *ethapi.StateOverrides, timeoutMilliSecondsPtr *int64) ([][]map[string]any, error) {
+// requestGasBudget is the gas all calls of a request share, as in eth_simulateV1: return data costs
+// memory gas. --rpc.gascap=0 means no cap.
+func requestGasBudget(gasCap uint64) uint64 {
+	if gasCap == 0 {
+		return math.MaxUint64 / 2
+	}
+	return gasCap
+}
+
+func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateContext StateContext, stateOverride *ethapi.StateOverrides, timeoutMilliSecondsPtr *int64) (_ [][]map[string]any, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if err := requireBlockSelector(simulateContext.BlockNumber); err != nil {
 		return nil, err
 	}
@@ -143,17 +155,12 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 
 	defer func(start time.Time) { log.Trace("Executing EVM callMany finished", "runtime", time.Since(start)) }(time.Now())
 
-	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, simulateContext.BlockNumber, tx, api._blockReader)
+	blockNum, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, simulateContext.BlockNumber.RequireCanonical, simulateContext.BlockNumber, tx, api._blockReader)
 	if err != nil {
 		return nil, err
 	}
 
 	err = api.checkBlockHistoryAvailable(ctx, tx, blockNum)
-	if err != nil {
-		return nil, err
-	}
-
-	err = rpchelper.CheckBlockExecuted(tx, blockNum)
 	if err != nil {
 		return nil, err
 	}
@@ -195,9 +202,9 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		return nil, err
 	}
 
-	st := state.New(stateReader)
-	defer st.Close()
-	transactions.VersionedCallState(st)
+	// Each transaction runs in a fresh per-transaction state over the one shared block
+	// store; FinalizeCallTx publishes its writes there so the next one reads them.
+	bs := state.NewBlockState(nil)
 
 	header := block.HeaderNoCopy()
 
@@ -210,115 +217,138 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 	ctx, storeEVM, cleanup := setupEVMTimeout(ctx, timeout)
 	defer cleanup()
 
-	getHash := transactions.MakeBlockHashProvider(ctx, tx, api._blockReader, overrideBlockHash)
+	getHash := transactions.MakeBlockHashProvider(ctx, tx, api.viewReader(), overrideBlockHash)
 
 	blockCtx = protocol.NewEVMBlockContext(header, getHash, api.engine(), accounts.NilAddress /* author */, chainConfig)
 
-	// Get a new instance of the EVM
-	evm = vm.NewEVM(blockCtx, txCtx, st, chainConfig, vm.Config{})
-	storeEVM(evm)
 	signer := types.MakeSigner(chainConfig, blockNum, blockCtx.Time)
-	rules := evm.ChainRules()
+	rules := blockCtx.Rules(chainConfig)
 
 	// Setup the gas pool (also for unmetered requests)
 	// and apply the message.
 	gp := new(protocol.GasPool).AddGas(math.MaxUint64).AddBlobGas(math.MaxUint64)
 	for idx, txn := range replayTransactions {
-		st.SetTxContext(blockNum, idx)
 		msg, err := txn.AsMessage(*signer, block.BaseFee(), rules)
 		if err != nil {
 			return nil, err
 		}
+		cur := state.AcquireExec(stateReader, bs, blockNum, idx)
+		cur.SetNoConflictDetection()
 		txCtx = protocol.NewEVMTxContext(msg)
-		evm = vm.NewEVM(blockCtx, txCtx, evm.IntraBlockState(), chainConfig, vm.Config{})
+		evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
 		storeEVM(evm)
 		// Execute the transaction message
 		_, err = protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
 		if err != nil {
+			state.ReleasePooled(cur)
 			return nil, err
 		}
-
-		if err := ethapi.FinalizeCallTx(st, rules); err != nil {
+		if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
+			state.ReleasePooled(cur)
 			return nil, err
 		}
-
-		if evm.Cancelled() {
+		cancelled := evm.Cancelled()
+		state.ReleasePooled(cur)
+		if cancelled {
 			return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
 		}
 	}
 
-	// after replaying the txns, we want to overload the state
-	// overload state
-	st.SetTxContext(blockNum, len(replayTransactions))
-	if stateOverride != nil {
-		err = stateOverride.Override(evm.IntraBlockState(), vm.ActivePrecompiledContracts(rules), rules)
+	ret := make([][]map[string]any, len(bundles))
+
+	// The bundle calls start after the replayed transactions; each gets the next index,
+	// so it sees the ones before it.
+	txIndex := len(replayTransactions)
+	// The overrides apply after the replay: in the version map they win over the replayed writes.
+	if stateOverride != nil && len(*stateOverride) > 0 {
+		ov := state.AcquireExec(stateReader, bs, blockNum, txIndex)
+		ov.SetNoConflictDetection()
+		err := stateOverride.Override(ov, vm.ActivePrecompiledContracts(rules), rules)
+		state.ReleasePooled(ov)
 		if err != nil {
 			return nil, err
 		}
+		txIndex++
 	}
-
-	ret := make([][]map[string]any, 0)
-
-	// Every transaction of the request gets the next index, so each sees the ones before it.
-	txIndex := st.TxnIndex()
-	for _, bundle := range bundles {
+	gasBudget := requestGasBudget(api.GasCap)
+	const budgetUsedUp = "the transactions of the request used all of --rpc.gascap"
+	for bundleIdx, bundle := range bundles {
 		// first change blockContext
-		bundle.BlockOverride.OverrideBlockContext(&blockCtx, ethapi.BlockHashOverrides(overrideBlockHash))
+		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, ethapi.BlockHashOverrides(overrideBlockHash)); err != nil {
+			return nil, err
+		}
 		activePrecompiles, err := stateOverride.ActivePrecompiles(blockCtx.Rules(chainConfig))
 		if err != nil {
 			return nil, err
 		}
-		results := []map[string]any{}
+		results := make([]map[string]any, len(bundle.Transactions))
 		for i := range bundle.Transactions {
 			txn := &bundle.Transactions[i]
-			st.SetTxContext(blockNum, txIndex)
+			cur := state.AcquireExec(stateReader, bs, blockNum, txIndex)
 			txIndex++
-			if txn.Gas == nil || *txn.Gas == 0 {
-				txn.Gas = (*hexutil.Uint64)(&api.GasCap)
-			}
-			msg, err := txn.ToMessage(api.GasCap, &blockCtx.BaseFee)
-			if err != nil {
-				return nil, err
-			}
-			msg.SetSkipExecutionGasCap(true)
-			txCtx = protocol.NewEVMTxContext(msg)
-			evm = vm.NewEVM(blockCtx, txCtx, evm.IntraBlockState(), chainConfig, vm.Config{})
-			evm.SetPrecompiles(activePrecompiles)
-			storeEVM(evm)
-			result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
-			if err != nil {
-				return nil, err
-			}
+			jsonResult, rerr := func() (map[string]any, error) {
+				defer state.ReleasePooled(cur)
+				cur.SetNoConflictDetection()
+				if gasBudget == 0 {
+					return nil, clientLimitExceededError(budgetUsedUp)
+				}
+				msg, err := txn.ToMessage(gasBudget, &blockCtx.BaseFee)
+				if err != nil {
+					return nil, err
+				}
+				msg.SetSkipExecutionGasCap(true)
+				txCtx = protocol.NewEVMTxContext(msg)
+				txBlockCtx := blockCtx
+				txn.ZeroUnpricedBlobBaseFee(&txBlockCtx)
+				vmConfig := vm.Config{NoBaseFee: true, NoReceipts: true, NoBAL: true}
+				evm = vm.NewEVM(vm.ZeroUnpricedBaseFee(txBlockCtx, txCtx, vmConfig), txCtx, cur, chainConfig, vmConfig)
+				evm.SetPrecompiles(activePrecompiles)
+				storeEVM(evm)
+				result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
+				if err != nil {
+					if errors.Is(err, protocol.ErrIntrinsicGas) && msg.Gas() == gasBudget {
+						return nil, clientLimitExceededError(budgetUsedUp)
+					}
+					return nil, err
+				}
 
-			if err := ethapi.FinalizeCallTx(st, rules); err != nil {
-				return nil, err
-			}
+				if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
+					return nil, err
+				}
 
-			// If the timer caused an abort, return an appropriate error message
-			if evm.Cancelled() {
-				return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
-			}
-			jsonResult := make(map[string]any)
-			if result.Err != nil {
-				if len(result.Revert()) > 0 {
-					revertErr := ethapi.NewRevertError(result)
-					jsonResult["error"] = map[string]any{
-						"message": revertErr.Error(),
-						"data":    revertErr.ErrorData(),
+				// If the timer caused an abort, return an appropriate error message
+				if evm.Cancelled() {
+					return nil, fmt.Errorf("execution aborted (timeout = %v)", timeout)
+				}
+				gasBudget -= result.ReceiptGasUsed
+				if len(result.ReturnData) > api.ReturnDataLimit {
+					return nil, fmt.Errorf("call returned result on length %d exceeding --rpc.returndata.limit %d", len(result.ReturnData), api.ReturnDataLimit)
+				}
+				jsonResult := make(map[string]any)
+				if result.Err != nil {
+					if len(result.Revert()) > 0 {
+						revertErr := ethapi.NewRevertError(result)
+						jsonResult["error"] = map[string]any{
+							"message": revertErr.Error(),
+							"data":    revertErr.ErrorData(),
+						}
+					} else {
+						jsonResult["error"] = result.Err.Error()
 					}
 				} else {
-					jsonResult["error"] = result.Err.Error()
+					jsonResult["value"] = hex.EncodeToString(result.Return())
 				}
-			} else {
-				jsonResult["value"] = hex.EncodeToString(result.Return())
+				return jsonResult, nil
+			}()
+			if rerr != nil {
+				return nil, rerr
 			}
-
-			results = append(results, jsonResult)
+			results[i] = jsonResult
 		}
 
 		blockCtx.BlockNumber++
 		blockCtx.Time++
-		ret = append(ret, results)
+		ret[bundleIdx] = results
 	}
 
 	return ret, err

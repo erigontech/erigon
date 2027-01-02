@@ -45,7 +45,13 @@ type fileDataProvider struct {
 	mmapData   mmap.Ro          // mmap'd file content
 	wg         *errgroup.Group
 	discarded  int
+	prefetched int
 }
+
+const (
+	spillPrefetch     = 2 << 20
+	spillPrefetchCall = 128 << 10
+)
 
 // mmapBytesReader tracks position for reading from mmap'd data
 type mmapBytesReader struct {
@@ -92,6 +98,7 @@ func FlushToDisk(logPrefix string, b Buffer, tmpdir string, lvl log.Lvl) (dataPr
 	provider := &fileDataProvider{wg: &errgroup.Group{}}
 	provider.file, err = sortAndFlush(b, tmpdir)
 	if err != nil {
+		provider.Dispose()
 		return nil, err
 	}
 	_, fName := filepath.Split(provider.file.Name())
@@ -133,6 +140,14 @@ func (p *fileDataProvider) Next() ([]byte, []byte, error) {
 		_ = discardSpillRange(p.file, p.mmapData, p.discarded, end)
 		p.discarded = end
 	}
+	if pos := p.mmapReader.pos; pos < len(p.mmapData) && p.prefetched < len(p.mmapData) && pos+spillPrefetch/2 >= p.prefetched {
+		start := max(p.prefetched, pos/os.Getpagesize()*os.Getpagesize())
+		end := min(start+spillPrefetch, len(p.mmapData))
+		for off := start; off < end; off += spillPrefetchCall {
+			_ = mmap.MadviseWillNeed(p.mmapData[off:min(off+spillPrefetchCall, end)])
+		}
+		p.prefetched = end
+	}
 	key, err := readKeyField(p.mmapReader)
 	if err != nil {
 		return nil, nil, err
@@ -149,8 +164,12 @@ func (p *fileDataProvider) initMmap() error {
 	if err != nil {
 		return err
 	}
-	if fi.Size() == 0 {
-		return io.EOF
+	written, err := p.file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	if fi.Size() != written {
+		return fmt.Errorf("%s: %d of %d bytes: %w", p.file.Name(), fi.Size(), written, io.ErrUnexpectedEOF)
 	}
 	p.mmapData, err = mmap.OpenRo(p.file, int(fi.Size()))
 	if err != nil {

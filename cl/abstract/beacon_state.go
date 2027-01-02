@@ -39,15 +39,18 @@ type BeaconStateUpgradable interface {
 	UpgradeToElectra() error
 	UpgradeToFulu() error
 	UpgradeToGloas() error
+	UpgradeToHeze() error
 }
 
 type BeaconStateExtension interface {
 	SlashValidator(slashedInd uint64, whistleblowerInd *uint64) (uint64, error)
 	InitiateValidatorExit(index uint64) error
 	InitiateBuilderExit(builderIndex uint64)
-	GetActiveValidatorsIndices(epoch uint64) (indicies []uint64)
+	GetActiveValidatorsIndices(epoch uint64) (indicies []uint32)
 	GetTotalActiveBalance() uint64
-	ComputeCommittee(indicies []uint64, slot uint64, index, count uint64) ([]uint64, error)
+	CachedTargetBalances() (previous, current uint64, ok bool)
+	SetCachedTargetBalances(previous, current uint64)
+	ComputeCommittee(indicies []uint32, slot uint64, index, count uint64) ([]uint32, error)
 	GetBeaconProposerIndex() (uint64, error)
 	GetBeaconProposerIndices(epoch uint64) ([]uint64, error)
 	BaseRewardPerIncrement() uint64
@@ -55,11 +58,12 @@ type BeaconStateExtension interface {
 	SyncRewards() (proposerReward, participantReward uint64, err error)
 	CommitteeCount(epoch uint64) uint64
 	GetAttestationParticipationFlagIndicies(data *solid.AttestationData, inclusionDelay, parentSlot uint64, skipAssert bool) ([]uint8, error)
-	GetBeaconCommitee(slot, committeeIndex uint64) ([]uint64, error)
+	GetBeaconCommitee(slot, committeeIndex uint64) ([]uint32, error)
 	ComputeNextSyncCommittee() (*solid.SyncCommittee, error)
 	GetAttestingIndicies(attestation *solid.Attestation, checkBitsLength bool) ([]uint64, error)
 	GetValidatorChurnLimit() uint64
-	ValidatorIndexByPubkey(key [48]byte) (uint64, bool)
+	ValidatorIndexByPubkey(key []byte) (uint64, bool)
+	CurrentSyncCommitteeIndices() ([]uint64, error)
 	PreviousStateRoot() common.Hash
 	SetPreviousStateRoot(root common.Hash)
 	GetValidatorActivationChurnLimit() uint64
@@ -82,6 +86,8 @@ type BeaconStateExtension interface {
 	GetPayloadExpectedWithdrawals() *solid.ListSSZ[*cltypes.Withdrawal]
 	GetIndexedPayloadAttestation(payloadAttestation *cltypes.PayloadAttestation) (*cltypes.IndexedPayloadAttestation, error)
 	GetPtcWindow() *solid.VectorSSZ[solid.Uint64VectorSSZ]
+	GetValidatorPQRegistrations() *solid.ListSSZ[*solid.ValidatorPQRegistration]
+	GetBuilderPQRegistrations() *solid.ListSSZ[*solid.BuilderPQRegistration]
 	GetPTC(slot uint64) ([]uint64, error)
 	ComputePTC(slot uint64) ([]uint64, error)
 }
@@ -131,9 +137,10 @@ type BeaconStateMutator interface {
 	SetValidatorIsPreviousMatchingTargetAttester(index int, value bool) error
 	SetValidatorIsPreviousMatchingHeadAttester(index int, value bool) error
 	SetValidatorBalance(index int, balance uint64) error
+	SetValidatorBalances(indices, balances []uint64) error
 	SetRandaoMixAt(index int, mix common.Hash) error
 	SetSlashingSegmentAt(index int, segment uint64) error
-	SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags)
+	AddEpochParticipation(isCurrentEpoch bool, indices []uint64, flags cltypes.ParticipationFlags) (increments [3]uint64, newBalance uint64, err error)
 	SetValidatorAtIndex(index int, validator solid.Validator)
 
 	SetJustificationBits(justificationBits cltypes.JustificationBits)
@@ -167,6 +174,8 @@ type BeaconStateMutator interface {
 	SetBuilders(builders *solid.ListSSZ[*cltypes.Builder])
 	SetLatestExecutionPayloadBid(bid *cltypes.ExecutionPayloadBid)
 	SetPtcWindow(ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ])
+	SetValidatorPQRegistrations(registrations *solid.ListSSZ[*solid.ValidatorPQRegistration])
+	SetBuilderPQRegistrations(registrations *solid.ListSSZ[*solid.BuilderPQRegistration])
 
 	AddEth1DataVote(vote *cltypes.Eth1Data) error
 	AddValidator(validator solid.Validator, balance uint64) error
@@ -231,8 +240,8 @@ type BeaconStateMinimal interface {
 	ValidatorSet() *solid.ValidatorSet
 	PreviousEpochParticipation() *solid.ParticipationBitList
 
-	ForEachValidator(fn func(v solid.Validator, idx int, total int) bool)
-	ValidatorForValidatorIndex(index int) (solid.Validator, error)
+	ForEachValidator(fn func(v solid.ValidatorView, idx int, total int) bool)
+	ValidatorForValidatorIndex(index int) (solid.ValidatorView, error)
 
 	ForEachSlashingSegment(fn func(idx int, v uint64, total int) bool)
 	SlashingSegmentAt(pos int) uint64
@@ -261,10 +270,10 @@ type BeaconStateMinimal interface {
 //
 //go:generate mockgen -typed=true -destination=./mock_services/beacon_state_reader_mock.go -package=mock_services . BeaconStateReader
 type BeaconStateReader interface {
-	ValidatorPublicKey(index int) (common.Bytes48, error)
+	ValidatorPublicKey(index int) ([]byte, error)
 	GetDomain(domainType [4]byte, epoch uint64) ([]byte, error)
 	CommitteeCount(epoch uint64) uint64
-	ValidatorForValidatorIndex(index int) (solid.Validator, error)
+	ValidatorForValidatorIndex(index int) (solid.ValidatorView, error)
 	Version() clparams.StateVersion
 	GenesisValidatorsRoot() common.Hash
 	GetBeaconProposerIndexForSlot(slot uint64) (uint64, error)
