@@ -1189,7 +1189,7 @@ var (
 	}
 	BeaconApiVirtualHostsFlag = cli.StringSliceFlag{
 		Name:  "beacon.api.vhosts",
-		Usage: "additional exact Beacon API hostnames without ports or wildcards (any is a literal hostname)",
+		Usage: "additional exact Beacon API hostnames without ports; '*' allows any hostname (any is a literal hostname)",
 	}
 	BeaconApiAllowOriginsFlag = cli.StringSliceFlag{
 		Name:  "beacon.api.cors.allow-origins",

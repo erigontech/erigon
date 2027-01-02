@@ -2455,3 +2455,41 @@ func TestSegMetaMissingFileReturnsError(t *testing.T) {
 		})
 	}
 }
+
+func TestSegDiff(t *testing.T) {
+	dir := t.TempDir()
+	writeSegment := func(name string, words ...string) string {
+		t.Helper()
+		path := filepath.Join(dir, name+".seg")
+		c, err := seg.NewCompressor(t.Context(), t.Name(), path, dir, seg.DefaultCfg, log.LvlDebug, log.New())
+		require.NoError(t, err)
+		defer c.Close()
+		c.DisableFsync()
+		for _, word := range words {
+			require.NoError(t, c.AddWord([]byte(word)))
+		}
+		require.NoError(t, c.Compress())
+		return path
+	}
+
+	a := writeSegment("a", "A")
+	ab := writeSegment("ab", "A", "B")
+	for _, tc := range []struct {
+		name, src, dst, wantErr string
+	}{
+		{"equal", ab, writeSegment("equal", "A", "B"), ""},
+		{"source shorter", a, ab, "segment lengths differ at word 2"},
+		{"different content", ab, writeSegment("ac", "A", "C"), "segments differ at word 2"},
+		{"destination shorter", ab, a, "segment lengths differ at word 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+			err := app.Run(t.Context(), []string{"erigon", "seg", "diff", "--log.dir.disable", "--src", tc.src, "--dst", tc.dst})
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
+}

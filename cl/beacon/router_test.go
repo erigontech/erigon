@@ -163,9 +163,9 @@ func TestBeaconHTTPHostCheck(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}), beacon_router_configuration.RouterConfiguration{
 		Address:      "0.0.0.0:5555",
-		VirtualHosts: []string{"bücher.example", "xn--bcher-kva.example", " " + service, "*", "any", "port.example:5555", "[bracket]"},
+		VirtualHosts: []string{"bücher.example", "xn--bcher-kva.example", " " + service, "any", "*.example", "port.example:5555", "[bracket]"},
 	})
-	requireWarnings(t, records, "[Beacon API] Ignoring invalid --beacon.api.vhosts entry", "bücher.example", "*", "port.example:5555", "[bracket]")
+	requireWarnings(t, records, "[Beacon API] Ignoring invalid --beacon.api.vhosts entry", "bücher.example", "*.example", "port.example:5555", "[bracket]")
 	for _, tc := range []struct {
 		method, host, origin string
 		minor, status        int
@@ -180,6 +180,7 @@ func TestBeaconHTTPHostCheck(t *testing.T) {
 		{"GET", "bücher.example", "", 1, 403},
 		{"GET", "xn--bcher-kva.example", "", 1, 204},
 		{"GET", service + ":5555", "", 1, 204},
+		{"GET", "any", "", 1, 204},
 		{"GET", "port.example:5555", "", 1, 403},
 		{"GET", "[bracket]:5555", "", 1, 403},
 		{"GET", "localhost", "https://dashboard.example", 1, 204},
@@ -197,6 +198,43 @@ func TestBeaconHTTPHostCheck(t *testing.T) {
 			require.JSONEq(t, `{"code":403,"message":"host not allowed, check --beacon.api.vhosts"}`, w.Body.String())
 		}
 		require.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
+	}
+}
+
+func TestBeaconHTTPHostCheckWildcard(t *testing.T) {
+	records := captureLogs(t)
+	router := beaconRouter(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), beacon_router_configuration.RouterConfiguration{
+		Address:      "0.0.0.0:5555",
+		VirtualHosts: []string{" ", "*", "port.example:5555"},
+	})
+	requireWarnings(t, records, "[Beacon API] Ignoring invalid --beacon.api.vhosts entry", "", "port.example:5555")
+	// The router is called directly, so hosts net/http would reject reach it here.
+	for _, tc := range []struct {
+		name, method, host, origin string
+		status                     int
+	}{
+		{name: "other host", method: "GET", host: "other.example", status: 204},
+		{name: "port in host", method: "GET", host: "port.example:5555", status: 204},
+		{name: "non-ASCII host", method: "GET", host: "bücher.example", status: 204},
+		{name: "missing host", method: "GET", status: 204},
+		{name: "origin still checked", method: "POST", host: "other.example", origin: "https://dashboard.example", status: 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequestWithContext(t.Context(), tc.method, "/", nil)
+			r.Host = tc.host
+			if tc.origin != "" {
+				r.Header.Set("Origin", tc.origin)
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			require.Equal(t, tc.status, w.Code)
+			if tc.status == http.StatusForbidden {
+				require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+				require.JSONEq(t, `{"code":403,"message":"origin not allowed, check --beacon.api.cors.allow-origins and --beacon.api.cors.allow-methods"}`, w.Body.String())
+			}
+		})
 	}
 }
 

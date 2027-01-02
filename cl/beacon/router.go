@@ -73,8 +73,14 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 
 	bind, _, _ := net.SplitHostPort(routerCfg.Address)
 	hosts := []string{"localhost", bind}
+	anyHost := false
 	for _, name := range routerCfg.VirtualHosts {
 		name = strings.TrimSpace(name)
+		if name == "*" {
+			// '*' turns off the hostname check, as --http.vhosts and --authrpc.vhosts do.
+			anyHost = true
+			continue
+		}
 		if name == "" || strings.ContainsAny(name, "*:[]") || !httpguts.ValidHostHeader(name) {
 			log.Warn("[Beacon API] Ignoring invalid --beacon.api.vhosts entry", "host", name)
 			continue
@@ -95,7 +101,7 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 		protection = http.NewCrossOriginProtection()
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !allowedHost(r, hosts) {
+		if !anyHost && !allowedHost(r, hosts) {
 			beaconhttp.NewEndpointError(http.StatusForbidden, errors.New("host not allowed, check --beacon.api.vhosts")).WriteTo(w)
 			return
 		}
