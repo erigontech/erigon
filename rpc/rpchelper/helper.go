@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -161,7 +162,11 @@ func resolveBlockNumber(ctx context.Context, requireCanonical bool, blockNrOrHas
 		number := *blockNrOrHash.BlockNumber
 		switch number {
 		case rpc.LatestBlockNumber:
-			if blockNumber, ok = forkchoiceHeadNumber(tx); !ok {
+			blockNumber, hash, err = forkchoiceBlock(tx, rawdb.ReadForkchoiceHead(tx))
+			if err != nil {
+				return 0, common.Hash{}, false, false, err
+			}
+			if hash == (common.Hash{}) {
 				blockNumber = plainStateBlockNumber
 			}
 		case rpc.EarliestBlockNumber:
@@ -170,12 +175,12 @@ func resolveBlockNumber(ctx context.Context, requireCanonical bool, blockNrOrHas
 				return 0, common.Hash{}, false, false, err
 			}
 		case rpc.FinalizedBlockNumber:
-			blockNumber, err = GetFinalizedBlockNumber(tx)
+			blockNumber, hash, err = taggedForkchoiceBlock(tx, "finalized", rawdb.ReadForkchoiceFinalized(tx))
 			if err != nil {
 				return 0, common.Hash{}, false, false, err
 			}
 		case rpc.SafeBlockNumber:
-			blockNumber, err = GetSafeBlockNumber(tx)
+			blockNumber, hash, err = taggedForkchoiceBlock(tx, "safe", rawdb.ReadForkchoiceSafe(tx))
 			if err != nil {
 				return 0, common.Hash{}, false, false, err
 			}
@@ -184,12 +189,14 @@ func resolveBlockNumber(ctx context.Context, requireCanonical bool, blockNrOrHas
 		default:
 			blockNumber = uint64(number.Int64())
 		}
-		hash, ok, err = br.CanonicalHash(ctx, tx, blockNumber)
-		if err != nil {
-			return 0, common.Hash{}, false, false, err
-		}
-		if !ok {
-			return blockNumber, hash, blockNumber == plainStateBlockNumber, false, nil
+		if hash == (common.Hash{}) {
+			hash, ok, err = br.CanonicalHash(ctx, tx, blockNumber)
+			if err != nil {
+				return 0, common.Hash{}, false, false, err
+			}
+			if !ok {
+				return blockNumber, hash, blockNumber == plainStateBlockNumber, false, nil
+			}
 		}
 	} else {
 		var known, canonical bool

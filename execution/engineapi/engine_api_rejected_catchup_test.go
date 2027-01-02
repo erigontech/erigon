@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/rpc"
 )
 
 func TestEngineApiRejectedCatchupRestarts(t *testing.T) {
@@ -131,6 +132,10 @@ func TestEngineApiRejectedCatchupRestarts(t *testing.T) {
 		forkchoice, err := node.ExecutionModule.GetForkChoice(ctx)
 		require.NoError(t, err)
 		require.Equal(t, wantForkchoice, forkchoice, "rejecting a forkchoice must preserve the last accepted head, safe and finalized blocks")
+		// The latest tag is the checkpoint: the accepted head, if there is one, is not on its chain.
+		latest, err := node.RpcApiClient.GetBlockByNumber(ctx, rpc.LatestBlockNumber, false)
+		require.NoError(t, err)
+		require.Equal(t, blocks[committed-1].Hash(), latest.Hash)
 		return committed
 	}
 	committed := assertCheckpoint(t, eat, lastAccepted)

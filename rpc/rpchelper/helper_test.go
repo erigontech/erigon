@@ -18,6 +18,7 @@ package rpchelper
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -179,6 +180,92 @@ func TestResolveExecutedBlockLatestWithoutForkchoiceHead(t *testing.T) {
 	require.Equal(t, uint64(3), number)
 	require.Equal(t, hashOf(3), hash)
 	require.True(t, latest)
+}
+
+// TestForkchoiceTagsOffTheCanonicalChain checks the tags when the saved forkchoice blocks are not on the canonical
+// chain: latest follows execution, and safe and finalized are not available.
+func TestForkchoiceTagsOffTheCanonicalChain(t *testing.T) {
+	aboveExecution := common.Hash{0x03, 9}
+	for _, tc := range []struct {
+		name string
+		hash common.Hash
+	}{
+		{"another block is canonical at its number", sideHash},
+		{"no block is canonical at its number", aboveExecution},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := newExecutedChainTx(t)
+			require.NoError(t, rawdb.WriteHeaderNumber(tx, aboveExecution, 9))
+			rawdb.WriteForkchoiceHead(tx, tc.hash)
+			rawdb.WriteForkchoiceSafe(tx, tc.hash)
+			rawdb.WriteForkchoiceFinalized(tx, tc.hash)
+
+			number, hash, latest, err := ResolveExecutedBlock(t.Context(), true, byNumber(rpc.LatestBlockNumber), tx, rawdbBlockReader{})
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), number)
+			require.Equal(t, hashOf(3), hash)
+			require.True(t, latest)
+			number, err = GetLatestBlockNumber(tx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), number)
+			for _, tag := range []rpc.BlockNumber{rpc.SafeBlockNumber, rpc.FinalizedBlockNumber} {
+				_, _, _, err = ResolveExecutedBlock(t.Context(), true, byNumber(tag), tx, rawdbBlockReader{})
+				require.ErrorAs(t, err, new(*unknownBlockError), tag)
+			}
+		})
+	}
+}
+
+type canonicalReadErrorTx struct {
+	kv.TemporalTx
+	number uint64
+	err    error
+}
+
+func (tx canonicalReadErrorTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == kv.HeaderCanonical && binary.BigEndian.Uint64(key) == tx.number {
+		return nil, tx.err
+	}
+	return tx.TemporalTx.GetOne(table, key)
+}
+
+func TestForkchoiceTagsKeepReadError(t *testing.T) {
+	tx := newExecutedChainTx(t)
+	rawdb.WriteForkchoiceHead(tx, hashOf(2))
+	rawdb.WriteForkchoiceSafe(tx, hashOf(2))
+	rawdb.WriteForkchoiceFinalized(tx, hashOf(2))
+	readErr := errors.New("canonical hash read failed")
+	failing := canonicalReadErrorTx{tx, 2, readErr}
+
+	for _, tag := range []rpc.BlockNumber{rpc.LatestBlockNumber, rpc.SafeBlockNumber, rpc.FinalizedBlockNumber} {
+		_, _, _, err := ResolveExecutedBlock(t.Context(), true, byNumber(tag), failing, rawdbBlockReader{})
+		require.ErrorIs(t, err, readErr, tag)
+	}
+	for _, get := range []func(kv.Tx) (uint64, error){GetLatestBlockNumber, GetSafeBlockNumber, GetFinalizedBlockNumber} {
+		_, err := get(failing)
+		require.ErrorIs(t, err, readErr)
+	}
+
+	// An unset safe tag names the latest block in its error, so that read has to work too.
+	rawdb.WriteForkchoiceSafe(tx, common.Hash{})
+	_, err := GetSafeBlockNumber(failing)
+	require.ErrorIs(t, err, readErr)
+}
+
+func TestForkchoiceTagsReadCanonicalHashOnce(t *testing.T) {
+	tx := newExecutedChainTx(t)
+	rawdb.WriteForkchoiceHead(tx, hashOf(3))
+	rawdb.WriteForkchoiceSafe(tx, hashOf(2))
+	rawdb.WriteForkchoiceFinalized(tx, hashOf(1))
+	br := failingBlockReader{err: errors.New("second canonical hash read")}
+
+	for tag, want := range map[rpc.BlockNumber]uint64{rpc.LatestBlockNumber: 3, rpc.SafeBlockNumber: 2, rpc.FinalizedBlockNumber: 1} {
+		number, hash, latest, err := ResolveExecutedBlock(t.Context(), true, byNumber(tag), tx, br)
+		require.NoError(t, err, tag)
+		require.Equal(t, want, number)
+		require.Equal(t, hashOf(want), hash)
+		require.Equal(t, want == 3, latest)
+	}
 }
 
 func TestResolveExecutedBlockReadsOnlyGivenTx(t *testing.T) {

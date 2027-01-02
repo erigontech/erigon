@@ -3025,3 +3025,12 @@ func TestAccountAtRejectsNonCanonicalHash(t *testing.T) {
 	var coded rpc.Error
 	require.NotErrorAs(t, err, &coded, "the error must keep the default JSON-RPC code")
 }
+
+func TestCapabilitiesHeadFromOverlay(t *testing.T) {
+	t.Parallel()
+	base, m, overlayHeader := newOverlayAheadTestAPI(t)
+	result, err := newEthApiForTest(base, m.DB, nil, nil).Capabilities(m.Ctx)
+	require.NoError(t, err)
+	require.Equal(t, overlayHeader.Number.Uint64(), uint64(result.Head.Number))
+	require.Equal(t, overlayHeader.Hash(), result.Head.Hash)
+}

@@ -281,12 +281,6 @@ func TestGetBlockByNumberWithLatestTag_WithHeadHashInDb(t *testing.T) {
 	defer tx.Rollback()
 
 	latestBlockHash := common.HexToHash("0x6804117de2f3e6ee32953e78ced1db7b20214e0d8c745a03b8fecf7cc8ee76ef")
-	latestBlock, err := m.BlockReader.BlockByHash(ctx, tx, latestBlockHash)
-	if err != nil {
-		tx.Rollback()
-		t.Errorf("couldn't retrieve latest block")
-	}
-	require.NoError(t, rawdb.WriteHeaderNumber(tx, latestBlockHash, latestBlock.NonceU64()))
 	rawdb.WriteForkchoiceHead(tx, latestBlockHash)
 	if safedHeadBlock := rawdb.ReadForkchoiceHead(tx); safedHeadBlock == (common.Hash{}) {
 		tx.Rollback()
@@ -299,8 +293,7 @@ func TestGetBlockByNumberWithLatestTag_WithHeadHashInDb(t *testing.T) {
 	if err != nil {
 		t.Errorf("error retrieving block by number: %s", err)
 	}
-	expectedHash := common.HexToHash("0x71b89b6ca7b65debfd2fbb01e4f07de7bba343e6617559fa81df19b605f84662")
-	assert.Equal(t, expectedHash, *block.Hash)
+	assert.Equal(t, latestBlockHash, *block.Hash)
 }
 
 func TestGetBlockByNumberWithPendingTag(t *testing.T) {
@@ -339,19 +332,21 @@ func TestGetBlockByNumberWithPendingTag(t *testing.T) {
 func TestGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
 	forkchoices := []struct {
 		name string
-		hash common.Hash
+		hash func(orphaned *types.Block) common.Hash
 	}{
-		{"no block named", common.Hash{}},
-		{"block not stored", common.HexToHash("0xdead")},
+		{"no block named", func(*types.Block) common.Hash { return common.Hash{} }},
+		{"block not stored", func(*types.Block) common.Hash { return common.HexToHash("0xdead") }},
+		{"block not canonical", (*types.Block).Hash},
 	}
 	for _, fc := range forkchoices {
-		m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+		m, _, orphanedChain := rpcdaemontest.CreateTestExecModule(t)
+		hash := fc.hash(orphanedChain[0].Blocks[0])
 		ctx := context.Background()
 		tx, err := m.DB.BeginRw(ctx)
 		require.NoError(t, err)
 		t.Cleanup(tx.Rollback)
-		rawdb.WriteForkchoiceSafe(tx, fc.hash)
-		rawdb.WriteForkchoiceFinalized(tx, fc.hash)
+		rawdb.WriteForkchoiceSafe(tx, hash)
+		rawdb.WriteForkchoiceFinalized(tx, hash)
 		require.NoError(t, tx.Commit())
 
 		base := newBaseApiForTest(m)
@@ -440,12 +435,6 @@ func TestGetBlockByNumber_WithFinalizedTag_WithFinalizedBlockInDb(t *testing.T) 
 	defer tx.Rollback()
 
 	latestBlockHash := common.HexToHash("0x6804117de2f3e6ee32953e78ced1db7b20214e0d8c745a03b8fecf7cc8ee76ef")
-	latestBlock, err := m.BlockReader.BlockByHash(ctx, tx, latestBlockHash)
-	if err != nil {
-		tx.Rollback()
-		t.Errorf("couldn't retrieve latest block")
-	}
-	require.NoError(t, rawdb.WriteHeaderNumber(tx, latestBlockHash, latestBlock.NonceU64()))
 	rawdb.WriteForkchoiceFinalized(tx, latestBlockHash)
 	if safedFinalizedBlock := rawdb.ReadForkchoiceFinalized(tx); safedFinalizedBlock == (common.Hash{}) {
 		tx.Rollback()
@@ -458,8 +447,7 @@ func TestGetBlockByNumber_WithFinalizedTag_WithFinalizedBlockInDb(t *testing.T) 
 	if err != nil {
 		t.Errorf("error retrieving block by number: %s", err)
 	}
-	expectedHash := common.HexToHash("0x71b89b6ca7b65debfd2fbb01e4f07de7bba343e6617559fa81df19b605f84662")
-	assert.Equal(t, expectedHash, *block.Hash)
+	assert.Equal(t, latestBlockHash, *block.Hash)
 }
 
 func TestGetBlockByNumber_WithSafeTag_WithSafeBlockInDb(t *testing.T) {
@@ -470,12 +458,6 @@ func TestGetBlockByNumber_WithSafeTag_WithSafeBlockInDb(t *testing.T) {
 	defer tx.Rollback()
 
 	latestBlockHash := common.HexToHash("0x6804117de2f3e6ee32953e78ced1db7b20214e0d8c745a03b8fecf7cc8ee76ef")
-	latestBlock, err := m.BlockReader.BlockByHash(ctx, tx, latestBlockHash)
-	if err != nil {
-		tx.Rollback()
-		t.Errorf("couldn't retrieve latest block")
-	}
-	require.NoError(t, rawdb.WriteHeaderNumber(tx, latestBlockHash, latestBlock.NonceU64()))
 	rawdb.WriteForkchoiceSafe(tx, latestBlockHash)
 	if safedSafeBlock := rawdb.ReadForkchoiceSafe(tx); safedSafeBlock == (common.Hash{}) {
 		tx.Rollback()
@@ -488,8 +470,7 @@ func TestGetBlockByNumber_WithSafeTag_WithSafeBlockInDb(t *testing.T) {
 	if err != nil {
 		t.Errorf("error retrieving block by number: %s", err)
 	}
-	expectedHash := common.HexToHash("0x71b89b6ca7b65debfd2fbb01e4f07de7bba343e6617559fa81df19b605f84662")
-	assert.Equal(t, expectedHash, *block.Hash)
+	assert.Equal(t, latestBlockHash, *block.Hash)
 }
 
 func TestBlockTransactionCountsWithoutTransactionData(t *testing.T) {

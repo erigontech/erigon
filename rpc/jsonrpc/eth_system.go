@@ -145,16 +145,9 @@ func (api *APIImpl) Capabilities(ctx context.Context) (*CapabilitiesResult, erro
 	}
 
 	overlayTx := api.filters.WithOverlay(tx)
-	headBlock, err := rpchelper.GetLatestBlockNumber(overlayTx)
+	headBlock, headHash, _, err := rpchelper.GetBlockNumber(ctx, latestNumOrHash, overlayTx, api._blockReader)
 	if err != nil {
 		return nil, err
-	}
-	headHash, ok, err := api._blockReader.CanonicalHash(ctx, overlayTx, headBlock)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("canonical hash not found %d", headBlock)
 	}
 
 	// OldestBlock reports effective availability, while RetentionBlocks reports
@@ -374,12 +367,17 @@ func (api *APIImpl) cachedTipAtHead(ctx context.Context) (*uint256.Int, *types.H
 	if tip == nil {
 		return nil, nil, nil
 	}
-	number := rawdb.ReadHeaderNumber(tx, rawdb.ReadForkchoiceHead(tx))
+	forkchoiceHead := rawdb.ReadForkchoiceHead(tx)
+	if forkchoiceHead != cachedHash {
+		return nil, nil, nil
+	}
+	number := rawdb.ReadHeaderNumber(tx, forkchoiceHead)
 	if number == nil {
 		return nil, nil, nil
 	}
+	// The tip is cached for the block the latest tag resolves to, which is the forkchoice head only while it is canonical.
 	hash, err := rawdb.ReadCanonicalHash(tx, *number)
-	if err != nil || hash != cachedHash {
+	if err != nil || hash != forkchoiceHead {
 		return nil, nil, err
 	}
 	head := api.headerFromDB(tx, hash, *number)
@@ -925,19 +923,8 @@ func (b *GasPriceOracleBackend) HeaderByNumber(ctx context.Context, number rpc.B
 }
 
 func (b *GasPriceOracleBackend) LatestHead(ctx context.Context) (uint64, common.Hash, error) {
-	tx := b.baseApi.filters.WithOverlay(b.tx)
-	number, err := rpchelper.GetLatestBlockNumber(tx)
-	if err != nil {
-		return 0, common.Hash{}, err
-	}
-	hash, ok, err := b.baseApi._blockReader.CanonicalHash(ctx, tx, number)
-	if err != nil {
-		return 0, common.Hash{}, err
-	}
-	if !ok {
-		return 0, common.Hash{}, rpc.BlockNotFoundErr{BlockId: rpc.LatestBlockNumber.String()}
-	}
-	return number, hash, nil
+	number, hash, _, err := rpchelper.GetBlockNumber(ctx, latestNumOrHash, b.baseApi.filters.WithOverlay(b.tx), b.baseApi._blockReader)
+	return number, hash, err
 }
 
 func (b *GasPriceOracleBackend) BlockByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Block, error) {

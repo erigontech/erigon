@@ -53,7 +53,7 @@ func (api *ErigonImpl) Forks(ctx context.Context) (Forks, error) {
 	return Forks{genesis.Hash(), heightForks, timeForks}, nil
 }
 
-// Post the merge eth_blockNumber will return latest forkChoiceHead block number
+// Post the merge eth_blockNumber will return the forkchoice head while it is canonical, else the latest executed block
 // erigon_blockNumber will return latest executed block number or any block number requested
 func (api *ErigonImpl) BlockNumber(ctx context.Context, rpcBlockNumPtr *rpc.BlockNumber) (hexutil.Uint64, error) {
 	var rpcBlockNum rpc.BlockNumber

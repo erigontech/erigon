@@ -232,10 +232,10 @@ In main, the block tags resolve as follows (`resolveBlockNumber` in `rpc/rpchelp
 
 | Tag | Resolves to in main |
 |---|---|
-| `latest` | The forkchoice head (`ReadForkchoiceHead`); the last executed block if no forkchoice head is recorded |
+| `latest` | The forkchoice head (`ReadForkchoiceHead`); the last executed block if no forkchoice head is recorded or it is not canonical |
 | `pending` | The last executed block (`stages.Execution` progress), the same as `latestExecuted` |
 | `latestExecuted` | The last executed block. Erigon-specific; not in the standard execution API |
-| `safe`, `finalized` | The forkchoice safe and finalized blocks |
+| `safe`, `finalized` | The forkchoice safe and finalized blocks; not available if not recorded or not canonical |
 
 In main, `pending` is an alias for `latestExecuted`. Once execution has caught up with forkchoice, both name the
 same block as `latest`.
