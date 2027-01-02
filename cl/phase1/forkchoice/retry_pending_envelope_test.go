@@ -944,7 +944,7 @@ func TestEnvelopeFinalizedDuringAdmissionSkipsEL(t *testing.T) {
 }
 
 func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
-	for _, mode := range []string{"validate", "import", "retry", "retry of the finalized root", "local retry"} {
+	for _, mode := range []string{"validate", "import", "direct", "retry", "retry of the finalized root", "local retry"} {
 		cfg, state, block, envelope := validAdmissionCancellationFixture(t)
 		root := envelope.Message.BeaconBlockRoot
 		synctest.Test(t, func(t *testing.T) {
@@ -960,6 +960,8 @@ func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
 			go func() {
 				defer close(done)
 				switch mode {
+				case "direct":
+					done <- f.OnExecutionPayloadAt(t.Context(), envelope, true, true, time.Now())
 				case "local retry":
 					f.addPendingLocalEnvelope(root, envelope)
 					f.ProcessPendingExecutionPayloadEnvelope(t.Context(), root, true)
@@ -980,11 +982,42 @@ func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
 			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: finalizedEpoch})
 			<-f.payloadValidationAdmission
 			err := <-done
-			if mode == "validate" || mode == "import" {
+			if mode == "validate" || mode == "import" || mode == "direct" {
 				require.ErrorIs(t, err, errBeforeFinalizedSlot)
 			}
 			require.False(t, pending.Contains(root), "a finalized envelope must leave the pending queue")
 			require.False(t, f.pendingLocalSelfBuildEnvelopes.Contains(root))
+		})
+	}
+}
+
+func TestDirectEnvelopeAfterFinality(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		checkpoint, validate bool
+	}{
+		{name: "stale", validate: true},
+		{name: "checkpoint", validate: true, checkpoint: true},
+		{name: "historical storage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, state, block, env := validAdmissionCancellationFixture(t)
+			f, _ := newRetryPendingStore(t, nil)
+			dumpErr := errors.New("reached storage")
+			f.beaconCfg = cfg
+			f.forkGraph = dumpFailingForkGraph{dataAvailabilityForkGraph{state: state, block: block}, dumpErr}
+			checkpoint := solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1}
+			if tc.checkpoint {
+				checkpoint.Root = env.Message.BeaconBlockRoot
+			}
+			f.finalizedCheckpoint.Store(checkpoint)
+			err := f.OnExecutionPayloadAt(t.Context(), env, false, tc.validate, time.Now())
+			if tc.validate && !tc.checkpoint {
+				require.ErrorIs(t, err, errBeforeFinalizedSlot)
+				require.Zero(t, state.PeekPreviousStateRoot())
+			} else {
+				require.ErrorIs(t, err, dumpErr)
+			}
 		})
 	}
 }

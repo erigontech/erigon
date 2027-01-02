@@ -884,6 +884,7 @@ func TestOnExecutionPayloadRecordsFirstValidatedArrivalBeforeColumnAvailability(
 		pendingEnvelopes:               pending,
 		pendingLocalSelfBuildEnvelopes: local,
 	}
+	f.finalizedCheckpoint.Store(solid.Checkpoint{})
 	firstArrival := time.Unix(1_700_000_000, 250_000_000)
 
 	require.ErrorIs(t, f.OnExecutionPayloadAt(t.Context(), envelope, true, true, firstArrival), ErrEIP7594ColumnDataNotAvailable)
@@ -1105,6 +1106,7 @@ func TestOnExecutionPayloadDoesNotRecordInvalidEarlyEnvelope(t *testing.T) {
 		pendingEnvelopes:               pending,
 		pendingLocalSelfBuildEnvelopes: local,
 	}
+	f.finalizedCheckpoint.Store(solid.Checkpoint{})
 	early := time.Unix(1_700_000_000, 250_000_000)
 	deadline := early.Add(time.Second)
 	validSignature := envelope.Signature
@@ -4079,7 +4081,7 @@ func TestExecutionPayloadAdmissionCancellationTransfersPendingOwnership(t *testi
 			}
 			f.payloadValidationOnce.Do(func() {})
 			f.payloadValidationAdmission <- struct{}{}
-			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 9})
+			f.finalizedCheckpoint.Store(solid.Checkpoint{})
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 
@@ -4100,6 +4102,7 @@ func TestExecutionPayloadAdmissionCancellationTransfersPendingOwnership(t *testi
 			require.True(t, ok)
 			require.Same(t, envelope, queued)
 
+			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 9})
 			f.RetryPendingExecutionPayloadEnvelopes(ctx, 1)
 			require.False(t, origin.Contains(envelope.Message.BeaconBlockRoot))
 		})
@@ -4219,7 +4222,7 @@ func TestExecutionPayloadInterruptedInsideTheELCallStaysPending(t *testing.T) {
 	require.NoError(t, err)
 	f.eth2Roots, err = lru.New[common.Hash, common.Hash](queueCacheSize)
 	require.NoError(t, err)
-	f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 9})
+	f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 9, Root: envelope.Message.BeaconBlockRoot})
 	root := envelope.Message.BeaconBlockRoot
 
 	err = f.OnExecutionPayload(ctx, envelope, false, true)
@@ -5829,6 +5832,7 @@ func TestExecutionPayloadAdmissionCancellationReconcilesConcurrentOwner(t *testi
 					pendingLocalSelfBuildEnvelopes: pendingLocal,
 					payloadValidationAdmission:     make(chan struct{}, 1),
 				}
+				f.finalizedCheckpoint.Store(solid.Checkpoint{})
 				f.payloadValidationOnce.Do(func() {})
 				f.payloadValidationAdmission <- struct{}{}
 				ctx, cancel := context.WithCancel(context.Background())
