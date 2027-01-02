@@ -116,6 +116,7 @@ func newTracedDepsTest(t *testing.T, txs types.Transactions, hooks *tracing.Hook
 		res := &exec.TxResult{
 			TxTask:          &resultTask,
 			TxIn:            reads,
+			ReadAddrs:       reads.AddrPaths(),
 			TxOut:           &state.WriteSet{},
 			ExecutionResult: evmtypes.ExecutionResult{ReceiptGasUsed: 21000},
 		}

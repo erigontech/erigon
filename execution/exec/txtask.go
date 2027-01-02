@@ -55,6 +55,8 @@ type TxResult struct {
 	TxOut           *state.WriteSet
 	DeferredCredits map[accounts.Address]uint256.Int
 
+	ReadAddrs, WriteAddrs []state.AddrPaths
+
 	Receipt *types.Receipt
 	Logs    []*types.Log
 
