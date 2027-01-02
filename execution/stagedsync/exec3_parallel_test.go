@@ -1185,12 +1185,15 @@ func newResumeTestDB(t *testing.T) kv.TemporalRwDB {
 	if runtime.GOOS == "windows" {
 		t.Skip("mdbx InMem test databases are not supported on windows")
 	}
-	dirs := datadir.New(t.TempDir())
-	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(16))
-	return db
+	return newExecTestDB(t)
 }
 
-func seedResumeTestDB(t *testing.T, db kv.TemporalRwDB, seed func(putter kv.TemporalPutDel) error) {
+func newExecTestDB(t testing.TB) kv.TemporalRwDB {
+	t.Helper()
+	return temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+}
+
+func seedResumeTestDB(t testing.TB, db kv.TemporalRwDB, seed func(putter kv.TemporalPutDel) error) {
 	err := db.UpdateTemporal(context.Background(), func(rwTx kv.TemporalRwTx) error {
 		domains, err := execctx.NewSharedDomains(context.Background(), rwTx, log.New())
 		if err != nil {

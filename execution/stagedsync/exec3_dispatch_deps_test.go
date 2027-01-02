@@ -138,19 +138,20 @@ func TestValueTransferWaitsForRecipientPredecessor(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newDepsTest(t, valueTransfers(tc.senders, tc.recipients))
-			require.True(t, s.be.selfLoopDispatched[s.tx(0)] && s.be.selfLoopDispatched[s.tx(1)])
+			require.NotNil(t, s.be.poolTasks[s.tx(0)])
+			require.NotNil(t, s.be.poolTasks[s.tx(1)])
 			require.True(t, s.be.execTasks.isBlocked(s.tx(2)), "successor schedulable alongside its predecessor")
-			require.False(t, s.be.selfLoopDispatched[s.tx(2)], "successor dispatched alongside its predecessor")
+			require.Nil(t, s.be.poolTasks[s.tx(2)], "successor dispatched alongside its predecessor")
 
 			s.deliverTx(0, 0, state.ReadSet{})
 			require.True(t, s.be.validateTasks.checkComplete(s.tx(0)))
 			require.True(t, s.be.execTasks.isBlocked(s.tx(2)), "successor released by an unrelated transaction's result")
-			require.False(t, s.be.selfLoopDispatched[s.tx(2)], "successor dispatched after an unrelated transaction's result")
+			require.Nil(t, s.be.poolTasks[s.tx(2)], "successor dispatched after an unrelated transaction's result")
 
 			s.deliverTx(1, 0, state.ReadSet{})
 			require.True(t, s.be.validateTasks.checkComplete(s.tx(1)))
 			require.False(t, s.be.execTasks.isBlocked(s.tx(2)))
-			require.True(t, s.be.selfLoopDispatched[s.tx(2)], "successor not dispatched after its predecessor's result")
+			require.NotNil(t, s.be.poolTasks[s.tx(2)], "successor not dispatched after its predecessor's result")
 		})
 	}
 }
@@ -167,7 +168,7 @@ func TestRecipientDependencyNeedsValueAndRecipient(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newDepsTest(t, txs)
 			require.False(t, s.be.execTasks.isBlocked(s.tx(1)), "tx without a value transfer waits on the recipient's previous tx")
-			require.True(t, s.be.selfLoopDispatched[s.tx(1)])
+			require.NotNil(t, s.be.poolTasks[s.tx(1)])
 		})
 	}
 }
@@ -182,7 +183,7 @@ func TestChargedSenderDoesNotWaitForTransferToIt(t *testing.T) {
 	f := accounts.InternAddress(common.HexToAddress("0xf5"))
 	s := newDepsTest(t, valueTransfers([]accounts.Address{a, b, d}, []accounts.Address{f, d, e}))
 	require.False(t, s.be.execTasks.isBlocked(s.tx(2)))
-	require.True(t, s.be.selfLoopDispatched[s.tx(2)])
+	require.NotNil(t, s.be.poolTasks[s.tx(2)])
 }
 
 // A value transfer charged at validation credits its recipient after every lower tx, so it
@@ -201,13 +202,13 @@ func TestChargedValueTransferDoesNotWaitForRecipient(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newDepsTest(t, valueTransfers(tc[0], tc[1]))
 			require.False(t, s.be.execTasks.isBlocked(s.tx(2)))
-			require.True(t, s.be.selfLoopDispatched[s.tx(2)])
+			require.NotNil(t, s.be.poolTasks[s.tx(2)])
 		})
 	}
 	// A recipient with code runs it in the transfer frame, so the transfer still waits.
 	s := newDepsTest(t, valueTransfers([]accounts.Address{a, b, c}, []accounts.Address{f, d, d}), d)
 	require.True(t, s.be.execTasks.isBlocked(s.tx(2)))
-	require.False(t, s.be.selfLoopDispatched[s.tx(2)])
+	require.Nil(t, s.be.poolTasks[s.tx(2)])
 	// The run executes the frame of a funded precompile, so a transfer to it still waits.
 	p := accounts.InternAddress(common.BytesToAddress([]byte{1}))
 	paid := valueTransfers([]accounts.Address{a, b, c}, []accounts.Address{f, p, p})
@@ -216,11 +217,11 @@ func TestChargedValueTransferDoesNotWaitForRecipient(t *testing.T) {
 	}
 	s = newDepsTest(t, paid)
 	require.True(t, s.be.execTasks.isBlocked(s.tx(2)))
-	require.False(t, s.be.selfLoopDispatched[s.tx(2)])
+	require.Nil(t, s.be.poolTasks[s.tx(2)])
 	// A frame that cannot pay the precompile fails and never credits it, so the transfer need not wait.
 	s = newDepsTest(t, valueTransfers([]accounts.Address{a, b, c}, []accounts.Address{f, p, p}))
 	require.False(t, s.be.execTasks.isBlocked(s.tx(2)))
-	require.True(t, s.be.selfLoopDispatched[s.tx(2)])
+	require.NotNil(t, s.be.poolTasks[s.tx(2)])
 	// A failed frame still reads the precompile, so it waits for the last funded transfer to it, but not for another failed one.
 	mixed := valueTransfers([]accounts.Address{a, b, c, d}, []accounts.Address{f, p, p, p})
 	mixed[1].(*types.LegacyTx).GasLimit = params.TxGas + params.EcrecoverGas
@@ -228,7 +229,8 @@ func TestChargedValueTransferDoesNotWaitForRecipient(t *testing.T) {
 	require.True(t, s.be.execTasks.isBlocked(s.tx(2)) && s.be.execTasks.isBlocked(s.tx(3)))
 	s.deliverTx(0, 0, state.ReadSet{})
 	s.deliverTx(1, 0, state.ReadSet{})
-	require.True(t, s.be.selfLoopDispatched[s.tx(2)] && s.be.selfLoopDispatched[s.tx(3)])
+	require.NotNil(t, s.be.poolTasks[s.tx(2)])
+	require.NotNil(t, s.be.poolTasks[s.tx(3)])
 	// A tracer that follows balances or gas keeps the transfer frame, so the transfer still waits.
 	for name, hooks := range map[string]*tracing.Hooks{
 		"balance_hook": {OnBalanceChange: func(accounts.Address, uint256.Int, uint256.Int, tracing.BalanceChangeReason) {}},
@@ -237,7 +239,7 @@ func TestChargedValueTransferDoesNotWaitForRecipient(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newTracedDepsTest(t, valueTransfers([]accounts.Address{a, b, c}, []accounts.Address{f, d, d}), hooks)
 			require.True(t, s.be.execTasks.isBlocked(s.tx(2)))
-			require.False(t, s.be.selfLoopDispatched[s.tx(2)])
+			require.Nil(t, s.be.poolTasks[s.tx(2)])
 		})
 	}
 }

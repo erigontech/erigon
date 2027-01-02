@@ -43,7 +43,7 @@ var counterAddr = common.HexToAddress("0x00000000000000000000000000000000000000d
 // counterChainFixture rewrites the committed mainnet block into n calls from
 // distinct senders to a contract that increments storage slot 0, so every tx
 // reads the value its predecessor writes. Each call costs counterTxGas.
-func counterChainFixture(t *testing.T, n int) *blockreplay.Fixture {
+func counterChainFixture(t *testing.T, n int, edits ...func(*blockreplay.Fixture, *types.Header, []types.Transaction)) *blockreplay.Fixture {
 	t.Helper()
 	fx := loadPoolFixture(t)
 	orig, err := fx.Block()
@@ -82,12 +82,15 @@ func counterChainFixture(t *testing.T, n int) *blockreplay.Fixture {
 	h.GasUsed = uint64(n) * counterTxGas
 	zero := uint64(0)
 	h.BlobGasUsed = &zero
+	fx.Senders = senders
+	for _, edit := range edits {
+		edit(fx, h, txs)
+	}
 	block := types.NewBlock(h, txs, nil, receipts, orig.Withdrawals(), nil)
 
 	var buf bytes.Buffer
 	require.NoError(t, block.EncodeRLP(&buf))
 	fx.BlockRLP = buf.Bytes()
-	fx.Senders = senders
 	fx.Outputs = nil
 	return fx
 }
@@ -573,6 +576,33 @@ func TestNamedRerunWaitsForAFeeRecipientCellToSettle(t *testing.T) {
 	require.Zero(t, be.pool.queue.Len(), "the reader waits for its writer, not for an earlier commit")
 	be.signalCommitted(1)
 	require.Same(t, pt, be.pool.pop())
+}
+
+func TestPoolEarlyRetryKeepsNamedReruns(t *testing.T) {
+	const workers = 4
+	idx := dispatchWindow(workers) + 1
+	pe, be := newPoolUnit(t, idx+1)
+	pe.workerCount = workers
+	pt := newPoolUnitTask(be, idx)
+
+	require.False(t, pt.rerunStale(0, true))
+	be.signalValidated(0)
+	require.Equal(t, 1, pe.pool.queue.Len())
+	pe.pool.pop().step(pe.pool, nil)
+	require.Equal(t, []*poolTask{pt}, be.wakeAt[1])
+	be.signalCommitted(1)
+	require.Equal(t, 1, pe.pool.queue.Len())
+	require.Same(t, pt, pe.pool.pop())
+
+	for i := range poolNamedReruns {
+		writer := i + 2
+		require.False(t, pt.rerunAfter(writer))
+		require.Len(t, be.wakeValidated[writer], 1, "named rerun %d", i+1)
+		be.signalValidated(writer)
+		require.Same(t, pt, pe.pool.pop())
+	}
+	require.False(t, pt.rerunAfter(2))
+	require.Equal(t, []*poolTask{pt}, be.wakeAt[idx-1])
 }
 
 func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
