@@ -335,6 +335,50 @@ func TestTotalCapacityReranksParkedFrameAfterItsLocalSuccessor(t *testing.T) {
 	require.Contains(t, pool.byHash, string(localFrame.IDHash[:]))
 }
 
+func TestLocalKeyedFrameDoesNotProtectAccountNonces(t *testing.T) {
+	sender, rival := common.Address{1}, common.Address{2}
+	for _, tc := range []struct {
+		name         string
+		localFeeCaps []uint64
+	}{
+		{"no local transaction with an account nonce", nil},
+		{"local transaction with an account nonce is evicted", []uint64{5}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, pool, _ := keyedFramePoolEnv(t)
+			backend := pool.ethBackend.(*frameValidationBackend)
+			backend.balance, backend.payer = common.Ether, sender
+			pool.baseFee.limit = 2
+			announceBaseFee(t, pool, 1, 100, sender, rival)
+			submit := func(slot *TxnSlot, from common.Address, local bool) {
+				var txns TxnSlots
+				txns.Append(slot, from[:], local)
+				_, err := pool.addNewTxns(ctx, txns, nil)
+				require.NoError(t, err)
+			}
+			remote := newTestTxnSlot(0, 0, 1, 10, 21_000)
+			remote.IDHash[0] = 1
+			keyed := framePoolSlot(t, sender, 1, 50, *uint256.NewInt(1))
+			paying := newTestTxnSlot(0, 0, 1, 20, 21_000)
+			paying.IDHash[0] = 2
+			submit(remote, sender, false)
+			submit(keyed, sender, true)
+			for i, feeCap := range tc.localFeeCaps {
+				slot := newTestTxnSlot(uint64(i+1), 0, 1, feeCap, 21_000)
+				slot.IDHash[0] = byte(i + 3)
+				submit(slot, sender, true)
+				require.NotContains(t, pool.byHash, string(slot.IDHash[:]))
+			}
+			require.Contains(t, pool.byHash, string(remote.IDHash[:]))
+
+			submit(paying, rival, false)
+			require.Contains(t, pool.byHash, string(keyed.IDHash[:]))
+			require.Contains(t, pool.byHash, string(paying.IDHash[:]))
+			require.NotContains(t, pool.byHash, string(remote.IDHash[:]))
+		})
+	}
+}
+
 func TestEvictionRanksGappedParkedFrameAndQueuedTxnOneWay(t *testing.T) {
 	queued := newMetaTxn(newTestTxnSlot(1, 1, 1, 100, 21_000), false, 0)
 	frame := newMetaTxn(framePoolSlot(t, common.Address{2}, 1, 200), false, 0)

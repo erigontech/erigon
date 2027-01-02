@@ -2714,6 +2714,9 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	p.all.delete(mt, reason, p.logger)
 	if mt.subPool&IsLocal != 0 {
 		p.all.descendBelow(mt.TxnSlot.SenderID, nil, func(remaining *metaTxn) bool {
+			if remaining.keyedNonce {
+				return true
+			}
 			if remaining.subPool&IsLocal != 0 {
 				return false
 			}
@@ -3193,6 +3196,9 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 
 	precedesLocal := false
 	p.all.descendBelow(senderID, nil, func(mt *metaTxn) bool {
+		if mt.keyedNonce {
+			return true
+		}
 		if mt.precedesLocal != precedesLocal {
 			mt.precedesLocal = precedesLocal
 			p.updateInSubPool(mt)
