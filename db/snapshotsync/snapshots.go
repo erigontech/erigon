@@ -185,7 +185,7 @@ func (s *VisibleSegment) IsIndexed() bool {
 var ErrMissingWord = errors.New("missing segment word")
 
 // Get returns the word of globalId, or nil if the word is empty. It returns ErrMissingWord if the word is not
-// readable.
+// readable. For a word that is cut, the decoder can panic before that.
 func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	idxSlot := s.src.Index()
 

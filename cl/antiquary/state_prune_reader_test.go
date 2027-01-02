@@ -543,7 +543,7 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 	}
 }
 
-func TestSeedPQRegistrationsAtGenesisWithAMissingWord(t *testing.T) {
+func TestSeedPQRegistrationsWithAMissingWord(t *testing.T) {
 	fixture := tests.GetGloasFixture("empty_epoch_transition", false, 0)
 	fixture.Config.HezeForkEpoch = 0
 	genesisState := state.New(fixture.Config)
@@ -554,9 +554,16 @@ func TestSeedPQRegistrationsAtGenesisWithAMissingWord(t *testing.T) {
 	}
 	collector := newBeaconStatesCollector(a.cfg, t.TempDir(), log.New())
 	defer collector.close()
-	require.NoError(t, mdbxtest.NewTestDB(t, dbcfg.ChainDB).View(t.Context(), func(tx kv.Tx) error {
-		return a.seedPQRegistrations(tx, collector)
-	}))
+	collector.lastPQRowSlot = 1
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	seed := func(tx kv.Tx) error { return a.seedPQRegistrations(tx, collector) }
+
+	a.stateScannedThrough = genesisState.Slot() + 1
+	require.ErrorIs(t, db.View(t.Context(), seed), snapshotsync.ErrMissingWord, "after genesis")
+	require.EqualValues(t, 1, collector.lastPQRowSlot)
+
+	a.stateScannedThrough = 0
+	require.NoError(t, db.View(t.Context(), seed), "at genesis")
 	require.Equal(t, base_encoding.PQRegistrationsNoPreviousRow, collector.lastPQRowSlot)
 }
 

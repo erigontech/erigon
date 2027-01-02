@@ -345,6 +345,27 @@ func TestReadParticipationsDoesNotNeedTheEpochData(t *testing.T) {
 	require.Equal(t, expected[slot].PreviousEpochParticipation().Bytes(), previous.Bytes())
 }
 
+func TestReadParticipationsInAGenesisEpochAfterZero(t *testing.T) {
+	gloas := tests.GetGloasFixture("finality_no_updates_at_genesis", false, 0)
+	db, blocks, expected, newReader, reader := replayGloasFixture(t, gloas, true, true)
+	hr, cfg := newReader(reader), gloas.Config
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	stored := state_accessors.GetValFnTxAndSnapshot(tx, nil)
+	slot := blocks[len(blocks)-1].Block.Slot
+	cfg.GenesisEpoch = slot / cfg.SlotsPerEpoch
+	require.NotZero(t, cfg.GenesisEpoch)
+	current, _, err := hr.ReadParticipations(tx, func(table string, key []byte) ([]byte, error) {
+		if table == kv.ActiveValidatorIndicies && base_encoding.Decode64FromBytes4(key) < cfg.GenesisEpoch*cfg.SlotsPerEpoch {
+			return nil, errors.New("read before the genesis epoch")
+		}
+		return stored(table, key)
+	}, slot)
+	require.NoError(t, err)
+	require.Equal(t, expected[slot].CurrentEpochParticipation().Bytes(), current.Bytes())
+}
+
 func TestReadValidatorsForHistoricalStateUsesGloasLayout(t *testing.T) {
 	db, blocks, expected, hr, _ := setupGloasReplay(t, "missed_slot_payload_availability", true)
 	tx, err := db.BeginRo(context.Background())

@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snapshotsync/snapshotsynctest"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -1039,6 +1040,32 @@ func TestHistoricalDutiesWithArchiveWithoutProgress(t *testing.T) {
 			require.Equal(t, http.StatusServiceUnavailable, status, body)
 		})
 	}
+}
+
+func TestHistoricalDependentRootKeepsTheMissingWord(t *testing.T) {
+	db, _, _, preState, _, h, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	table := state_accessors.NewStaticValidatorTable()
+	table.SetReplayEnabled(false) // other missing data is a 400 then
+	h.stateReader = historical_states_reader.NewHistoricalStatesReader(h.beaconChainCfg, nil, table, preState, nil, h.syncedData)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.ClearTable(kv.BlockRoot); err != nil {
+			return err
+		}
+		return tx.ClearTable(kv.CanonicalBlockRoots)
+	}))
+	view := snapshotsynctest.OpenShortStateSegment(t, kv.BlockRoot, 0, func(uint64) []byte { return make([]byte, 32) }).View()
+	defer view.Close()
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		getter := state_accessors.GetValFnTxAndSnapshot(tx, view)
+		for epoch, want := range map[uint64]string{0: "genesis block not found", 2: "dependent root not found for epoch 2"} {
+			_, err := h.getHistoricalDependentRoot(tx, getter, epoch, true)
+			require.ErrorContains(t, err, want+": "+snapshotsync.ErrMissingWord.Error())
+			var endpointErr *beaconhttp.EndpointError
+			require.ErrorAs(t, err, &endpointErr)
+			require.Equal(t, http.StatusInternalServerError, endpointErr.Code)
+		}
+		return nil
+	}))
 }
 
 func TestHistoricalProposerMissingCoveredRootBeforePendingBalance(t *testing.T) {

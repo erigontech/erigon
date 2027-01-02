@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -347,32 +348,27 @@ func TestGetValFnMissingSegmentWordOfABlockRowTable(t *testing.T) {
 				_, err = get(table, base_encoding.Encode64ToBytes4(onlySlotData))
 				require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
 			}
+			readErr := errors.New("read failed")
+			for _, failing := range slices.Compact([]string{table, kv.SlotData, kv.CanonicalBlockRoots}) {
+				_, err = GetValFnTxAndSnapshot(failingTableTx{tx, failing, readErr}, view)(table, base_encoding.Encode64ToBytes4(noBlock))
+				require.ErrorIs(t, err, readErr, failing)
+				require.NotErrorIs(t, err, snapshotsync.ErrMissingWord, failing)
+			}
 		})
 	}
 }
 
-type failingSlotDataTx struct {
+type failingTableTx struct {
 	kv.Tx
-	err error
+	table string
+	err   error
 }
 
-func (tx failingSlotDataTx) GetOne(table string, key []byte) ([]byte, error) {
-	if table == kv.SlotData {
+func (tx failingTableTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == tx.table {
 		return nil, tx.err
 	}
 	return tx.Tx.GetOne(table, key)
-}
-
-func TestGetValFnMissingSegmentWordReturnsTheSlotDataError(t *testing.T) {
-	tx, err := mdbxtest.NewTestDB(t, dbcfg.ChainDB).BeginRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	view := snapshotsynctest.OpenShortStateSegment(t, kv.Builders, 0, func(uint64) []byte { return nil }).View()
-	defer view.Close()
-	readErr := errors.New("read failed")
-	_, err = GetValFnTxAndSnapshot(failingSlotDataTx{tx, readErr}, view)(kv.Builders, base_encoding.Encode64ToBytes4(1))
-	require.ErrorIs(t, err, readErr)
-	require.NotErrorIs(t, err, snapshotsync.ErrMissingWord)
 }
 
 func TestGetValFnReadsTheTableAfterAMissingSegmentWord(t *testing.T) {

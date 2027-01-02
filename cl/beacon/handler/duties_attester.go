@@ -102,6 +102,13 @@ func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_acce
 	if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
 		return common.Hash{}, err
 	}
+	missingWord := err
+	notFound := func(err error) error {
+		if missingWord != nil {
+			return beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("%w: %w", err, missingWord))
+		}
+		return beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), err)
+	}
 	if len(dependentRootBytes) == 32 {
 		return common.BytesToHash(dependentRootBytes), nil
 	}
@@ -111,7 +118,7 @@ func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_acce
 			return common.Hash{}, err
 		}
 		if root == (common.Hash{}) {
-			return common.Hash{}, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), errors.New("genesis block not found"))
+			return common.Hash{}, notFound(errors.New("genesis block not found"))
 		}
 		return root, nil
 	}
@@ -130,7 +137,7 @@ func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_acce
 		}
 		dependentRootSlot--
 	}
-	return common.Hash{}, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), fmt.Errorf("dependent root not found for epoch %d", epoch))
+	return common.Hash{}, notFound(fmt.Errorf("dependent root not found for epoch %d", epoch))
 }
 
 // appendEpochAttesterDuties adds a duty for every requested validator that the committees of the

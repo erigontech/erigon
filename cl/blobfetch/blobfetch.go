@@ -101,7 +101,8 @@ type blockBodyReader interface {
 
 // ExpectedBlobs returns how many blobs the canonical block root at its slot has on the network. A Gloas block's
 // blobs come with its payload, so it has none when the canonical child skipped that payload. unresolved reports a
-// Gloas block whose canonical child is not indexed yet or missing in its segment; its commitment count is returned then.
+// Gloas block without a usable canonical child: the child is not indexed yet, its body is missing, or the body does not
+// match the index or the parent. Its commitment count is returned then.
 func ExpectedBlobs(ctx context.Context, tx kv.Tx, blocks blockBodyReader, root common.Hash, block *cltypes.SignedBeaconBlock) (n int, unresolved bool, err error) {
 	n = BlobCount(block)
 	if n == 0 || block.Version() < clparams.GloasVersion {

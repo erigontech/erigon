@@ -51,7 +51,8 @@ var blockRowTables = map[string]struct{}{
 
 // GetValFnTxAndSnapshot reads the state segments first. If a segment does not have the word, it returns the row of the
 // table. When the table does not have the row either, it returns nil for a block row table at a slot without a block,
-// and ErrMissingWord in all other cases. The state prune deletes the rows of a range that segments cover without
+// and ErrMissingWord in all other cases. A failed read of the table, of the SlotData row or of the canonical root returns
+// its own error instead. The state prune deletes the rows of a range that segments cover without
 // reading each word, so the row is there only until the prune reaches it.
 func GetValFnTxAndSnapshot(tx kv.Tx, snapshotRoTx *snapshotsync.CaplinStateView) GetValFn {
 	var get GetValFn

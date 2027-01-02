@@ -508,8 +508,8 @@ func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *so
 }
 
 // CheckNextPQRegistrationsRowLink finds the first row after the slot, up to the next dump slot. A row that names a
-// row at or before the slot other than lastRowSlot shows that the row at the slot, or after it, is lost. missingWord is
-// the error of a missing word between lastRowSlot and the slot. It is returned unless the row names lastRowSlot.
+// row at or before the slot other than lastRowSlot shows that the row it names is lost. missingWord is the error of a
+// missing word between lastRowSlot and the slot. It is returned unless the row names lastRowSlot.
 func CheckNextPQRegistrationsRowLink(kvGetter state_accessors.GetValFn, slot, lastRowSlot uint64, missingWord error) error {
 	nextDumpSlot := slot - slot%clparams.SlotsPerDump + clparams.SlotsPerDump
 	for next := slot + 1; next <= nextDumpSlot; next++ {
@@ -1155,8 +1155,8 @@ func (r *HistoricalStatesReader) readParticipations(tx kv.Tx, kvGetter state_acc
 		return nil, nil, err
 	}
 	previousActiveIndicies, previousMissingWord := currentActiveIndicies, currentMissingWord
-	if epoch > 0 {
-		previousActiveIndicies, previousMissingWord, err = readActiveIndicies(epoch-1, needPrevious)
+	if prevEpoch != epoch {
+		previousActiveIndicies, previousMissingWord, err = readActiveIndicies(prevEpoch, needPrevious)
 		if err != nil {
 			return nil, nil, err
 		}

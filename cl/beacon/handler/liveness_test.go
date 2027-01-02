@@ -61,7 +61,6 @@ func (r *consensusBodyOnlyReader) ReadBeaconBlockBodyBySlot(_ context.Context, _
 	return nil, nil
 }
 
-// missingBeforeReader fails the reads of slots before slot like a segment that does not have their words.
 type missingBeforeReader struct {
 	freezeblocks.BeaconSnapshotReader
 	slot uint64
@@ -406,28 +405,30 @@ func epochStr(v uint64) string {
 func TestMissingParticipationRandaoMix(t *testing.T) {
 	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = 159
-	// The blocks of epoch 3 have attestations only for epoch 2, and the liveness needs one for epoch 3.
 	epochEnd := blocks[62].Block
 	require.EqualValues(t, 127, epochEnd.Slot)
 	data := epochEnd.Body.Attestations.Get(0).Data
 	data.Slot, data.Target.Epoch = 126, 3
 	h.beaconChainCfg.MinSeedLookahead = h.beaconChainCfg.EpochsPerHistoricalVector - 1
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return tx.ClearTable(kv.IntraRandaoMixes)
-	}))
-	for _, test := range []struct {
-		path   string
-		method string
-		want   int
-	}{
-		{"/eth/v1/validator/liveness/3", http.MethodPost, http.StatusInternalServerError},
-		{"/lighthouse/validator_inclusion/3/global", http.MethodGet, http.StatusNotFound},
-		{"/lighthouse/validator_inclusion/3/0", http.MethodGet, http.StatusNotFound},
-	} {
-		t.Run(test.path, func(t *testing.T) {
-			status, body := dutiesSpecStatusRequest(t, h, test.method, test.path, `["0"]`)
-			require.Equal(t, test.want, status, "%.200s", body)
-			require.Contains(t, body, "randao mix unavailable")
-		})
+	deleteMix := func(slot uint64) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Delete(kv.IntraRandaoMixes, base_encoding.Encode64ToBytes4(slot))
+		}))
 	}
+	for slot := uint64(64); slot < 96; slot++ {
+		deleteMix(slot)
+	}
+	const livenessPath = "/eth/v1/validator/liveness/3"
+	status, body := dutiesSpecStatusRequest(t, h, http.MethodPost, livenessPath, `["0"]`)
+	require.Equal(t, http.StatusOK, status, "the liveness needs only the mixes of its epoch: %.200s", body)
+	for _, path := range []string{"/lighthouse/validator_inclusion/3/global", "/lighthouse/validator_inclusion/3/0"} {
+		status, body = dutiesSpecStatusRequest(t, h, http.MethodGet, path, "")
+		require.Equal(t, http.StatusNotFound, status, "%s: %.200s", path, body)
+		require.Contains(t, body, "randao mix unavailable")
+	}
+
+	deleteMix(data.Slot)
+	status, body = dutiesSpecStatusRequest(t, h, http.MethodPost, livenessPath, `["0"]`)
+	require.Equal(t, http.StatusInternalServerError, status, "%.200s", body)
+	require.Contains(t, body, "randao mix unavailable")
 }
