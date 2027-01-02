@@ -1047,7 +1047,10 @@ func TestHistoricalDependentRootKeepsTheMissingWord(t *testing.T) {
 	_, tx := mdbxtest.NewTestTx(t)
 	view := snapshotsynctest.OpenShortStateSegment(t, kv.BlockRoot, 0, func(uint64) []byte { return make([]byte, 32) }).View()
 	defer view.Close()
-	h := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+	h := &ApiHandler{
+		beaconChainCfg: &clparams.MainnetBeaconConfig,
+		stateReader:    historical_states_reader.NewHistoricalStatesReader(&clparams.MainnetBeaconConfig, nil, state_accessors.NewStaticValidatorTable(), nil, nil, nil),
+	}
 	getter := state_accessors.GetValFnTxAndSnapshot(tx, view)
 	requireMissingWord := func(epoch, slot uint64) {
 		t.Helper()
@@ -1062,13 +1065,35 @@ func TestHistoricalDependentRootKeepsTheMissingWord(t *testing.T) {
 	requireMissingWord(0, 0)
 	requireMissingWord(2, 31)
 
-	// The canonical index can be behind, so the root of an earlier slot is not the answer.
-	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 30, common.Hash{1}))
+	requireRoot := func(want common.Hash) {
+		t.Helper()
+		root, err := h.getHistoricalDependentRoot(tx, getter, 2, true)
+		require.NoError(t, err)
+		require.Equal(t, want, root)
+	}
+	// The index stops at slot 30, so it does not show if slot 31 has a block.
+	parentRoot, missingRoot, nextRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 30, parentRoot))
+	require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, parentRoot, 30))
 	requireMissingWord(2, 31)
-	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 31, common.Hash{2}))
-	root, err := h.getHistoricalDependentRoot(tx, getter, 2, true)
-	require.NoError(t, err)
-	require.Equal(t, common.Hash{2}, root)
+
+	// The parent of the next block is after slot 31, or its slot is not known.
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 33, nextRoot))
+	require.NoError(t, beacon_indicies.WriteParentBlockRoot(tx, nextRoot, missingRoot))
+	requireMissingWord(2, 31)
+	require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, missingRoot, 32))
+	requireMissingWord(2, 31)
+
+	// The parent of the next block is at slot 31, where only the canonical row is missing.
+	require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, missingRoot, 31))
+	requireRoot(missingRoot)
+
+	// The parent of the next block is at slot 30, so slot 31 has no block.
+	require.NoError(t, beacon_indicies.WriteParentBlockRoot(tx, nextRoot, parentRoot))
+	requireRoot(parentRoot)
+
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 31, missingRoot))
+	requireRoot(missingRoot)
 }
 
 func TestHistoricalProposerMissingCoveredRootBeforePendingBalance(t *testing.T) {
