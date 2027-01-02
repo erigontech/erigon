@@ -153,11 +153,17 @@ func (c *Compiler) compileLine() error {
 		return compileErr(lvalue, lvalue.text, fmt.Sprintf("%v or %v", labelDef, element))
 	}
 
-	if n := c.next(); n.typ != lineEnd {
+	if n := c.next(); n.typ != lineEnd && !isSourceEnd(n) {
 		return compileErr(n, n.text, lineEnd.String())
 	}
 
 	return nil
+}
+
+// isSourceEnd reports whether the source ends at t. The lexer also emits eof when
+// it stops at a character that it does not know, and then the token has text.
+func isSourceEnd(t token) bool {
+	return t.typ == eof && t.text == ""
 }
 
 // compileNumber compiles the number to bytes
@@ -192,7 +198,7 @@ func (c *Compiler) compileElement(element token) error {
 			pos := big.NewInt(int64(c.labels[rvalue.text])).Bytes()
 			pos = append(make([]byte, 4-len(pos)), pos...)
 			c.pushBin(pos)
-		case lineEnd:
+		case lineEnd, eof:
 			c.pos--
 		default:
 			return compileErr(rvalue, rvalue.text, "number, string or label")
