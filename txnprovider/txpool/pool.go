@@ -2828,8 +2828,11 @@ func (p *TxPool) addLocked(view kvcache.CacheView, mt *metaTxn, announcements *A
 
 func (p *TxPool) addQueued(mt *metaTxn, reason string) {
 	p.queued.Add(mt, reason, p.logger)
-	id := mt.TxnSlot.SenderID
-	p.sendersToRefreshUntil[id] = max(p.sendersToRefreshUntil[id], p.lastAnnouncedVersion)
+	p.refreshOnNextBlock(mt.TxnSlot.SenderID)
+}
+
+func (p *TxPool) refreshOnNextBlock(senderID uint64) {
+	p.sendersToRefreshUntil[senderID] = max(p.sendersToRefreshUntil[senderID], p.lastAnnouncedVersion)
 }
 
 // discardLocked removes the entry from the pool indexes and queues its database
@@ -2847,7 +2850,9 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	delete(p.byHash, hashStr)
 	p.deletedTxns = append(p.deletedTxns, mt)
 	p.all.delete(mt, reason, p.logger)
-	if !p.all.hasTxns(mt.TxnSlot.SenderID) {
+	if p.all.hasTxns(mt.TxnSlot.SenderID) {
+		p.refreshOnNextBlock(mt.TxnSlot.SenderID)
+	} else {
 		delete(p.sendersToRefreshUntil, mt.TxnSlot.SenderID)
 	}
 	p.discardReasonsLRU.Add(hashStr, reason)
@@ -2868,7 +2873,6 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 }
 
 // sweepDormantQueued evicts a sender's queued transactions once its dormancy timer expires.
-// It also removes timers for senders that have left the queued sub-pool.
 //
 // The dormancy threshold is expressed in blocks, not wall-clock time. It is computed as:
 //
@@ -2907,8 +2911,8 @@ func (p *TxPool) sweepDormantQueued(ctx context.Context, currentBlock uint64, lo
 		p.lock.Lock()
 		defer p.lock.Unlock()
 
-		for senderID, lastBlock := range p.senderLastActivity {
-			// Self-healing: remove map entries for senders no longer in the queued pool.
+		maps.DeleteFunc(p.senderLastActivity, func(senderID, _ uint64) bool { return !p.all.hasTxns(senderID) })
+		for senderID := range p.all.senderIDTxnCount {
 			hasQueued := false
 			p.all.ascend(senderID, func(mt *metaTxn) bool {
 				if mt.currentSubPool == QueuedSubPool {
@@ -2917,8 +2921,9 @@ func (p *TxPool) sweepDormantQueued(ctx context.Context, currentBlock uint64, lo
 				}
 				return true
 			})
-			if !hasQueued {
-				delete(p.senderLastActivity, senderID)
+			lastBlock, ok := p.senderLastActivity[senderID]
+			if !hasQueued || !ok {
+				p.senderLastActivity[senderID] = currentBlock
 				continue
 			}
 

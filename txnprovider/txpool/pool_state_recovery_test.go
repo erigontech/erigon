@@ -697,8 +697,10 @@ func TestPoolRefreshesRemovedSender(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 	require.Equal(t, PendingSubPool, pool.byHash[string(txn.IDHash[:])].currentSubPool)
+	require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(common.Hash{2}, 0), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.Equal(t, PendingSubPool, pool.byHash[string(txn.IDHash[:])].currentSubPool)
 
-	change := newBlockChangeForAccounts(common.Hash{2}, 0)
+	change := newBlockChangeForAccounts(common.Hash{3}, 0)
 	change.ChangeBatch = append([]*remoteproto.StateChange{{
 		Direction: remoteproto.Direction_UNWIND,
 		Changes: []*remoteproto.AccountChange{{
