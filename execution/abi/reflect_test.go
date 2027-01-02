@@ -23,6 +23,8 @@ import (
 	"math/big"
 	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 type reflectTest struct {
@@ -260,4 +262,35 @@ func TestConvertType(t *testing.T) {
 	if out3[1].Y.Cmp(big.NewInt(4)) != 0 {
 		t.Errorf("ConvertType failed, got %v want %v", out3[1].Y, big.NewInt(2))
 	}
+}
+
+func TestCopyIntoFilledInterface(t *testing.T) {
+	one := Arguments{{Name: "a"}}
+	two := Arguments{{Name: "a"}, {Name: "b"}}
+
+	t.Run("atomic", func(t *testing.T) {
+		var out any
+		for _, want := range []uint8{1, 2} {
+			require.NoError(t, one.Copy(&out, []any{want}))
+			require.Equal(t, want, out)
+		}
+	})
+	t.Run("struct", func(t *testing.T) {
+		var out struct{ A, B any }
+		for _, want := range [][]any{{uint8(1), "x"}, {uint8(2), "y"}} {
+			require.NoError(t, two.Copy(&out, want))
+			require.Equal(t, want, []any{out.A, out.B})
+		}
+	})
+	t.Run("pointer is written through", func(t *testing.T) {
+		var a uint8
+		var b string
+		require.NoError(t, two.Copy(&[]any{&a, &b}, []any{uint8(1), "x"}))
+		require.Equal(t, uint8(1), a)
+		require.Equal(t, "x", b)
+	})
+	t.Run("nil pointer is an error", func(t *testing.T) {
+		var out any = (*uint8)(nil)
+		require.Error(t, one.Copy(&out, []any{uint8(1)}))
+	})
 }
