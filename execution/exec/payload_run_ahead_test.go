@@ -24,6 +24,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -323,6 +324,9 @@ func TestRunAheadGoesOnAfterAGuessReverts(t *testing.T) {
 
 func TestRunAheadGoesOnWhileCalldataAddressesLoad(t *testing.T) {
 	contracts := ownSlotContracts(common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a00"), 16)
+	caller := &contracts[0]
+	caller.code = append(caller.code[:len(caller.code)-1], byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.STOP))
+	caller.slots = [][]byte{mempoolWarmupSlot(0)}
 	db, bra, stateCache := newRunAheadDB(t, contracts)
 	var data []byte
 	for _, contract := range contracts[1:] {
@@ -332,12 +336,21 @@ func TestRunAheadGoesOnWhileCalldataAddressesLoad(t *testing.T) {
 	header.Coinbase = mempoolWarmupTo
 	queue := make(chan runAheadKey, runAheadQueue)
 	loaderErr := make(chan error, 1)
+	called := make(chan struct{})
+	endOfCalls := sync.OnceFunc(func() { close(called) })
 	go func() {
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-called:
+		case <-time.After(20 * time.Second):
+		}
 		var loaded atomic.Int64
 		loaderErr <- bra.loadRunAheadKeys(t.Context(), db, queue, &loaded)
+		for k := range queue {
+			k.loads.Done()
+		}
 	}()
-	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.StorageDomain, onRead: func([]byte, kv.GetLatestOptions) { endOfCalls() }}
+	require.NoError(t, tracked.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
 		_, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
 		return err
 	}))
@@ -368,14 +381,16 @@ func TestRunAheadKeepsARevertInARoundAfterGuesses(t *testing.T) {
 	p.Op(vm.DUP1, vm.SLOAD, vm.POP).Push(1).Op(vm.SWAP1, vm.SUB, vm.DUP1).Push(loop).Op(vm.JUMPI)
 	p.Call(nil, callee, 0, 0, 0, 0, 0).Push(0x100).Op(vm.ADD, vm.SLOAD, vm.STOP)
 	contract := runAheadContract{addr: mempoolWarmupTo, code: p.Bytes(), slots: slotLoopContracts()[0].slots}
-	afterFailure := mempoolWarmupSlot(0)
-	afterFailure[30] = 1
-	contract.slots = append(contract.slots, afterFailure)
+	for called := range 2 {
+		slot := mempoolWarmupSlot(byte(called))
+		slot[30] = 1
+		contract.slots = append(contract.slots, slot)
+	}
 	contracts := []runAheadContract{contract, {addr: callee, code: program.New().Push0().Push0().Op(vm.REVERT).Bytes()}}
 	db, bra, stateCache := newRunAheadDB(t, contracts)
 	warmPayload(t, db, bra, 10_000_000)
 	loaded, total := loadedRunAheadSlots(stateCache, contracts)
-	require.Equal(t, total, loaded, "the last round has no guess, so it reads the slot that follows a failed call")
+	require.Equal(t, total, loaded, "the first round follows a forgiven call, the last round a failed one")
 }
 
 func TestRunAheadEndsAfterARoundWithoutGuesses(t *testing.T) {
