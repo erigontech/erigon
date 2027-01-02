@@ -248,7 +248,9 @@ var (
 	maxConnsPerHost    = initIntFromEnv("DOWNLOADER_MAX_CONNS_PER_HOST", 10, 0)
 	tcpReadBufferSize  = initIntFromEnv("DOWNLOADER_TCP_READ_BUFFER_SIZE", 0, 0)
 	useHttp3           = os.Getenv("DOWNLOADER_HTTP3") != ""
-	forceIpv4          = os.Getenv("DOWNLOADER_FORCE_IPV4") != ""
+	// Same as http.DefaultTransport. A custom Transport has no handshake limit by default.
+	tlsHandshakeTimeout = 10 * time.Second
+	forceIpv4           = os.Getenv("DOWNLOADER_FORCE_IPV4") != ""
 )
 
 // Configure a downloader transport (requests and metainfo sources). These now use common settings.
@@ -261,6 +263,7 @@ func makeTransport() http.RoundTripper {
 		// Big hammer to achieve one request per connection.
 		DisableKeepAlives:     os.Getenv("DOWNLOADER_DISABLE_KEEP_ALIVES") != "",
 		ResponseHeaderTimeout: time.Minute,
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
 		MaxConnsPerHost:       maxConnsPerHost,
 		IdleConnTimeout:       10 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (conn net.Conn, err error) {
@@ -1573,6 +1576,13 @@ func GetMetainfoFromWebseed(
 			err = fmt.Errorf("fetching from %q: %w", url, err)
 		}
 	}()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	defer func() {
+		if err != nil && errors.Is(context.Cause(ctx), errMetainfoFetchTimeout) {
+			err = errMetainfoFetchTimeout
+		}
+	}()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return
@@ -1581,23 +1591,50 @@ func GetMetainfoFromWebseed(
 	if err != nil {
 		return
 	}
+	// The transport bounds the wait for headers, so only the body needs a timer. Starting it here
+	// also keeps time queued for a connection out of it.
+	timer := time.AfterFunc(metainfoFetchTimeout, func() { cancel(errMetainfoFetchTimeout) })
+	defer timer.Stop()
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		err = fmt.Errorf("unexpected http response status code: %v", resp.StatusCode)
 		return
 	}
-	tr := io.TeeReader(resp.Body, w)
-	dec := bencode.NewDecoder(tr)
-	err = dec.Decode(&mi)
-	if err != nil {
-		err = fmt.Errorf("decoding metainfo response body: %w", err)
+	if resp.ContentLength > maxWebseedMetainfoSize {
+		err = fmt.Errorf("content length %v: %w", resp.ContentLength, errWebseedMetainfoTooLarge)
 		return
 	}
-	// Do we want dec.ReadEOF here? Answer: Yes. If we get a response that replies incorrectly with
-	// valid bencoding and then more stuff we're doing the wrong thing.
-	err = dec.ReadEOF()
+	// One byte over the cap tells an oversized body from one that ends exactly at it.
+	body := &io.LimitedReader{R: resp.Body, N: maxWebseedMetainfoSize + 1}
+	tr := io.TeeReader(body, w)
+	dec := bencode.NewDecoder(tr)
+	err = dec.Decode(&mi)
+	if err == nil {
+		// Do we want dec.ReadEOF here? Answer: Yes. If we get a response that replies incorrectly with
+		// valid bencoding and then more stuff we're doing the wrong thing.
+		err = dec.ReadEOF()
+	} else {
+		err = fmt.Errorf("decoding metainfo response body: %w", err)
+	}
+	if body.N == 0 {
+		err = errors.Join(errWebseedMetainfoTooLarge, err)
+	}
 	return
 }
+
+var (
+	// Bounds reading the body: the transport only bounds the wait for headers. Matches the
+	// anacrolix/torrent default for metainfo sources.
+	metainfoFetchTimeout = time.Minute
+	// Matches the cap anacrolix/torrent applies to metainfo sources.
+	maxWebseedMetainfoSize int64 = 64 << 20
+)
+
+var (
+	errWebseedMetainfoTooLarge = errors.New("webseed metainfo response too large")
+	// Wraps DeadlineExceeded rather than surfacing the cancellation, which callers treat as shutdown.
+	errMetainfoFetchTimeout = fmt.Errorf("webseed metainfo fetch timed out: %w", context.DeadlineExceeded)
+)
 
 // Add a torrent with a known info hash. Either someone else made it, or it was on disk. This might
 // be two functions now, the infoHashHint is getting a bit heavy.
