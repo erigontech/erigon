@@ -168,19 +168,15 @@ func TestCheckCaplinBlocksRejectsWrongIndexBase(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 	dirs := datadir.New(t.TempDir())
 	info := writeCaplinIntegritySegmentData(t, dirs, snaptype.BeaconBlocks, 0, limit, func(uint64) []byte { return nil })
-	wrongInfo := info
-	wrongInfo.From = 1
-	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), wrongInfo, 1, dirs.Tmp, &background.Progress{}, log.LvlCrit, log.New()))
-	currentIndex := filepath.Join(dirs.Snap, snaptype.BeaconBlocks.IdxFileName(version.V1_1, 0, limit))
-	legacyIndex := filepath.Join(dirs.Snap, snaptype.BeaconBlocks.IdxFileName(version.V1_0, 0, limit))
-	require.NoError(t, os.Rename(currentIndex, legacyIndex))
+	writeCaplinIntegrityIndex(t, info, dirs.Tmp, 1, nil)
+	moveReviewBeaconPairToV10(t, dirs)
 
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
 	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, true, log.New())
 	require.ErrorContains(t, err, "expected index base 0, got 1")
-	require.ErrorContains(t, err, filepath.Base(legacyIndex))
+	require.ErrorContains(t, err, snaptype.BeaconBlocks.IdxFileName(version.V1_0, 0, limit))
 }
 
 func TestCaplinBlocksRejectsEmptyIndexRange(t *testing.T) {

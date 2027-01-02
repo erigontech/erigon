@@ -398,6 +398,18 @@ func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
 	for len(s.indexes) < len(s.Type().Indexes()) {
 		s.indexes = append(s.indexes, nil)
 	}
+	if s.Type().Enum() == snaptype.CaplinEnums.BeaconBlocks || s.Type().Enum() == snaptype.CaplinEnums.BlobSidecars {
+		if s.indexes[0] != nil {
+			return nil
+		}
+		name := s.Type().IdxFileName(s.Version(), s.From(), s.To())
+		index, err := recsplit.OpenIndex(filepath.Join(dir, name))
+		if err != nil {
+			return fmt.Errorf("%w, fileName: %s", err, name)
+		}
+		s.indexes[0] = index
+		return nil
+	}
 
 	for i, fileName := range s.Type().IdxFileNames(s.from, s.to) {
 		if s.indexes[i] != nil {
@@ -430,6 +442,42 @@ func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
 		s.indexes[i] = index
 	}
 
+	return nil
+}
+
+func (s *DirtySegment) validSlotOffsets() (valid bool) {
+	defer func() {
+		if recover() != nil {
+			valid = false
+		}
+	}()
+	idx := s.Index()
+	if idx == nil || !idx.Enums() || idx.BaseDataID() != s.From() || idx.KeyCount() != uint64(s.Count()) {
+		return false
+	}
+	g := s.MakeGetter()
+	var offset uint64
+	for i := range idx.KeyCount() {
+		if !g.HasNext() || idx.OrdinalLookup(i) != offset {
+			return false
+		}
+		offset, _ = g.Skip()
+	}
+	return offset == uint64(g.Size())
+}
+
+func (s *DirtySegment) openSlotIndex(dir string, optimistic bool, entries []string) error {
+	_, newest, _, err := version.MatchVersionedFile(snaptype.SegmentFileMask(s.From(), s.To(), s.Type().Enum()), entries, dir)
+	if err != nil {
+		return err
+	}
+	older := newest.Greater(s.Version())
+	if err := s.OpenIdxIfNeed(dir, optimistic || older, entries); err != nil || !s.IsIndexed() {
+		return err
+	}
+	if older && !s.validSlotOffsets() {
+		s.closeIdx()
+	}
 	return nil
 }
 
@@ -1382,6 +1430,13 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 				continue
 			}
 			indexJobs[sn] = struct{}{}
+			if f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks || f.Type.Enum() == snaptype.CaplinEnums.BlobSidecars {
+				if sn.IsIndexed() {
+					continue
+				}
+				wg.Go(func() error { return sn.openSlotIndex(s.dir, optimistic, dirEntries) })
+				continue
+			}
 			wg.Go(func() error {
 				return sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries)
 			})

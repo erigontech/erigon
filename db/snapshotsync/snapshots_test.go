@@ -691,6 +691,22 @@ func TestMergeKeepsFinishedRangesOnLaterFailure(t *testing.T) {
 	}
 }
 
+func TestMergedCaplinIndexUsesOutputVersion(t *testing.T) {
+	for _, typ := range snaptype.CaplinSnapshotTypes {
+		t.Run(typ.Name(), func(t *testing.T) {
+			dir := t.TempDir()
+			v := typ.Versions().Current
+			createTestSegmentFile(t, 0, 10_000, typ.Enum(), dir, v, log.New())
+			require.NoError(t, buildOneKeyIdx(t.Context(), filepath.Join(dir, typ.IdxFileName(v.BumpMinor(), 0, 10_000)), dir, log.New()))
+			s := NewDirtySegment(typ, v, 0, 10_000, false)
+			require.NoError(t, s.Open(dir))
+			defer s.close()
+			require.NoError(t, s.openIdx(dir, nil))
+			require.Equal(t, typ.IdxFileName(v, 0, 10_000), s.Index().FileName())
+		})
+	}
+}
+
 func TestMergeSubSegmentClosesOutputOnIndexFailure(t *testing.T) {
 	logger := log.New()
 	dir := t.TempDir()

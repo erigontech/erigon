@@ -1214,7 +1214,7 @@ func TestCaplinBlocksRejectsUnsupportedIndexVersion(t *testing.T) {
 	writeCaplinIntegritySegment(t, dirs, snaptype.BeaconBlocks, 0, 8, func(uint64) []byte { return nil })
 	current := filepath.Join(dirs.Snap, snaptype.BeaconBlocks.IdxFileName(snaptype.BeaconBlocks.Versions().Current, 0, 8))
 	unsupported := filepath.Join(dirs.Snap, snaptype.BeaconBlocks.IdxFileName(version.V2_0, 0, 8))
-	require.NoError(t, os.Rename(current, unsupported))
+	require.NoError(t, os.Link(current, unsupported))
 	snapshots := openReviewBeaconSnapshots(t, dirs, &cfg)
 
 	err := CheckCaplinBlocks(t.Context(), snapshots, &cfg, nil, true, true, log.New())
