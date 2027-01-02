@@ -80,6 +80,7 @@ const maxCallStackSize = 4096
 var (
 	errStackOverflow = fmt.Errorf("tracer exceeded the maximum call stack size of %d", maxCallStackSize)
 	errInvalidThrow  = errors.New("the tracer threw a value that cannot be printed")
+	errInvalidBuffer = errors.New("invalid buffer type")
 )
 
 type (
@@ -94,6 +95,9 @@ func toBuf(vm *goja.Runtime, bufType goja.Value, val []byte) (goja.Value, error)
 }
 
 func fromBuf(vm *goja.Runtime, bufType goja.Value, buf goja.Value, allowString bool) ([]byte, error) {
+	if buf == nil { // goja passes nil for an argument the script left out
+		return nil, errInvalidBuffer
+	}
 	obj := buf.ToObject(vm)
 	switch obj.ClassName() {
 	case "String":
@@ -110,13 +114,19 @@ func fromBuf(vm *goja.Runtime, bufType goja.Value, buf goja.Value, allowString b
 		return b, nil
 
 	case "Object":
-		if !obj.Get("constructor").SameAs(bufType) {
+		constructor := obj.Get("constructor")
+		if constructor == nil || !constructor.SameAs(bufType) {
 			break
 		}
-		b := obj.Get("buffer").Export().(goja.ArrayBuffer).Bytes()
-		return b, nil
+		buffer := obj.Get("buffer")
+		if buffer == nil {
+			break
+		}
+		if b, ok := buffer.Export().(goja.ArrayBuffer); ok {
+			return b.Bytes(), nil
+		}
 	}
-	return nil, errors.New("invalid buffer type")
+	return nil, errInvalidBuffer
 }
 
 // jsTracer is an implementation of the Tracer interface which evaluates

@@ -712,6 +712,28 @@ func TestTracerErrorDoesNotRunJavaScript(t *testing.T) {
 	}
 }
 
+func TestInvalidBufferArguments(t *testing.T) {
+	t.Parallel()
+	for name, call := range map[string]string{
+		"missing argument":      `toHex()`,
+		"no constructor":        `toHex(Object.create(null))`,
+		"fake without buffer":   `toHex({constructor: Uint8Array})`,
+		"fake with null buffer": `toHex({constructor: Uint8Array, buffer: null})`,
+		"fake with a number":    `toHex({constructor: Uint8Array, buffer: 1})`,
+		"string converter":      `toAddress(Object.create(null))`,
+		"second argument":       `toContract2("0x00", "0x00")`,
+		"db method":             `db.getBalance(Object.create(null))`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tracer, err := newJsTracer(`{result: function(ctx, db) { return `+call+` }, fault: function() {}}`, nil, nil)
+			require.NoError(t, err)
+			require.NotPanics(t, func() { _, err = runTrace(tracer, testCtx(), chain.AllProtocolChanges, nil) })
+			require.ErrorContains(t, err, "invalid buffer type")
+		})
+	}
+}
+
 func TestTimeoutWhilePrintingInterruptIsKept(t *testing.T) {
 	t.Parallel()
 	const code = `{result: function() {
