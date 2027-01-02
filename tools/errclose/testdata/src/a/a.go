@@ -542,3 +542,48 @@ func ClosesFieldOfNamedResult() (res result, err error) {
 	}
 	return res, nil
 }
+
+func LeaksSiblingField() (*Service, error) {
+	s := &Service{}
+	var err error
+	if s.db, err = OpenDB(); err != nil {
+		return nil, err
+	}
+	if s.extra, err = OpenDB(); err != nil {
+		s.db.Close()
+		return nil, err
+	}
+	if err := check(); err != nil {
+		s.db.Close()
+		return nil, err // want `s.extra \(line \d+\) stays open`
+	}
+	return s, nil
+}
+
+func LeaksWhenCompoundDeferChecksShadowedErr(keep bool) (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil && !keep {
+			db.Close()
+		}
+	}()
+	if err := check(); err != nil {
+		return nil, err // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}
+
+func LeaksAfterBlankAssign() (*Service, error) {
+	db, err := OpenDB()
+	if err != nil {
+		return nil, err
+	}
+	_ = db
+	if err := check(); err != nil {
+		return nil, err // want `db \(line \d+\) stays open`
+	}
+	return &Service{db: db}, nil
+}

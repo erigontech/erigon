@@ -583,8 +583,8 @@ lintci:
 
 ## errclose:                          check that constructors close what they opened when they return an error
 errclose:
-	go build -o "$(GOBIN)/errclose$(GOEXE)" ./tools/errclose
-	go vet -vettool="$(GOBIN)/errclose$(GOEXE)" ./...
+	$(GO) build -o "$(GOBIN)/errclose$(GOEXE)" ./tools/errclose
+	$(GO) vet -vettool="$(GOBIN)/errclose$(GOEXE)" ./...
 
 ## lint:                              run all linters (fast-only first for quick feedback, then full)
 lint:

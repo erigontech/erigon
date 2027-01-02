@@ -96,7 +96,7 @@ func checkFunc(pass *analysis.Pass, g *cfg.CFG, ft *ast.FuncType, body *ast.Bloc
 		for i, n := range b.Nodes {
 			for _, o := range openedBy(pass, n, ft, body) {
 				if ret := o.leak(b, i+1); ret != nil {
-					pass.ReportRangef(ret, "%s (line %d) stays open when this error returns: close it first", o.owner.Name(), pass.Fset.Position(o.call.Pos()).Line)
+					pass.ReportRangef(ret, "%s (line %d) stays open when this error returns: close it first", o.expr, pass.Fset.Position(o.call.Pos()).Line)
 				}
 			}
 		}
@@ -352,13 +352,16 @@ func (o *open) guardOf(d *ast.DeferStmt) (guard *types.Var) {
 		if !ok || !contains(s.Body, o.closes) {
 			return false
 		}
-		c, ok := ast.Unparen(s.Cond).(*ast.BinaryExpr)
-		if ok && c.Op == token.NEQ && isNil(c.Y) && isError(o.pass.TypesInfo.TypeOf(c.X)) {
+		return contains(s.Cond, func(n ast.Node) bool {
+			c, ok := n.(*ast.BinaryExpr)
+			if !ok || c.Op != token.NEQ || !isNil(c.Y) || !isError(o.pass.TypesInfo.TypeOf(c.X)) {
+				return false
+			}
 			if v := rootVar(o.pass, c.X); !o.isNamedResult(v) {
 				guard = v
 			}
-		}
-		return true
+			return true
+		})
 	})
 	return guard
 }
@@ -411,13 +414,13 @@ func (o *open) handsOver(n ast.Node) bool {
 			return o.mentions(n, o.holders)
 		case *ast.SelectorExpr:
 			// the close passed as a value: context.AfterFunc(ctx, db.Close)
-			return releases.MatchString(n.Sel.Name) && o.mentions(n.X, o.holders)
+			return releases.MatchString(n.Sel.Name) && !o.isSibling(n.X) && o.mentions(n.X, o.holders)
 		case *ast.CallExpr:
 			return o.closes(n) || calleeName(o.pass, n) == "append" && o.mentions(n, o.holders)
 		case *ast.AssignStmt:
 			for i, l := range n.Lhs {
 				_, element := l.(*ast.IndexExpr)
-				if (element || !o.isLocal(rootVar(o.pass, l))) && o.mentions(n.Rhs[min(i, len(n.Rhs)-1)], o.holders) {
+				if (element || types.ExprString(l) != "_" && !o.isLocal(rootVar(o.pass, l))) && o.mentions(n.Rhs[min(i, len(n.Rhs)-1)], o.holders) {
 					return true
 				}
 			}
@@ -438,15 +441,24 @@ func (o *open) closes(n ast.Node) bool {
 	if !releases.MatchString(calleeName(o.pass, call)) {
 		return false
 	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if ok && o.isSibling(sel.X) {
+		return false
+	}
 	if o.mentions(call, o.holders) {
 		return true
 	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
 		return false
 	}
 	closed := rootVar(o.pass, sel.X)
 	return closed != nil && closable(closed.Type()) && o.mentions(o.call, map[*types.Var]bool{closed: true})
+}
+
+// isSibling reports whether e is another field of the owner: s.extra when the call opened s.db.
+func (o *open) isSibling(e ast.Expr) bool {
+	field := types.ExprString(e)
+	return strings.Contains(o.expr, ".") && rootVar(o.pass, e) == o.owner && !strings.HasPrefix(o.expr+".", field+".")
 }
 
 func calleeName(pass *analysis.Pass, call *ast.CallExpr) string {
