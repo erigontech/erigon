@@ -877,7 +877,6 @@ func (ot *OeTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.M
 	ot.lastVmOp = &VmTraceOp{Ex: &VmTraceEx{}}
 	vmTrace.Ops = append(vmTrace.Ops, ot.lastVmOp)
 	ot.lastOp = vm.OpCode(op)
-	ot.lastVmOp.Cost = int(cost.Execution)
 	ot.lastVmOp.StateGasCost = cost.State
 	ot.lastVmOp.Pc = int(pc)
 	if !ot.compat {
@@ -888,6 +887,7 @@ func (ot *OeTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.M
 		ot.lastVmOp.Ex = nil
 		return
 	}
+	ot.lastVmOp.Cost = int(cost.Execution)
 	ot.lastVmOp.Ex.Push = []string{}
 	gasRemaining := scope.Gas()
 	ot.lastVmOp.Ex.StateGasRemaining = gasRemaining.State
@@ -948,6 +948,7 @@ func (ot *OeTracer) OnFaultV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.Md
 		ot.lastVmOp = nil
 		return
 	}
+	ot.lastVmOp.Cost = 0
 	ot.lastVmOp.Ex = nil
 }
 

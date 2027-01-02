@@ -1848,7 +1848,7 @@ func vmTraceSteps(trace *VmTrace) []string {
 	for _, op := range trace.Ops {
 		step := fmt.Sprintf("%d %s", op.Pc, op.Op)
 		if op.Ex == nil {
-			step += " halted"
+			step += fmt.Sprintf(" halted cost %d", op.Cost)
 		} else {
 			step += fmt.Sprintf(" %v", op.Ex.Push)
 			if op.Ex.Mem != nil {
@@ -1958,19 +1958,25 @@ func TestTraceCallVmTraceExecutedOps(t *testing.T) {
 		{
 			name: "invalid jump destination",
 			code: []byte{byte(vm.PUSH1), 3, byte(vm.JUMP), byte(vm.STOP)},
-			want: []string{"0 PUSH1 [0x3]", "2 JUMP halted"},
+			want: []string{"0 PUSH1 [0x3]", "2 JUMP halted cost 0"},
+		},
+		{
+			name:      "out of gas expanding memory",
+			code:      staticCallChild,
+			childCode: []byte{byte(vm.PUSH3), 4, 0, 0, byte(vm.MLOAD)},
+			want:      staticCallSteps("0 PUSH3 [0x40000]", "4 MLOAD halted cost 0"),
 		},
 		{
 			name:      "sstore in a static call",
 			code:      staticCallChild,
 			childCode: []byte{byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE)},
-			want:      staticCallSteps("0 PUSH1 [0x1]", "2 PUSH0 [0x0]", "3 SSTORE halted"),
+			want:      staticCallSteps("0 PUSH1 [0x1]", "2 PUSH0 [0x0]", "3 SSTORE halted cost 0"),
 		},
 		{
 			name:      "create in a static call",
 			code:      staticCallChild,
 			childCode: []byte{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.CREATE)},
-			want:      staticCallSteps("0 PUSH0 [0x0]", "1 PUSH0 [0x0]", "2 PUSH0 [0x0]", "3 CREATE halted"),
+			want:      staticCallSteps("0 PUSH0 [0x0]", "1 PUSH0 [0x0]", "2 PUSH0 [0x0]", "3 CREATE halted cost 0"),
 		},
 		{
 			name: "value call in a static call",
@@ -1981,7 +1987,7 @@ func TestTraceCallVmTraceExecutedOps(t *testing.T) {
 				byte(vm.PUSH2), 0xff, 0xff, byte(vm.CALL),
 			},
 			want: staticCallSteps("0 PUSH1 [0x1]", "2 PUSH1 [0x40]", "4 PUSH0 [0x0]", "5 PUSH0 [0x0]", "6 PUSH1 [0x1]", "8 PUSH0 [0x0]",
-				"9 PUSH2 [0xffff]", "12 CALL halted"),
+				"9 PUSH2 [0xffff]", "12 CALL halted cost 0"),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2032,7 +2038,7 @@ func TestTraceCallVmTraceImmediateOpsHalt(t *testing.T) {
 				result, err := api.Call(context.Background(), TraceCallParam{From: &bankAddr, To: &target},
 					[]string{TraceTypeVmTrace}, nil, &TraceCallConfig{StateOverrides: &overrides}, nil)
 				require.NoError(t, err)
-				require.Equal(t, []string{"0 " + op.String() + " halted"}, vmTraceSteps(result.VmTrace))
+				require.Equal(t, []string{"0 " + op.String() + " halted cost 0"}, vmTraceSteps(result.VmTrace))
 			})
 		}
 	}

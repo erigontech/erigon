@@ -359,7 +359,7 @@ Each operation has these members:
 | --- | --- | --- |
 | `pc` | Integer | Program counter. |
 | `op` | String | Mnemonic, for example `"PUSH1"`. Absent when the node runs with `--trace.compat`. |
-| `cost` | Integer | Gas charged when the operation starts, including the gas made available to a child frame (for the `CALL` family the forwarded gas without the 2,300 stipend, for the `CREATE` family the gas given to the child). |
+| `cost` | Integer | Gas charged when the operation starts, including the gas made available to a child frame (for the `CALL` family the forwarded gas without the 2,300 stipend, for the `CREATE` family the gas given to the child). If the operation halts its own frame exceptionally (`ex: null`), it reports `0`. The halt still consumes the frame's remaining execution gas. |
 | `ex` | Object \| null | Effects of the operation; `null` for an operation that halted with an error. |
 | `ex.used` | Integer | Gas **remaining** after the operation (despite the name), including the gas returned by a child frame. |
 | `ex.push` | Array | Stack words the operation leaves, deepest first, as hex quantities: one for most operations, `n+1` for `DUPn` and `SWAPn`, the result for `CALL` and `CREATE` after the child returns, none for operations that push nothing. |
