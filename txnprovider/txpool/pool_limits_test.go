@@ -179,49 +179,83 @@ func TestBaseFeeOverflowOnNonceChain(t *testing.T) {
 
 func TestOverflowKeepsTxnsBeforeLocal(t *testing.T) {
 	type submission struct {
-		sender byte
-		nonce  uint64
-		feeCap uint64
-		local  bool
+		sender        byte
+		nonce, feeCap uint64
+		local         bool
+		want          txpoolcfg.DiscardReason
 	}
-	remoteHead, localNext := submission{1, 0, 10, false}, submission{1, 1, 10, true}
-	paying, alsoPaying := submission{2, 0, 90, false}, submission{3, 0, 90, false}
-	for _, tc := range []struct {
-		name  string
-		limit int
-		txns  []submission
-		kept  []int
+	remote := func(nonce, feeCap uint64) submission {
+		return submission{1, nonce, feeCap, false, txpoolcfg.Success}
+	}
+	local := func(nonce uint64, want txpoolcfg.DiscardReason) submission {
+		return submission{1, nonce, 10, true, want}
+	}
+	paying := func(sender byte, want txpoolcfg.DiscardReason) submission {
+		return submission{sender, 0, 90, false, want}
+	}
+	for _, pool := range []struct {
+		name     string
+		baseFee  uint64
+		want     SubPoolType
+		overflow txpoolcfg.DiscardReason
 	}{
-		{name: "remote head of a local transaction", limit: 2, txns: []submission{remoteHead, localNext, paying}, kept: []int{0, 1}},
-		{name: "remote transaction between local ones", limit: 3, txns: []submission{{1, 0, 10, true}, {1, 1, 10, false}, {1, 2, 10, true}, paying}, kept: []int{0, 1, 2}},
-		{name: "no room for the local transaction", limit: 1, txns: []submission{remoteHead, localNext}, kept: []int{0}},
-		{name: "remote transaction after the local one", limit: 3, txns: []submission{remoteHead, localNext, {1, 2, 10, false}, paying}, kept: []int{0, 1, 3}},
-		{name: "local transaction replaced by a remote one", limit: 2, txns: []submission{remoteHead, localNext, {1, 1, 11, false}, paying, alsoPaying}, kept: []int{3, 4}},
+		{name: "pending", baseFee: 5, want: PendingSubPool, overflow: txpoolcfg.PendingPoolOverflow},
+		{name: "base fee", baseFee: 100, want: BaseFeeSubPool, overflow: txpoolcfg.BaseFeePoolOverflow},
 	} {
-		for _, pool := range []struct {
-			name    string
-			baseFee uint64
-			want    SubPoolType
+		for _, tc := range []struct {
+			name  string
+			limit int
+			txns  []submission
+			kept  []int
 		}{
-			{name: "pending", baseFee: 5, want: PendingSubPool},
-			{name: "base fee", baseFee: 100, want: BaseFeeSubPool},
+			{
+				name: "remote transactions before a local one", limit: 3, kept: []int{0, 1, 2},
+				txns: []submission{remote(0, 10), remote(1, 10), local(2, txpoolcfg.Success), paying(2, pool.overflow)},
+			},
+			{
+				name: "remote transaction between local ones", limit: 3, kept: []int{0, 1, 2},
+				txns: []submission{local(0, txpoolcfg.Success), remote(1, 10), local(2, txpoolcfg.Success), paying(2, pool.overflow)},
+			},
+			{
+				name: "no room for the local transaction", limit: 1, kept: []int{0},
+				txns: []submission{remote(0, 10), local(1, pool.overflow)},
+			},
+			{
+				name: "remote transaction worse than another one before the local one arrives", limit: 3, kept: []int{0, 1, 2},
+				txns: []submission{remote(0, 10), paying(2, txpoolcfg.Success), local(1, txpoolcfg.Success)},
+			},
+			{
+				name: "remote transaction after the local one", limit: 3, kept: []int{0, 1, 3},
+				txns: []submission{remote(0, 10), local(1, txpoolcfg.Success), remote(2, 10), paying(2, txpoolcfg.Success)},
+			},
+			{
+				name: "local transaction replaced by a remote one", limit: 2, kept: []int{3, 4},
+				txns: []submission{remote(0, 10), local(1, txpoolcfg.Success), remote(1, 11), paying(2, txpoolcfg.Success), paying(3, txpoolcfg.Success)},
+			},
+			{
+				name: "local transaction removed by the refresh", limit: 2, kept: []int{2, 3},
+				txns: []submission{remote(0, 10), local(100, txpoolcfg.NonceTooDistant), paying(2, txpoolcfg.Success), paying(3, txpoolcfg.Success)},
+			},
 		} {
-			t.Run(tc.name+"/"+pool.name, func(t *testing.T) {
+			t.Run(pool.name+"/"+tc.name, func(t *testing.T) {
 				ctx, p, _, _ := newTestPool(t)
 				p.pending.limit, p.baseFee.limit = tc.limit, tc.limit
+				announceBaseFee(t, p, 1, pool.baseFee, common.Address{1}, common.Address{2}, common.Address{3})
 				for i, txn := range tc.txns {
 					sender := common.Address{txn.sender}
 					slot := newTestTxnSlot(txn.nonce, 0, 1, txn.feeCap, 21_000)
 					slot.IDHash[0] = byte(i + 1)
-					announceBaseFee(t, p, uint64(i+1), pool.baseFee, common.Address{1}, common.Address{2}, common.Address{3})
-					if !txn.local {
-						submitRemoteTxns(t, p, sender, slot)
-						continue
+					var reasons []txpoolcfg.DiscardReason
+					if txn.local {
+						var slots TxnSlots
+						slots.Append(slot, sender[:], true)
+						var err error
+						reasons, err = p.AddLocalTxns(ctx, slots)
+						require.NoError(t, err)
+					} else {
+						reasons = submitRemoteTxns(t, p, sender, slot)
 					}
-					var local TxnSlots
-					local.Append(slot, sender[:], true)
-					_, err := p.AddLocalTxns(ctx, local)
-					require.NoError(t, err)
+					require.Equal(t, []txpoolcfg.DiscardReason{txn.want}, reasons, "transaction %d", i)
 				}
 
 				var kept []int
@@ -230,6 +264,7 @@ func TestOverflowKeepsTxnsBeforeLocal(t *testing.T) {
 					kept = append(kept, int(mt.TxnSlot.IDHash[0])-1)
 				}
 				require.ElementsMatch(t, tc.kept, kept)
+				requireSubPoolHeapsInOrder(t, p)
 			})
 		}
 	}

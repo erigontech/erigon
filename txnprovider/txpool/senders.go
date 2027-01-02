@@ -95,18 +95,6 @@ func (b *BySenderAndNonce) descendBelow(senderID uint64, previous *metaTxn, f fu
 	})
 }
 
-func (b *BySenderAndNonce) lastLocal(senderID uint64) *metaTxn {
-	var last *metaTxn
-	b.descendBelow(senderID, nil, func(mt *metaTxn) bool {
-		if mt.subPool&IsLocal == 0 {
-			return true
-		}
-		last = mt
-		return false
-	})
-	return last
-}
-
 func (b *BySenderAndNonce) count(senderID uint64) int {
 	return b.senderIDTxnCount[senderID]
 }

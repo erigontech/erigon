@@ -3219,7 +3219,6 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 	minTip := uint64(math.MaxUint64)
 	minExpiry := uint64(math.MaxUint64)
 	followsRemote := false
-	lastLocal := p.all.lastLocal(senderID)
 	senderHasCode := !senderCodeHash.IsEmpty()
 	senderTxnKept := false
 	var toDel []*metaTxn                       // can't delete items while iterate them
@@ -3283,7 +3282,6 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 		mt.minExpiry = minExpiry
 		mt.followsRemote = followsRemote
 		followsRemote = followsRemote || mt.subPool&IsLocal == 0
-		mt.precedesLocal = lastLocal != nil && mt.TxnSlot.Nonce < lastLocal.TxnSlot.Nonce
 
 		mt.nonceDistance = 0
 		if mt.TxnSlot.Nonce > senderNonce { // no uint underflow
@@ -3329,6 +3327,16 @@ func (p *TxPool) onSenderStateChange(senderID uint64, senderNonce uint64, sender
 	for i, mt := range toDel {
 		p.discardLocked(mt, toDelReasons[i])
 	}
+
+	precedesLocal := false
+	p.all.descendBelow(senderID, nil, func(mt *metaTxn) bool {
+		if mt.precedesLocal != precedesLocal {
+			mt.precedesLocal = precedesLocal
+			p.updateInSubPool(mt)
+		}
+		precedesLocal = precedesLocal || mt.subPool&IsLocal != 0
+		return true
+	})
 
 	p.logger.Trace("[txpool] onSenderStateChange", "sender", senderID, "count", p.all.count(senderID), "pending", p.pending.Len(), "baseFee", p.baseFee.Len(), "queued", p.queued.Len())
 }
