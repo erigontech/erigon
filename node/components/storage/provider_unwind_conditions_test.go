@@ -170,3 +170,41 @@ func TestObtainableReadsTheOfferNotAConstant(t *testing.T) {
 	require.False(t, unwindConditions(stubHistory{}, target-1, nil).Obtainable(stateHistory),
 		"no offer read yet is not an offer of nothing")
 }
+
+// An unwind replays the boundary step from history, so a target below what
+// state history still covers cannot be served. Reporting that as an anonymous
+// read error leaves the caller unable to tell a pruned request from a broken
+// node; the answer is ErrPruned.
+func TestUnwindRefusesATargetBelowTheHistoryFloor(t *testing.T) {
+	t.Parallel()
+	const lastTxNum = 1_000
+	probe := stubHistory{
+		coverageStart: map[kv.Domain]uint64{
+			kv.AccountsDomain: lastTxNum + 200,
+			kv.StorageDomain:  lastTxNum + 200,
+			kv.CodeDomain:     lastTxNum + 200,
+		},
+		filesEnd: lastTxNum + 500,
+	}
+
+	err := requireUnwindHistory(probe, lastTxNum)
+
+	require.ErrorIs(t, err, kv.ErrPruned)
+}
+
+// The floor is the question, not the tip: a target the history still covers
+// must not be refused because coverage also reaches far above it.
+func TestUnwindAcceptsATargetTheHistoryStillCovers(t *testing.T) {
+	t.Parallel()
+	const lastTxNum = 1_000
+	probe := stubHistory{
+		coverageStart: map[kv.Domain]uint64{
+			kv.AccountsDomain: lastTxNum - 500,
+			kv.StorageDomain:  lastTxNum - 500,
+			kv.CodeDomain:     lastTxNum - 500,
+		},
+		filesEnd: lastTxNum + 500,
+	}
+
+	require.NoError(t, requireUnwindHistory(probe, lastTxNum))
+}

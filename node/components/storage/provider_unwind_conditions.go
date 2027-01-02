@@ -86,6 +86,14 @@ func unwindConditions(probe historyProbe, lastTxNum uint64, fetch fetchProbe) sn
 	}
 }
 
+// requireUnwindHistory reports whether an unwind to lastTxNum can be served.
+// The boundary step is replayed from history at lastTxNum+1, so a target below
+// the state-history floor is a pruned request, not a broken read.
+func requireUnwindHistory(probe historyProbe, lastTxNum uint64) error {
+	target := lastTxNum + 1
+	return kv.RequireStateHistory(probe, target, target+1)
+}
+
 // ownHistoryResidency says which half answers one type's own history at a past
 // txNum. A replay still has to be able to read the state it runs against, so a
 // type covering the target on its own is not enough.

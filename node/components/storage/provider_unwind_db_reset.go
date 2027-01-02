@@ -89,6 +89,19 @@ func (p *Provider) unwindDBPastBlock(ctx context.Context, tx kv.TemporalRwTx, to
 		return fmt.Errorf("no canonical hash recorded at toBlock %d — cannot mode-B unwind to an off-chain target", toBlock)
 	}
 
+	// The unwind replays the boundary step from history, so refuse a target
+	// below the history floor before anything in this tx is mutated.
+	var lastTxNum uint64
+	if p.Aggregator != nil {
+		lastTxNum, err = rawdbv3.TxNums.Max(ctx, tx, toBlock)
+		if err != nil {
+			return fmt.Errorf("TxNums.Max(%d) for shadow wipe: %w", toBlock, err)
+		}
+		if err := requireUnwindHistory(tx.Debug(), lastTxNum); err != nil {
+			return fmt.Errorf("unwind to block %d (lastTxNum=%d): %w", toBlock, lastTxNum, err)
+		}
+	}
+
 	if err := rawdbv3.TxNums.Truncate(tx, toBlock+1); err != nil {
 		return fmt.Errorf("TxNums.Truncate(%d): %w", toBlock+1, err)
 	}
@@ -190,10 +203,6 @@ func (p *Provider) unwindDBPastBlock(ctx context.Context, tx kv.TemporalRwTx, to
 	}
 
 	if p.Aggregator != nil {
-		lastTxNum, err := rawdbv3.TxNums.Max(ctx, tx, toBlock)
-		if err != nil {
-			return fmt.Errorf("TxNums.Max(%d) for shadow wipe: %w", toBlock, err)
-		}
 		if err := p.Aggregator.WipeWritableShadowPast(ctx, tx, lastTxNum); err != nil {
 			return fmt.Errorf("WipeWritableShadowPast(lastTxNum=%d): %w", lastTxNum, err)
 		}
