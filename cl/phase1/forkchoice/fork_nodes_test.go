@@ -38,6 +38,7 @@ type forkNodesTestGraph struct {
 	finalizedCheckpoint solid.Checkpoint
 	payloadsUndecided   bool
 	unavailable         map[common.Hash]bool
+	accepted            map[common.Hash]bool
 }
 
 func (g *forkNodesTestGraph) HasEnvelope(root common.Hash) bool {
@@ -69,7 +70,21 @@ func (g *forkNodesTestGraph) GetCurrentJustifiedCheckpoint(root common.Hash) (so
 	return g.headSnapshotForkGraph.GetCurrentJustifiedCheckpoint(root)
 }
 
+func (g *forkNodesTestGraph) MarkPayloadAccepted(root common.Hash, verified bool) {
+	if g.accepted == nil {
+		g.accepted = make(map[common.Hash]bool)
+	}
+	g.accepted[root] = verified
+}
+
+func (g *forkNodesTestGraph) ClearPayloadAccepted(root common.Hash) {
+	delete(g.accepted, root)
+}
+
 func (g *forkNodesTestGraph) PayloadAccepted(root common.Hash) (bool, bool) {
+	if verified, accepted := g.accepted[root]; accepted {
+		return verified, true
+	}
 	if g.payloadsUndecided {
 		return false, false
 	}
@@ -342,14 +357,18 @@ func TestForkNodesPreGloasInvalidAnchorIsNotExported(t *testing.T) {
 func TestForkNodesGloasValidity(t *testing.T) {
 	for _, test := range []struct {
 		name   string
+		stored bool // whether the envelope is stored
 		status execution_client.PayloadStatus
 		err    error
-		want   string // for the block and the chain on its FULL variant
+		want   string
 	}{
 		{name: "no envelope", status: execution_client.PayloadStatusNone, want: "valid"},
-		{name: "validated", status: execution_client.PayloadStatusValidated, want: "valid"},
-		{name: "not validated", status: execution_client.PayloadStatusNotValidated, want: "optimistic"},
-		{name: "invalidated", status: execution_client.PayloadStatusInvalidated, want: "invalid"},
+		{name: "validated", stored: true, status: execution_client.PayloadStatusValidated, want: "valid"},
+		{name: "not validated", stored: true, status: execution_client.PayloadStatusNotValidated, want: "optimistic"},
+		{name: "not validated, failed to store", status: execution_client.PayloadStatusNotValidated, want: "optimistic"},
+		// Forward sync can store the envelope before the first answer.
+		{name: "invalidated after it was stored", stored: true, status: execution_client.PayloadStatusInvalidated, want: "invalid"},
+		{name: "invalidated before it was stored", status: execution_client.PayloadStatusInvalidated, want: "invalid"},
 		{name: "envelope rejected", status: execution_client.PayloadStatusInvalidated, err: execution_client.ErrInvalidEnvelope, want: "invalid"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -363,9 +382,10 @@ func TestForkNodesGloasValidity(t *testing.T) {
 			f.updateChildren(11, root, emptyChildRoot)
 			f.updateChildren(12, childRoot, grandchildRoot)
 			anchorHash, rootHash := common.Hash{1}, common.Hash{2}
-			childParentHash := rootHash // on the FULL variant of root
-			if test.status == execution_client.PayloadStatusNone {
-				childParentHash = anchorHash // the FULL variant needs the envelope
+			// OnBlock accepts a child on the FULL variant only after the envelope is stored.
+			childParentHash, wantChild := anchorHash, "valid"
+			if test.stored {
+				childParentHash, wantChild = rootHash, test.want
 			}
 			for blockRoot, hashes := range map[common.Hash][2]common.Hash{
 				root:           {anchorHash, rootHash},
@@ -376,9 +396,10 @@ func TestForkNodesGloasValidity(t *testing.T) {
 				bid := graph.blocks[blockRoot].Block.Body.GetSignedExecutionPayloadBid().Message
 				bid.ParentBlockHash, bid.BlockHash = hashes[0], hashes[1]
 			}
-			graph.noEnvelope = map[common.Hash]bool{childRoot: true, grandchildRoot: true, emptyChildRoot: true}
-			// An envelope that gets INVALID at its first answer is not stored.
-			graph.noEnvelope[root] = test.status == execution_client.PayloadStatusNone || test.status == execution_client.PayloadStatusInvalidated
+			graph.noEnvelope = map[common.Hash]bool{root: !test.stored, childRoot: true, grandchildRoot: true, emptyChildRoot: true}
+			for _, blockRoot := range []common.Hash{childRoot, grandchildRoot, emptyChildRoot} {
+				require.NoError(t, f.validateParentPayloadPath(graph.blocks[blockRoot].Block, false))
+			}
 			if test.status != execution_client.PayloadStatusNone {
 				f.RecordGloasPayloadResult(root, &cltypes.Eth1Block{ParentHash: anchorHash, BlockHash: rootHash}, test.status, test.err)
 			}
@@ -386,8 +407,8 @@ func TestForkNodesGloasValidity(t *testing.T) {
 			// The other blocks have no envelope, so they have the validity of the chain they build on.
 			require.Equal(t, []ForkNode{
 				{Slot: 11, BlockRoot: root, Weight: 32, Validity: test.want, ExecutionBlock: rootHash},
-				{Slot: 12, BlockRoot: childRoot, ParentRoot: root, Validity: test.want, ExecutionBlock: common.Hash{3}},
-				{Slot: 13, BlockRoot: grandchildRoot, ParentRoot: childRoot, Validity: test.want, ExecutionBlock: common.Hash{4}},
+				{Slot: 12, BlockRoot: childRoot, ParentRoot: root, Validity: wantChild, ExecutionBlock: common.Hash{3}},
+				{Slot: 13, BlockRoot: grandchildRoot, ParentRoot: childRoot, Validity: wantChild, ExecutionBlock: common.Hash{4}},
 				{Slot: 14, BlockRoot: emptyChildRoot, ParentRoot: root, Validity: "valid", ExecutionBlock: common.Hash{5}},
 			}, f.ForkNodes())
 		})
@@ -432,6 +453,7 @@ func TestForkNodesGloasEvictedPayloadResult(t *testing.T) {
 		{name: "not validated", answers: []execution_client.PayloadStatus{notValidated}, stored: true, want: "optimistic"},
 		{name: "invalidated after the import", answers: []execution_client.PayloadStatus{notValidated, invalidated}, stored: true, want: "invalid"},
 		{name: "invalidated at the first answer", answers: []execution_client.PayloadStatus{invalidated}, want: "invalid"},
+		{name: "not validated, failed to store", answers: []execution_client.PayloadStatus{notValidated}, want: "optimistic"},
 		{name: "no status for a stored envelope", answers: []execution_client.PayloadStatus{none}, stored: true, want: "valid"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -472,23 +494,26 @@ func TestForkNodesPreGloasAnswerWithoutStatus(t *testing.T) {
 	require.Equal(t, "optimistic", nodes[0].Validity)
 }
 
-func TestForkNodesGloasSameBidWithoutEnvelope(t *testing.T) {
+func TestForkNodesGloasSameBid(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		status execution_client.PayloadStatus
-		err    error
-		want   string
+		name       string
+		status     execution_client.PayloadStatus
+		err        error
+		bothStored bool // the second block has an envelope too, without an answer
+		want       string
+		wantSecond string
 	}{
-		{name: "validated", status: execution_client.PayloadStatusValidated, want: "valid"},
-		{name: "not validated", status: execution_client.PayloadStatusNotValidated, want: "optimistic"},
-		{name: "invalidated", status: execution_client.PayloadStatusInvalidated, want: "invalid"},
-		{name: "envelope rejected", status: execution_client.PayloadStatusInvalidated, err: execution_client.ErrInvalidEnvelope, want: "invalid"},
+		{name: "validated", status: execution_client.PayloadStatusValidated, want: "valid", wantSecond: "valid"},
+		{name: "not validated", status: execution_client.PayloadStatusNotValidated, want: "optimistic", wantSecond: "valid"},
+		{name: "not validated, both stored", status: execution_client.PayloadStatusNotValidated, bothStored: true, want: "optimistic", wantSecond: "optimistic"},
+		{name: "invalidated", status: execution_client.PayloadStatusInvalidated, want: "invalid", wantSecond: "valid"},
+		{name: "envelope rejected", status: execution_client.PayloadStatusInvalidated, err: execution_client.ErrInvalidEnvelope, want: "invalid", wantSecond: "valid"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, graph, root := newForkNodesTestStore(t)
 			graph.payloadsUndecided = true
 			firstRoot, secondRoot := common.Hash{0xbb}, common.Hash{0xcc}
-			graph.noEnvelope = map[common.Hash]bool{root: true, firstRoot: test.status == execution_client.PayloadStatusInvalidated, secondRoot: true}
+			graph.noEnvelope = map[common.Hash]bool{root: true, firstRoot: test.status == execution_client.PayloadStatusInvalidated, secondRoot: !test.bothStored}
 			anchorHash, rootHash, sharedHash := common.Hash{1}, common.Hash{2}, common.Hash{3}
 			bid := graph.blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message
 			bid.ParentBlockHash, bid.BlockHash = anchorHash, rootHash
@@ -503,7 +528,7 @@ func TestForkNodesGloasSameBidWithoutEnvelope(t *testing.T) {
 			require.ElementsMatch(t, []ForkNode{
 				{Slot: 11, BlockRoot: root, Weight: 32, Validity: "valid", ExecutionBlock: rootHash},
 				{Slot: 12, BlockRoot: firstRoot, ParentRoot: root, Validity: test.want, ExecutionBlock: sharedHash},
-				{Slot: 12, BlockRoot: secondRoot, ParentRoot: root, Validity: "valid", ExecutionBlock: sharedHash},
+				{Slot: 12, BlockRoot: secondRoot, ParentRoot: root, Validity: test.wantSecond, ExecutionBlock: sharedHash},
 			}, f.ForkNodes())
 		})
 	}
@@ -601,9 +626,11 @@ func TestForkNodesGloasInvalidAnchor(t *testing.T) {
 			delete(graph.blocks, anchorRoot)
 			f.anchorExecutionPayloadBid = &cltypes.ExecutionPayloadBid{Slot: 11, ParentBlockHash: anchorParentHash, BlockHash: anchorHash}
 			f.RecordGloasPayloadResult(anchorRoot, &cltypes.Eth1Block{ParentHash: anchorParentHash, BlockHash: anchorHash}, execution_client.PayloadStatusNotValidated, nil)
+			for _, childRoot := range []common.Hash{emptyChildRoot, fullChildRoot} {
+				require.NoError(t, f.validateParentPayloadPath(graph.blocks[childRoot].Block, true))
+			}
 			f.invalidatedExecutionPayloads.Store(test.invalidHash, &optimisticPayload{})
 
-			require.True(t, f.HasEnvelope(anchorRoot))
 			require.ElementsMatch(t, []ForkNode{
 				{Slot: 11, BlockRoot: anchorRoot, Validity: "invalid", ExecutionBlock: anchorHash},
 				{Slot: 12, BlockRoot: emptyChildRoot, ParentRoot: anchorRoot, Validity: test.wantEmpty, ExecutionBlock: common.Hash{3}},
@@ -837,7 +864,7 @@ func TestForkNodesGloasIgnoresBoostOutsideSubtree(t *testing.T) {
 	graph.onGetBlock = func() { blockReads++ }
 
 	require.Equal(t, withoutBoost, f.ForkNodes())
-	require.LessOrEqual(t, blockReads, 12)
+	require.LessOrEqual(t, blockReads, 10)
 }
 
 func TestForkNodesGloasBoostRequiresBlockAncestry(t *testing.T) {

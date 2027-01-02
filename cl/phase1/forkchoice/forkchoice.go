@@ -1205,16 +1205,14 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 	var unchecked []chainBlock
 	for i := range forkNodes {
 		node := &forkNodes[i]
-		full := ForkChoiceNode{Root: node.BlockRoot, PayloadStatus: cltypes.PayloadStatusFull}
-		_, isGloas := f.executionHead(full)
 		// Another block of the slot can have the same bid, so look for this block's own envelope.
 		hasEnvelope := f.HasEnvelope(node.BlockRoot)
 		// An envelope that gets INVALID before it is stored is never stored, but its payload is marked unavailable. An
 		// answer without a status sets the same mark, in Gloas only for a stored envelope.
-		rejected := isGloas && !hasEnvelope && f.forkGraph.IsPayloadUnavailable(node.BlockRoot)
+		rejected := !hasEnvelope && f.forkGraph.IsPayloadUnavailable(node.BlockRoot) && f.executionPayloadBid(node.BlockRoot) != nil
 		// OnBlock can publish an INVALID verdict without f.mu, and the block is not optimistic from then on.
 		// Read this before the walk, so that a node is not valid between its optimistic and its invalid state.
-		optimistic := f.IsRootOptimistic(node.BlockRoot) || (hasEnvelope && f.IsNodeOptimistic(full))
+		optimistic := f.IsRootOptimistic(node.BlockRoot) || f.ownEnvelopeOptimistic(node.BlockRoot, node.ExecutionBlock, hasEnvelope)
 		root := node.BlockRoot
 		for {
 			if _, checked := invalid[root]; checked {
@@ -1244,6 +1242,13 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 			node.Validity = "valid"
 		}
 	}
+}
+
+// ownEnvelopeOptimistic reports whether the payload of the block's own envelope has no verdict yet. The execution client
+// can answer before the envelope is stored, so a block without a stored envelope can also have an optimistic payload.
+func (f *ForkChoiceStore) ownEnvelopeOptimistic(root, executionHash common.Hash, hasEnvelope bool) bool {
+	entry, optimistic := f.optimisticPayloads.Load(executionHash)
+	return optimistic && (hasEnvelope || entry.(*optimisticPayload).roots[root] != payloadInBeaconBlock)
 }
 
 // nodeInvalid reports whether a block and all its children are invalid. It does not look at the older ancestors,
