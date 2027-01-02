@@ -385,10 +385,13 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 	return nil
 }
 
-func openCaplinSnapshots(beaconConfig *clparams.BeaconChainConfig, dirs datadir.Dirs, hasDownloader bool, logger log.Logger) *freezeblocks.CaplinSnapshots {
+func openCaplinSnapshots(beaconConfig *clparams.BeaconChainConfig, dirs datadir.Dirs, retention clparams.CaplinRetention, hasDownloader bool, logger log.Logger) *freezeblocks.CaplinSnapshots {
 	freezeCfg := ethconfig.Defaults.Snapshot
 	freezeCfg.ChainName = beaconConfig.ConfigName
 	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
+	if !retention.Blocks {
+		csn.SetPruned()
+	}
 	if err := csn.RemoveOwnTmpFiles(); err != nil {
 		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
 	}
@@ -412,6 +415,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
 ) error {
+	if err := antiquary.CheckPrivateMarker(dirs, config); err != nil {
+		return err
+	}
 	return runCaplinService(ctx, engine, config, dirs, eth1Getter, snDownloader, creds, snBuildSema, nil)
 }
 
@@ -690,7 +696,7 @@ func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return fmt.Errorf("forget blob history: %w", err)
 	}
 
-	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
+	csn := openCaplinSnapshots(beaconConfig, dirs, config.Retention, snDownloader != nil, logger)
 	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
@@ -861,6 +867,7 @@ func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
 	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, config.Retention.Sidecars.Slot, ethClock.GetCurrentSlot, snBuildSema)
+	antiq.RetentionStored = config.StoredRetention != nil
 	// Create the antiquary
 	writer.Go(func() {
 		if onAntiquaryStart != nil {

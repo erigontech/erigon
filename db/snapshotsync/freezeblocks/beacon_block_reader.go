@@ -206,43 +206,23 @@ func (r *beaconSnapshotReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, ro
 
 	var buf []byte
 	seg, frozen := view.BeaconBlocksSegment(*slot)
-	if !frozen {
-		buf, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(*slot, root))
+	if frozen {
+		canonical, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		// Find canonical block
-		canonicalBlockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
-		if err != nil {
-			return nil, err
-		}
-		// root non-canonical? BAD
-		if canonicalBlockRoot != root {
+		if canonical != root && !r.sn.pruned {
 			return nil, nil
 		}
-
-		idxSlot := seg.Src().Index()
-
-		if idxSlot == nil {
-			return nil, nil
-		}
-		blockOffset, err := snapshotsync.SlotOffset(idxSlot, *slot)
-		if err != nil {
-			return nil, err
-		}
-
-		gg := seg.Src().MakeGetter()
-		gg.Reset(blockOffset)
-		if !gg.HasNext() {
-			return nil, nil
-		}
-
-		buf, _ = gg.Next(buf[:0])
+		frozen = canonical == root
 	}
-
-	if len(buf) == 0 {
-		return nil, nil
+	if frozen {
+		buf, err = seg.Get(*slot)
+	} else {
+		buf, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(*slot, root))
+	}
+	if err != nil || len(buf) == 0 {
+		return nil, err
 	}
 	// Decompress this thing
 	reader, err := getZstdReader(bytes.NewReader(buf))
@@ -268,21 +248,20 @@ func (r *beaconSnapshotReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, r
 	}
 
 	seg, frozen := view.BeaconBlocksSegment(*slot)
-	if !frozen {
-		h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
-		return h, err
+	if frozen {
+		canonicalBlockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+		if err != nil {
+			return nil, err
+		}
+		if canonicalBlockRoot == root {
+			h, _, _, err := r.sn.readHeader(seg, *slot, tx)
+			return h, err
+		}
+		if !r.sn.pruned {
+			return nil, nil
+		}
 	}
-	// Find canonical block
-	canonicalBlockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
-	if err != nil {
-		return nil, err
-	}
-	// root non-canonical? BAD
-	if canonicalBlockRoot != root {
-		return nil, nil
-	}
-
-	h, _, _, err := r.sn.readHeader(seg, *slot, tx)
+	h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
 	return h, err
 }
 

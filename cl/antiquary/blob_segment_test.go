@@ -667,6 +667,7 @@ func (r *recordingSeeder) Delete(context.Context, []string) error { return nil }
 func TestAntiquateBlobsLeavesAnInvisibleDumpAloneUntilTheBackoffEnds(t *testing.T) {
 	const limit = uint64(snaptype.CaplinMergeLimit)
 	b := newBlobStep(t, 2*limit/32, 3*limit, 0)
+	b.a.blocks = true
 	seeder := &recordingSeeder{}
 	b.a.downloader = seeder
 	b.a.NotifyBackfilled()

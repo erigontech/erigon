@@ -71,11 +71,23 @@ func TestOpenCaplinSnapshots(t *testing.T) {
 	}
 
 	t.Run("with index and no downloader", func(t *testing.T) {
-		requireBlock(t, openCaplinSnapshots(cfg, dirs, false, logger))
+		sn := openCaplinSnapshots(cfg, dirs, clparams.CaplinRetention{}, false, logger)
+		requireBlock(t, sn)
+		sibling := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
+		sibling.Block.Slot, sibling.Block.ProposerIndex = step, 1
+		tx := mdbxtest.BeginRw(t, db)
+		require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, sibling, false))
+		root, err := sibling.Block.HashSSZ()
+		require.NoError(t, err)
+		reader := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg)
+		block, err := reader.ReadBlockByRoot(t.Context(), tx, root)
+		require.NoError(t, err)
+		require.NotNil(t, block)
+		require.Equal(t, sibling.Block.ProposerIndex, block.Block.ProposerIndex)
 	})
 
 	t.Run("with index and downloader but no preverified.toml", func(t *testing.T) {
-		sn := openCaplinSnapshots(cfg, dirs, true, logger)
+		sn := openCaplinSnapshots(cfg, dirs, clparams.CaplinRetention{}, true, logger)
 		t.Cleanup(sn.Close)
 		require.Empty(t, sn.Files())
 		require.False(t, sn.SegmentsReady())
@@ -84,13 +96,13 @@ func TestOpenCaplinSnapshots(t *testing.T) {
 	require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), nil, 0o644))
 
 	t.Run("with index, downloader and preverified.toml", func(t *testing.T) {
-		requireBlock(t, openCaplinSnapshots(cfg, dirs, true, logger))
+		requireBlock(t, openCaplinSnapshots(cfg, dirs, clparams.CaplinRetention{Blocks: true}, true, logger))
 	})
 
 	t.Run("without index, with downloader and preverified.toml", func(t *testing.T) {
 		index := snaptype.BeaconBlocks.IdxFileNames(0, snaptype.CaplinMergeLimit)[0]
 		require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap, index)))
-		sn := openCaplinSnapshots(cfg, dirs, true, logger)
+		sn := openCaplinSnapshots(cfg, dirs, clparams.CaplinRetention{Blocks: true}, true, logger)
 		t.Cleanup(sn.Close)
 		require.True(t, sn.SegmentsReady())
 		require.Empty(t, sn.Files())

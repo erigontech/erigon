@@ -13,19 +13,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/kv"
 )
-
-// blockPruneSlot keeps the block-serving window and every block after the finalized
-// checkpoint, which peers need to sync through a long period of non-finality.
-func blockPruneSlot(tx kv.Tx, beaconCfg *clparams.BeaconChainConfig, headSlot uint64) (uint64, error) {
-	highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
-	if err != nil {
-		return 0, err
-	}
-	finalizedEpochStart := highestFinalized / beaconCfg.SlotsPerEpoch * beaconCfg.SlotsPerEpoch
-	return min(beaconCfg.BlockServeRangeStartSlot(headSlot), finalizedEpochStart), nil
-}
 
 func ForgetBlobHistoryIfKeepingAll(ctx context.Context, caplin clparams.CaplinConfig, blobStore blob_storage.BlobStorage) error {
 	if !caplin.BlobPruningDisabled && !caplin.Retention.Sidecars.Archive {
@@ -57,10 +45,11 @@ func cleanupAndPruning(ctx context.Context, logger log.Logger, cfg *Cfg, args Ar
 	defer tx.Rollback()
 	currentSlot := cfg.ethClock.GetCurrentSlot()
 	if !cfg.caplinConfig.Retention.Blocks {
-		pruneTo, err := blockPruneSlot(tx, cfg.beaconCfg, min(args.seenSlot, currentSlot))
+		highestFinalized, err := beacon_indicies.ReadHighestFinalized(tx)
 		if err != nil {
 			return err
 		}
+		pruneTo := cfg.beaconCfg.BlockPruneSlot(min(args.seenSlot, currentSlot), highestFinalized)
 		if err := beacon_indicies.PruneBlocks(tx, pruneTo); err != nil {
 			return err
 		}

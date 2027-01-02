@@ -62,6 +62,7 @@ type CaplinSnapshots struct {
 
 	tmpdir string
 	logger log.Logger
+	pruned bool
 	// chain cfg
 	beaconCfg *clparams.BeaconChainConfig
 }
@@ -89,6 +90,10 @@ func NewCaplinSnapshots(cfg ethconfig.BlocksFreezing, beaconCfg *clparams.Beacon
 	c.SetIndexBuilder(snaptype.BlobSidecars, beaconIdx)
 	c.AnchorVisibleAtLowestDirty(snaptype.CaplinEnums.BeaconBlocks)
 	return c
+}
+
+func (s *CaplinSnapshots) SetPruned() {
+	s.pruned = true
 }
 
 func (s *CaplinSnapshots) Close() {
@@ -200,15 +205,25 @@ func (v *CaplinView) BeaconBlocksSegment(slot uint64) (*snapshotsync.VisibleSegm
 	return v.base.Segment(snaptype.BeaconBlocks, slot)
 }
 
-func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+var (
+	ErrBeaconBlocksRangeWait = errors.New("beacon block range has no canonical successor")
+	ErrBeaconBlocksData      = errors.New("bad beacon block data")
+)
+
+func DumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, beforeRename func() error) error {
+	private := beforeRename != nil
 	tmpDir, snapDir := dirs.Tmp, dirs.Snap
 
 	segName := snaptype.BeaconBlocks.FileName(version.ZeroVersion, fromSlot, toSlot)
 	f, _, _ := snaptype.ParseFileName(snapDir, segName)
+	output := f.Path
 
 	compressCfg := seg.DefaultCfg
 	compressCfg.Workers = workers
-	sn, err := seg.NewCompressor(ctx, "Snapshot BeaconBlocks", f.Path, tmpDir, compressCfg, lvl, logger)
+	if private {
+		output += ".tmp"
+	}
+	sn, err := seg.NewCompressor(ctx, "Snapshot BeaconBlocks", output, tmpDir, compressCfg, lvl, logger)
 	if err != nil {
 		return err
 	}
@@ -219,9 +234,25 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		return err
 	}
 	defer tx.Rollback()
+	var prevBlockRoot, successor common.Hash
+	var successorSlot uint64
+	if private {
+		if err := beacon_indicies.RangeBlockRoots(tx, toSlot, math.MaxUint64, func(slot uint64, root common.Hash) bool {
+			successorSlot, successor = slot, root
+			return false
+		}); err != nil {
+			return err
+		}
+		if successorSlot == 0 {
+			return ErrBeaconBlocksRangeWait
+		}
+		prevBlockRoot, err = beacon_indicies.ReadLastCanonicalBlockRootBefore(tx, fromSlot)
+		if err != nil {
+			return err
+		}
+	}
 
 	skippedInARow := 0
-	var prevBlockRoot common.Hash
 
 	// Generate .seg file, which is just the list of beacon blocks.
 	for i := fromSlot; i < toSlot; i++ {
@@ -234,7 +265,17 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		if err != nil {
 			return err
 		}
-		if blockRoot != (common.Hash{}) && prevBlockRoot != (common.Hash{}) && parentRoot != prevBlockRoot {
+		if private && blockRoot != (common.Hash{}) {
+			if prevBlockRoot == (common.Hash{}) && i != 0 {
+				if fromSlot == 0 {
+					return fmt.Errorf("%w: first canonical block at slot %d is not genesis", ErrBeaconBlocksData, i)
+				}
+				return fmt.Errorf("%w: no canonical predecessor at slot %d", ErrBeaconBlocksData, i)
+			}
+			if parentRoot != prevBlockRoot {
+				return fmt.Errorf("%w: parent block root mismatch at slot %d", ErrBeaconBlocksData, i)
+			}
+		} else if blockRoot != (common.Hash{}) && prevBlockRoot != (common.Hash{}) && parentRoot != prevBlockRoot {
 			return fmt.Errorf("parent block root mismatch at slot %d", i)
 		}
 
@@ -246,6 +287,9 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			logger.Log(lvl, "Dumping beacon blocks", "progress", i)
 		}
 		if len(dump) == 0 && blockRoot != (common.Hash{}) {
+			if private {
+				return fmt.Errorf("%w: canonical block %x at slot %d has no body", ErrBeaconBlocksData, blockRoot, i)
+			}
 			return fmt.Errorf("canonical block %x at slot %d has no body", blockRoot, i)
 		}
 		if len(dump) == 0 {
@@ -255,11 +299,24 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			skippedInARow = 0
 		}
 		if skippedInARow > 1000 {
+			if private {
+				return fmt.Errorf("%w: skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", ErrBeaconBlocksData, fromSlot, toSlot, i)
+			}
 			return fmt.Errorf("skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", fromSlot, toSlot, i)
 		}
 		if err := sn.AddWord(dump); err != nil {
 			return err
 		}
+	}
+	if private {
+		parent, err := beacon_indicies.ReadParentBlockRoot(tx, successor)
+		if err != nil {
+			return err
+		}
+		if parent != prevBlockRoot {
+			return fmt.Errorf("%w: successor canonical block parent mismatch at slot %d", ErrBeaconBlocksData, successorSlot)
+		}
+		logger.Debug("[Antiquary] Antiquating", "from", fromSlot, "to", toSlot)
 	}
 	tx.Rollback()
 	if sn.Count() != snaptype.CaplinMergeLimit {
@@ -268,10 +325,21 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 	if err := sn.Compress(); err != nil {
 		return fmt.Errorf("compress: %w", err)
 	}
+	if private {
+		if err := beforeRename(); err != nil {
+			return errors.Join(err, dir.RemoveFile(output))
+		}
+		if err := os.Rename(output, f.Path); err != nil {
+			return errors.Join(fmt.Errorf("rename: %w", err), dir.RemoveFile(output))
+		}
+	}
 	// Generate .idx file, which is the slot => offset mapping.
 	p := &background.Progress{}
-
-	return snapshotsync.BeaconSimpleIdx(ctx, f, salt, tmpDir, p, lvl, logger)
+	err = snapshotsync.BeaconSimpleIdx(ctx, f, salt, tmpDir, p, lvl, logger)
+	if private && err != nil {
+		return errors.Join(err, dir.RemoveFile(f.Path))
+	}
+	return err
 }
 
 func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage.BlobStorage, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, blobCountFn BlobCountBySlotFn, lvl log.Lvl, logger log.Logger) error {
@@ -401,7 +469,7 @@ func DumpBeaconBlocks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, 
 	for i := fromSlot; i+snaptype.CaplinMergeLimit <= toSlot; i += snaptype.CaplinMergeLimit {
 		to := i + snaptype.CaplinMergeLimit
 		logger.Log(lvl, "Dumping beacon blocks", "from", i, "to", to)
-		if err := dumpBeaconBlocksRange(ctx, db, i, to, salt, dirs, workers, lvl, logger); err != nil {
+		if err := DumpBeaconBlocksRange(ctx, db, i, to, salt, dirs, workers, lvl, logger, nil); err != nil {
 			return err
 		}
 	}
