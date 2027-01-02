@@ -74,6 +74,7 @@ import (
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
+	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -3001,23 +3002,23 @@ func TestIndexedTraceRejectsPrunedHistoryAtForkchoiceHead(t *testing.T) {
 	}
 }
 
-type recordingCodeStore map[string]int
+type recordingCodeStore struct{ lookups atomic.Int64 }
 
-func (s recordingCodeStore) GetCodeByHash(h []byte) ([]byte, bool) {
-	s[string(h)]++
+func (s *recordingCodeStore) GetCodeByHash([]byte) ([]byte, bool) {
+	s.lookups.Add(1)
 	return nil, false
 }
 
 type codeSharingCache struct {
 	kvcache.Cache
-	store recordingCodeStore
+	store *recordingCodeStore
 }
 
 func (c codeSharingCache) CodeByHash() state.CodeByHash { return c.store }
 
 func TestTraceBlockLooksUpSharedCodeByHash(t *testing.T) {
 	m, chain, _ := rpcdaemontest.CreateTestExecModule(t)
-	cache := codeSharingCache{Cache: kvcache.New(kvcache.DefaultCoherentConfig), store: recordingCodeStore{}}
+	cache := codeSharingCache{Cache: kvcache.New(kvcache.DefaultCoherentConfig), store: &recordingCodeStore{}}
 	baseApi := NewBaseApi(nil, cache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	api := NewPrivateDebugAPI(baseApi, m.DB, nil, &rpccfg.DebugApiConfig{})
 
@@ -3027,7 +3028,7 @@ func TestTraceBlockLooksUpSharedCodeByHash(t *testing.T) {
 		require.NoError(t, api.TraceBlockByNumber(m.Ctx, n, &tracersConfig.TraceConfig{}, s))
 		require.NoError(t, s.Flush())
 	}
-	require.NotEmpty(t, cache.store, "a block replay must look committed code up in the shared store")
+	require.Positive(t, cache.store.lookups.Load(), "a block replay must look committed code up in the shared store")
 }
 
 func TestIntermediateRoots(t *testing.T) {
@@ -3529,10 +3530,18 @@ var (
 	opcodeCounts          []*opcodeCount
 )
 
-type opcodeHookKey struct{}
+type (
+	opcodeHookKey struct{}
+	resultHookKey struct{}
+)
 
 func onHundredthOpcode(ctx context.Context, run func()) context.Context {
 	return context.WithValue(ctx, opcodeHookKey{}, run)
+}
+
+// withTraceResult makes the opcodeCounter tracer write its result with write.
+func withTraceResult(ctx context.Context, write func(txnIndex int, s *jsonstream.Stream)) context.Context {
+	return context.WithValue(ctx, resultHookKey{}, write)
 }
 
 // useOpcodeCounter registers the opcodeCounter tracer and forgets the counts of earlier traces.
@@ -3548,7 +3557,8 @@ func useOpcodeCounter() {
 			opcodeCounts = append(opcodeCounts, c)
 			opcodeCountsMu.Unlock()
 			onOpcode, _ := ctx.Ctx.Value(opcodeHookKey{}).(func())
-			return &tracers.Tracer{
+			writeResult, _ := ctx.Ctx.Value(resultHookKey{}).(func(int, *jsonstream.Stream))
+			tracer := &tracers.Tracer{
 				Hooks: &tracing.Hooks{OnOpcodeV2: func(uint64, byte, mdgas.MdGas, mdgas.MdGasCost, tracing.OpContext, []byte, int, error) {
 					if c.ops.Add(1) == 100 && onOpcode != nil {
 						onOpcode()
@@ -3565,7 +3575,17 @@ func useOpcodeCounter() {
 						c.stopReason.Store(&err)
 					}
 				},
-			}, nil
+			}
+			if writeResult != nil {
+				tracer.MarshalFastJSONTo = func(s *jsonstream.Stream) error {
+					if reason := c.stopReason.Load(); reason != nil {
+						return *reason
+					}
+					writeResult(ctx.TxIndex, s)
+					return nil
+				}
+			}
+			return tracer, nil
 		})
 	})
 	opcodeCountsMu.Lock()
@@ -3669,13 +3689,13 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 				}
 				require.EqualError(t, err, "execution timeout")
 			})
-			if tc.cpus == 16 { // the struct logger never takes the parallel path
-				return
-			}
 			t.Run("structLogger", func(t *testing.T) {
+				// The memory makes the trace too large for the free chunks, so the slow writer holds back the parallel path too.
+				config := &tracersConfig.TraceConfig{LogConfig: &logger.LogConfig{EnableMemory: true}}
 				synctest.Test(t, func(t *testing.T) {
+					withWaitingTraceSlots(t, 1)
 					stream := jsonstream.New(slowTraceWriter{delay: tracePause})
-					require.EqualError(t, tc.trace(t.Context(), nil, stream), "execution timeout")
+					require.EqualError(t, tc.trace(t.Context(), config, stream), "execution timeout")
 				})
 			})
 		})

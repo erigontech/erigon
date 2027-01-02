@@ -18,6 +18,7 @@ package transactions
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -472,4 +473,34 @@ func TestAssembleTracerStructLoggerHonoursTheClientTimeout(t *testing.T) {
 	require.Error(t, err)
 	require.NoError(t, stream.Flush())
 	require.Empty(t, buf.Bytes())
+}
+
+func TestPausableTimeout(t *testing.T) {
+	start := func(t *testing.T, timeout string) (*PausableTimeout, context.Context) {
+		pausable := new(PausableTimeout)
+		_, _, ctx, cancel, err := AssembleTracer(WithPausableTimeout(t.Context(), pausable), &tracersConfig.TraceConfig{Timeout: &timeout},
+			common.Hash{}, nil, common.Hash{}, 0, jsonstream.New(io.Discard), time.Hour)
+		require.NoError(t, err)
+		t.Cleanup(cancel)
+		return pausable, ctx
+	}
+	t.Run("expired from the start", func(t *testing.T) {
+		for _, timeout := range []string{"0s", "-1s"} {
+			_, ctx := start(t, timeout)
+			require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded, timeout)
+		}
+	})
+	t.Run("a pause keeps the time left", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pausable, ctx := start(t, "1s")
+			time.Sleep(600 * time.Millisecond)
+			require.True(t, pausable.Pause())
+			time.Sleep(time.Minute)
+			pausable.Resume()
+			time.Sleep(300 * time.Millisecond)
+			require.NoError(t, ctx.Err())
+			time.Sleep(200 * time.Millisecond)
+			require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded)
+		})
+	})
 }

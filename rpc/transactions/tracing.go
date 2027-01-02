@@ -52,6 +52,55 @@ import (
 // part only, so its state changes must not be used.
 var ErrTraceTimeout = errors.New("execution timeout")
 
+// PausableTimeout is the timeout of one struct logger trace whose output may have to wait for other
+// traces: that wait must not use up the time of the trace. Only the goroutine that traces uses it.
+type PausableTimeout struct {
+	cancel  context.CancelCauseFunc
+	timer   *time.Timer
+	left    time.Duration
+	resumed time.Time
+}
+
+type pausableTimeoutKey struct{}
+
+// WithPausableTimeout makes the struct logger trace that runs under ctx take its timeout from t.
+func WithPausableTimeout(ctx context.Context, t *PausableTimeout) context.Context {
+	return context.WithValue(ctx, pausableTimeoutKey{}, t)
+}
+
+func (t *PausableTimeout) start(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	t.cancel, t.left = cancel, timeout
+	t.Resume()
+	return ctx, func() {
+		t.Pause()
+		cancel(nil)
+	}
+}
+
+// Pause reports whether it stopped a running timeout, which Resume must then restart.
+func (t *PausableTimeout) Pause() bool {
+	if t.timer == nil || !t.timer.Stop() {
+		return false
+	}
+	t.left -= time.Since(t.resumed)
+	return true
+}
+
+// Resume ends the trace at once when no time is left: a timer fires on another goroutine, maybe after the trace.
+func (t *PausableTimeout) Resume() {
+	if t.left <= 0 {
+		t.cancel(context.DeadlineExceeded)
+		return
+	}
+	t.resumed = time.Now()
+	if t.timer != nil {
+		t.timer.Reset(t.left)
+		return
+	}
+	t.timer = time.AfterFunc(t.left, func() { t.cancel(context.DeadlineExceeded) })
+}
+
 type BlockGetter interface {
 	// GetBlockByHash retrieves a block from the database by hash, caching it if found.
 	GetBlockByHash(hash common.Hash) (*types.Block, error)
@@ -241,7 +290,12 @@ func AssembleTracer(
 	if logConfig != nil && logConfig.Limit < 0 {
 		return nil, false, nil, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	var cancel context.CancelFunc
+	if pausable, ok := ctx.Value(pausableTimeoutKey{}).(*PausableTimeout); ok {
+		ctx, cancel = pausable.start(ctx, timeout)
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	}
 	return logger.NewJsonStreamLogger(logConfig, ctx, stream).Tracer(), true, ctx, cancel, nil
 }
 
@@ -276,7 +330,7 @@ func ExecuteTraceTx(
 	result, err := execCb(evm, refunds)
 	// The tracers stop recording once ctx ends, so their output may be cut even if the EVM was not yet stopped.
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		if errors.Is(ctxErr, context.DeadlineExceeded) {
+		if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 			return ErrTraceTimeout
 		}
 		return ctxErr

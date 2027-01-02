@@ -510,8 +510,16 @@ type openTxCountingDB struct {
 	failErr error
 	mu      sync.Mutex
 	txs     []*countedTx
-	// beforeHistoryRead, when set, runs before every history read of a tx.
-	beforeHistoryRead func()
+	// beforeHistoryRead, when set, runs before every history read of a tx and fails the read with its error.
+	beforeHistoryRead func(name kv.Domain, txNum uint64) error
+}
+
+// newOpenTxCountingDB wraps db without a tight tx limit, and rolls back leaked txs at the end of the test.
+func newOpenTxCountingDB(t *testing.T, db kv.TemporalRoDB) *openTxCountingDB {
+	counting := &openTxCountingDB{TemporalRoDB: db}
+	counting.left.Store(100)
+	t.Cleanup(counting.rollbackLeaked)
+	return counting
 }
 
 // rollbackLeaked rolls back the txs left open, so a failing test can still close the db.
@@ -542,7 +550,9 @@ func (tx *countedTx) BlockFilesRoTx() *blocksnapshots.View {
 
 func (tx *countedTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
 	if tx.db.beforeHistoryRead != nil {
-		tx.db.beforeHistoryRead()
+		if err := tx.db.beforeHistoryRead(name, ts); err != nil {
+			return nil, false, err
+		}
 	}
 	return tx.TemporalTx.GetAsOf(name, k, ts)
 }
@@ -593,11 +603,15 @@ func TestOverlayGetLogsWorkerReleasesReadTx(t *testing.T) {
 	db.left.Store(3) // the request and two workers
 	t.Cleanup(db.rollbackLeaked)
 	ctx := readTxLimitCtx(t, m.Ctx)
-	db.beforeHistoryRead = sync.OnceFunc(func() {
+	waitForWorker := sync.OnceFunc(func() {
 		for db.open.Load() > 2 && ctx.Err() == nil {
 			time.Sleep(time.Millisecond)
 		}
 	})
+	db.beforeHistoryRead = func(kv.Domain, uint64) error {
+		waitForWorker()
+		return nil
+	}
 	base := newBaseApiForTest(m)
 	logs, err := NewOverlayAPI(base, db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, NewOtterscanAPI(base, db, 25)).GetLogs(ctx, filters.FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(1)}, nil, nil)
 	require.NoError(t, err)
