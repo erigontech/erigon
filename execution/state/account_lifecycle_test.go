@@ -34,7 +34,7 @@ import (
 //	Live     no Done SelfDestruct=true below txIdx. Normal floor reads.
 //	Absent   destroyed and net-absent: no revival above the wipe AND no EIP-8246
 //	         balance/nonce preserved. Reads gone; a base (pre-block) read is not stale.
-//	Revived  destroyed but re-created above the wipe: AddressPath >= wipe (same-tx
+//	Revived  destroyed but re-created above the wipe: ValuesPath >= wipe (same-tx
 //	         metamorphic) or Balance/Nonce/CodeHash > wipe. Storage from on/before
 //	         the wipe reads zero; stale base reads are invalidated. (EIP-8246
 //	         balance-preserve is NOT resolved here — see the resolver doc — it is a
@@ -83,12 +83,12 @@ func TestAccountLifecycleAt(t *testing.T) {
 		require.Equal(t, 2, canonicalVer.TxIndex, "no revival: canonicalVer is the wipe")
 	})
 
-	t.Run("Revived via same-tx metamorphic (AddressPath >= wipe)", func(t *testing.T) {
+	t.Run("Revived via same-tx metamorphic (ValuesPath >= wipe)", func(t *testing.T) {
 		t.Parallel()
 		vm := NewVersionMap(nil)
 		addr := getAddress(3)
 		writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 3}, true, true)
-		vm.WriteAddress(addr, Version{TxIndex: 3}, &accounts.Account{Nonce: 1}, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 3}, &accounts.Account{Nonce: 1}, true)
 		state, canonicalVer, destroyedAt, _ := vm.AccountLifecycleAt(addr, 5)
 		require.Equal(t, LifecycleRevived, state)
 		require.Equal(t, 3, destroyedAt)
@@ -97,14 +97,14 @@ func TestAccountLifecycleAt(t *testing.T) {
 
 	t.Run("Revived via CREATE2 flip above wipe: canonicalVer is the flip, not the wipe", func(t *testing.T) {
 		t.Parallel()
-		// The CREATE2-recreate-then-use case: wipe@2, re-create@3 (AddressPath +
+		// The CREATE2-recreate-then-use case: wipe@2, re-create@3 (ValuesPath +
 		// SelfDestruct=false). canonicalVer MUST be 3 (what the validator resolves);
 		// recording the wipe@2 is the livelock bug.
 		vm := NewVersionMap(nil)
 		addr := getAddress(4)
 		writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, true, true)
 		writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 3}, false, true)
-		vm.WriteAddress(addr, Version{TxIndex: 3}, &accounts.Account{Nonce: 1}, true)
+		vm.WriteAccountValues(addr, Version{TxIndex: 3}, &accounts.Account{Nonce: 1}, true)
 		state, canonicalVer, destroyedAt, _ := vm.AccountLifecycleAt(addr, 5)
 		require.Equal(t, LifecycleRevived, state)
 		require.Equal(t, 2, destroyedAt, "destroyedAt stays the wipe for the slot-predates-wipe check")
@@ -168,7 +168,7 @@ func TestAccountLifecycleAt(t *testing.T) {
 func TestAccountLifecycle_LayersOwnTxWrites(t *testing.T) {
 	_, tx, domains := NewTestRwTx(t)
 
-	newIBS := func() (*TransactionState, *VersionMap) {
+	newTS := func() (*TransactionState, *VersionMap) {
 		vm := NewVersionMap(nil)
 		ts := NewWithVersionMap(NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), vm)
 		ts.WithTxContext(0, 5)
@@ -182,26 +182,26 @@ func TestAccountLifecycle_LayersOwnTxWrites(t *testing.T) {
 	}
 
 	t.Run("own-tx SD wins over floor", func(t *testing.T) {
-		ts, _ := newIBS()
+		ts, _ := newTS()
 		a := getAddress(1)
 		ownSD(ts, a, true)
 		require.True(t, ts.accountLifecycle(a))
 	})
 	t.Run("own-tx recreate (SD=false) wins", func(t *testing.T) {
-		ts, vm := newIBS()
+		ts, vm := newTS()
 		a := getAddress(2)
 		writeFor(vm, a, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, true, true) // floor says destroyed
 		ownSD(ts, a, false)                                                                 // own recreate
 		require.False(t, ts.accountLifecycle(a), "own recreate must override the floor destruct")
 	})
 	t.Run("no own write -> floor destroyed-no-revival", func(t *testing.T) {
-		ts, vm := newIBS()
+		ts, vm := newTS()
 		a := getAddress(3)
 		writeFor(vm, a, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, true, true)
 		require.True(t, ts.accountLifecycle(a))
 	})
 	t.Run("no own write -> floor revived", func(t *testing.T) {
-		ts, vm := newIBS()
+		ts, vm := newTS()
 		a := getAddress(4)
 		writeFor(vm, a, SelfDestructPath, accounts.NilKey, Version{TxIndex: 2}, true, true)
 		writeFor(vm, a, BalancePath, accounts.NilKey, Version{TxIndex: 3}, *uint256.NewInt(1), true)

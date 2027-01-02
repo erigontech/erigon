@@ -115,7 +115,7 @@ func newTracedDepsTest(t *testing.T, txs types.Transactions, hooks *tracing.Hook
 		resultTask.Incarnation = state.Incarnation(inc)
 		res := &exec.TxResult{
 			TxTask:          &resultTask,
-			TxIn:            reads,
+			TxIn:            &reads,
 			TxOut:           &state.WriteSet{},
 			ExecutionResult: evmtypes.ExecutionResult{ReceiptGasUsed: 21000},
 		}
@@ -255,8 +255,9 @@ func TestChargedValueTransferReadsRecipientOnlyAfterALowerTxTouchedIt(t *testing
 	require.False(t, s.be.execTasks.isBlocked(s.tx(2)))
 }
 
-// The run peeks at the recipient's code at block start; validation credits only a recipient that
-// still has no code after the lower txs, else the tx reruns with the code executed.
+// TestValidationCreditsOnlyCodelessRecipient pins the chargeSenderAtValidation
+// guards: a value transfer may credit the recipient without running it only when
+// the recipient is codeless and the credit does not overflow its balance.
 func TestValidationCreditsOnlyCodelessRecipient(t *testing.T) {
 	sender := accounts.InternAddress(common.HexToAddress("0xa0"))
 	recipient := accounts.InternAddress(common.HexToAddress("0xd3"))
@@ -278,7 +279,7 @@ func TestValidationCreditsOnlyCodelessRecipient(t *testing.T) {
 			to.CodeHash = codeHash
 			reader.accounts[recipient] = &to
 			result := &execResult{TxResult: &exec.TxResult{TxOut: &state.WriteSet{}}}
-			ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader, nil)
+			ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader)
 			require.NoError(t, err)
 			if codeHash.IsEmpty() {
 				credit, ok := ws.GetBalance(recipient)
@@ -294,7 +295,7 @@ func TestValidationCreditsOnlyCodelessRecipient(t *testing.T) {
 		to.Balance.SetAllOne()
 		reader.accounts[recipient] = &to
 		result := &execResult{TxResult: &exec.TxResult{TxOut: &state.WriteSet{}}}
-		ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader, nil)
+		ws, _, err := chargeSenderAtValidation(task, result, state.Version{}, state.NewVersionMap(nil), reader)
 		require.NoError(t, err)
 		require.Nil(t, ws, "a credit that wraps the balance skipped the empty-account cleanup of a full run")
 	})

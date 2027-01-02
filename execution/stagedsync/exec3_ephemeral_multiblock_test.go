@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/c2h5oh/datasize"
@@ -148,7 +149,7 @@ func TestEphemeralMultiBlockReplay(t *testing.T) {
 		src := &multiBlockSource{blocks: blocks, headers: headers}
 		out, execErr := ExecV3(ctx, cfg, doms, tx, stages.ModeApplyingBlocks, false, "mb-replay", rng, src, logger)
 		if execErr == nil && out.verdict != nil {
-			execErr = out.verdict.Err
+			execErr = out.verdict.err
 		}
 		if execErr != nil {
 			doms.Close()
@@ -180,6 +181,95 @@ func TestEphemeralMultiBlockReplay(t *testing.T) {
 	if fails > 0 {
 		t.Fatalf("[DIAG-TOTAL] %d/%d iters failed", fails, iters)
 	}
+}
+
+// BenchmarkEphemeralMultiBlockReplay measures the non-BAL parallel-execution cost of
+// the captured range: a nil BAL forces full OCC with re-runs, the path where the
+// unconditional finalize re-validation (R12a) adds work. ns/op is the A/B measuring
+// stick (fix vs a dirty-gated build) and finReval/op reports how many stale committed
+// readers the re-validation caught — if it stays zero the re-validation did no work.
+//
+//	RANGE_FIXTURE=<path> EPHEMERAL_WORKERS=16 <gates...> \
+//	  go test -run x -bench BenchmarkEphemeralMultiBlockReplay -benchtime 50x
+func BenchmarkEphemeralMultiBlockReplay(b *testing.B) {
+	rf := loadMultiBlockRangeB(b)
+	require.NotNil(b, rf.Outputs, "range fixture missing captured outputs")
+
+	merged := rf.MergedWitness()
+	blocks := make([]*types.Block, len(rf.Blocks))
+	headers := map[uint64]*types.Header{}
+	for i, blk := range rf.Blocks {
+		bl, e := blk.Block()
+		require.NoError(b, e)
+		blocks[i] = bl
+		headers[bl.NumberU64()] = bl.HeaderNoCopy()
+	}
+	parent, err := rf.Blocks[0].ParentHeader()
+	require.NoError(b, err)
+	headers[parent.Number.Uint64()] = parent
+	lo, hi := blocks[0].NumberU64(), blocks[len(blocks)-1].NumberU64()
+
+	ctx := context.Background()
+	logger := log.New()
+	logger.SetHandler(log.LvlFilterHandler(log.LvlCrit, log.StderrHandler))
+	dirs := datadir.New(b.TempDir())
+	db := temporaltest.NewTestDB(b, dirs)
+
+	br, err := blockreplay.NewMemBlockReaderRange(rf)
+	require.NoError(b, err)
+	engine := merge.New(ethash.NewFaker())
+	defer engine.Close()
+
+	syncCfg := ethconfig.Defaults.Sync
+	syncCfg.ExecWorkerCount = 16
+	if v := os.Getenv("EPHEMERAL_WORKERS"); v != "" {
+		if n, e := strconv.Atoi(v); e == nil && n > 0 {
+			syncCfg.ExecWorkerCount = n
+		}
+	}
+	cfg := StageExecuteBlocksCfg(db, prune.DefaultMode, 512*datasize.MB,
+		chainspec.Mainnet.Config, engine, &vm.Config{}, nil, false, false,
+		dirs, br, chainspec.Mainnet.Genesis(), syncCfg, nil)
+	cfg.discardCommitment = true
+
+	const seedTxNum = uint64(1) << 20
+	rng := execRange{blockNum: lo, initialTxNum: seedTxNum, inputTxNum: seedTxNum + 1, maxBlockNum: hi}
+
+	var reval atomic.Int64
+	onFinalizeReval = func() { reval.Add(1) }
+	b.Cleanup(func() { onFinalizeReval = nil })
+
+	b.ResetTimer()
+	for range b.N {
+		tx, err := db.BeginTemporalRw(ctx) //nolint:gocritic
+		require.NoError(b, err)
+		doms, _, err := blockreplay.NewWitnessDomains(ctx, tx, merged, seedTxNum, logger)
+		require.NoError(b, err)
+		doms.SetTxNum(rng.inputTxNum)
+
+		src := &multiBlockSource{blocks: blocks, headers: headers}
+		out, execErr := ExecV3(ctx, cfg, doms, tx, stages.ModeApplyingBlocks, false, "mb-bench", rng, src, logger)
+		if execErr == nil && out.verdict != nil {
+			execErr = out.verdict.err
+		}
+		doms.Close()
+		tx.Rollback()
+		require.NoError(b, execErr)
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(reval.Load())/float64(b.N), "finReval/op")
+}
+
+func loadMultiBlockRangeB(b *testing.B) *blockreplay.RangeFixture {
+	b.Helper()
+	if path := os.Getenv("RANGE_FIXTURE"); path != "" {
+		rf, err := blockreplay.LoadRange(path)
+		require.NoError(b, err)
+		return rf
+	}
+	fx, err := blockreplay.Load(fixturePath(b))
+	require.NoError(b, err)
+	return blockreplay.SingleBlockRange(fx)
 }
 
 // TestEphemeralMultiBlockPerBlock drives the captured range one block at a time
@@ -272,7 +362,7 @@ func TestEphemeralMultiBlockPerBlock(t *testing.T) {
 		src := &multiBlockSource{blocks: blocks[i : i+1], headers: headers}
 		out, execErr := ExecV3(ctx, cfg, doms, tx, stages.ModeApplyingBlocks, false, "mb-perblock", rng, src, logger)
 		if execErr == nil && out.verdict != nil {
-			execErr = out.verdict.Err
+			execErr = out.verdict.err
 		}
 		require.NoErrorf(t, execErr, "block %d (idx %d): exec", num, i)
 		cursor = doms.TxNum()

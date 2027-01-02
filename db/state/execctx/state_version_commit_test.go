@@ -67,7 +67,7 @@ func TestSharedDomainsCommitRejectsAnotherStateVersionWriter(t *testing.T) {
 	require.ErrorContains(t, err, "unexpected state version after flush")
 }
 
-func TestSharedDomainsCommitRejectsStaleBaseStateVersion(t *testing.T) {
+func TestSharedDomainsCommitRejectsStaleAccountValuesVersion(t *testing.T) {
 	ctx := t.Context()
 	db := newTestDb(t, 16)
 	baseTx, err := db.BeginTemporalRo(ctx)

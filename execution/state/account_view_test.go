@@ -27,10 +27,10 @@ func TestVersionedAccountView_MatchesMaterialized(t *testing.T) {
 	}{
 		{"empty - nothing written", func(vm *VersionMap, addr accounts.Address) {}},
 		{"address-path base only", func(vm *VersionMap, addr accounts.Address) {
-			vm.WriteAddress(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3, Balance: *uint256.NewInt(100), Incarnation: 1, CodeHash: code}, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3, Balance: *uint256.NewInt(100), Incarnation: 1, CodeHash: code}, true)
 		}},
 		{"address base + balance overlay", func(vm *VersionMap, addr accounts.Address) {
-			vm.WriteAddress(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3, Balance: *uint256.NewInt(100)}, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3, Balance: *uint256.NewInt(100)}, true)
 			writeFor(vm, addr, BalancePath, accounts.NilKey, Version{TxIndex: 4}, *uint256.NewInt(250), true)
 		}},
 		{"field-only (synth) balance+nonce", func(vm *VersionMap, addr accounts.Address) {
@@ -38,13 +38,13 @@ func TestVersionedAccountView_MatchesMaterialized(t *testing.T) {
 			writeFor(vm, addr, NoncePath, accounts.NilKey, Version{TxIndex: 2}, uint64(1), true)
 		}},
 		{"self-destruct, no revival", func(vm *VersionMap, addr accounts.Address) {
-			vm.WriteAddress(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3, Balance: *uint256.NewInt(100)}, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3, Balance: *uint256.NewInt(100)}, true)
 			writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 5}, true, true)
 		}},
 		{"self-destruct then re-create (metamorphic)", func(vm *VersionMap, addr accounts.Address) {
-			vm.WriteAddress(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3, Balance: *uint256.NewInt(100)}, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3, Balance: *uint256.NewInt(100)}, true)
 			writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 5}, true, true)
-			vm.WriteAddress(addr, Version{TxIndex: 6}, &accounts.Account{Nonce: 1, Balance: *uint256.NewInt(9), Incarnation: 2}, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 6}, &accounts.Account{Nonce: 1, Balance: *uint256.NewInt(9), Incarnation: 2}, true)
 		}},
 	}
 
@@ -102,7 +102,7 @@ func TestVersionedAccountView_GetCode_MatchesMaterialized(t *testing.T) {
 			vm.WriteCode(addr, Version{TxIndex: 20}, accounts.NewCode(txCode), true)
 		}, true},
 		{"self-destruct, no revival", func(vm *VersionMap, addr accounts.Address) {
-			vm.WriteAddress(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3}, true)
+			vm.WriteAccountValues(addr, Version{TxIndex: 1}, &accounts.Account{Nonce: 3}, true)
 			writeFor(vm, addr, SelfDestructPath, accounts.NilKey, Version{TxIndex: 5}, true, true)
 		}, true},
 	}

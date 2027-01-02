@@ -492,7 +492,7 @@ func (p *Progress) publishExecution(te *txExecutor) (execs uint64, curReruns [re
 	case te.isApplyingBlocks:
 		execMode = "applyingblocks"
 	}
-	kept := te.keptRuns.Load()
+	kept := te.keptCount.Load()
 	total := kept
 	for cause, reason := range rerunReasons {
 		reruns := te.reruns[cause].Load()

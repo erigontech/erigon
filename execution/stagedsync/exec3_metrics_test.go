@@ -145,7 +145,7 @@ func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
 		{flush, 0, 0},
 	} {
 		execs, repeats, aborts := sumExecMetric(mxExecsTotal), sumExecMetric(mxRepeatsTotal), sumExecMetric(mxDiscardsTotal, "abort")
-		pe.keptRuns.Add(tick.kept)
+		pe.keptCount.Add(tick.kept)
 		pe.reruns[rerunAbort].Add(tick.aborted)
 		tick.publish()
 		require.Equal(t, 150.0, mxExecTxnPerBlock.GetValue())

@@ -61,11 +61,11 @@ func recordingTracer(nonceEvents *[]nonceChangeEvent, codeEvents *[]codeChangeEv
 	}
 }
 
-// newTestIBS creates a fresh TransactionState backed by a temporary DB,
-// with the given tracing hooks wired into both the IBS and the returned
+// newTestTS creates a fresh TransactionState backed by a temporary DB,
+// with the given tracing hooks wired into both the TransactionState and the returned
 // Config. The tx and shared-domains lifecycles are registered with
 // t.Cleanup, so callers do not need to roll back or close them manually.
-func newTestIBS(t *testing.T, tracer *tracing.Hooks) *Config {
+func newTestTS(t *testing.T, tracer *tracing.Hooks) *Config {
 	t.Helper()
 
 	dirs := datadir.New(t.TempDir())
@@ -101,7 +101,7 @@ func TestCreateEmitsNonceChangeContractCreator(t *testing.T) {
 	// Init code: PUSH1 0x00 PUSH1 0x00 RETURN (deploys empty contract)
 	initCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
 
-	cfg := newTestIBS(t, recordingTracer(&nonceEvents, &codeEvents))
+	cfg := newTestTS(t, recordingTracer(&nonceEvents, &codeEvents))
 	defer cfg.State.Close()
 
 	_, _, _, err := Create(initCode, cfg)
@@ -137,7 +137,7 @@ func TestCreateEmitsNonceChangeNewContract(t *testing.T) {
 
 	initCode := []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.RETURN)}
 
-	cfg := newTestIBS(t, recordingTracer(&nonceEvents, &codeEvents))
+	cfg := newTestTS(t, recordingTracer(&nonceEvents, &codeEvents))
 	defer cfg.State.Close()
 
 	_, contractAddr, _, err := Create(initCode, cfg)
@@ -189,7 +189,7 @@ func TestCreateEmitsCodeChangeContractCreation(t *testing.T) {
 		byte(vm.RETURN),
 	}
 
-	cfg := newTestIBS(t, recordingTracer(&nonceEvents, &codeEvents))
+	cfg := newTestTS(t, recordingTracer(&nonceEvents, &codeEvents))
 	defer cfg.State.Close()
 
 	_, contractAddr, _, err := Create(initCode, cfg)
@@ -238,7 +238,7 @@ func TestCreateReasonOrdering(t *testing.T) {
 		byte(vm.RETURN),
 	}
 
-	cfg := newTestIBS(t, tracer)
+	cfg := newTestTS(t, tracer)
 	defer cfg.State.Close()
 
 	_, _, _, err := Create(initCode, cfg)
@@ -268,7 +268,7 @@ func TestCodeChangeUnspecifiedOnSetup(t *testing.T) {
 
 	// Simple code: STOP
 	code := []byte{byte(vm.STOP)}
-	cfg := newTestIBS(t, tracer)
+	cfg := newTestTS(t, tracer)
 	defer cfg.State.Close()
 
 	_, _, err := Execute(code, nil, cfg)
@@ -281,10 +281,10 @@ func TestCodeChangeUnspecifiedOnSetup(t *testing.T) {
 		"setup SetCode must use CodeChangeUnspecified, not a deployment reason")
 }
 
-// TestReasonRoundTripThroughIBS checks that nonce and code change reasons reach
+// TestReasonRoundTripThroughTS checks that nonce and code change reasons reach
 // tracer hooks unchanged through TransactionState. The caller's choice of reason
 // is outside this test's scope.
-func TestReasonRoundTripThroughIBS(t *testing.T) {
+func TestReasonRoundTripThroughTS(t *testing.T) {
 	t.Run("nonce reasons", func(t *testing.T) {
 		nonceReasons := []tracing.NonceChangeReason{
 			tracing.NonceChangeEoACall,
@@ -302,7 +302,7 @@ func TestReasonRoundTripThroughIBS(t *testing.T) {
 						got = append(got, r)
 					},
 				}
-				cfg := newTestIBS(t, tracer)
+				cfg := newTestTS(t, tracer)
 				defer cfg.State.Close()
 				addr := accounts.InternAddress(common.HexToAddress("0x01"))
 
@@ -310,7 +310,7 @@ func TestReasonRoundTripThroughIBS(t *testing.T) {
 
 				require.Len(t, got, 1, "exactly one OnNonceChangeV2 event")
 				require.Equal(t, reason, got[0],
-					"IBS.SetNonce must forward reason unchanged to OnNonceChangeV2")
+					"TransactionState.SetNonce must forward reason unchanged to OnNonceChangeV2")
 			})
 		}
 	})
@@ -331,7 +331,7 @@ func TestReasonRoundTripThroughIBS(t *testing.T) {
 						got = append(got, r)
 					},
 				}
-				cfg := newTestIBS(t, tracer)
+				cfg := newTestTS(t, tracer)
 				defer cfg.State.Close()
 				addr := accounts.InternAddress(common.HexToAddress("0x02"))
 
@@ -339,7 +339,7 @@ func TestReasonRoundTripThroughIBS(t *testing.T) {
 
 				require.Len(t, got, 1, "exactly one OnCodeChangeV2 event")
 				require.Equal(t, reason, got[0],
-					"IBS.SetCode must forward reason unchanged to OnCodeChangeV2")
+					"TransactionState.SetCode must forward reason unchanged to OnCodeChangeV2")
 			})
 		}
 	})

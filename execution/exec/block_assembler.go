@@ -117,8 +117,8 @@ func (mb *AssembledBlock) TxnsRlpSize(withAdditional ...types.Transaction) int {
 type BlockAssembler struct {
 	*AssembledBlock
 	cfg            AssemblerCfg
-	balBuilder     *state.BlockAccessListBuilder
-	balRejectedGas uint64
+	balBuilder     *state.BlockAccessListBuilder // nil when the block carries no access list
+	balRejectedGas uint64                        // EIP-7928: execution gas of txs skipped to keep the BAL under its item budget
 	interruptedAt  time.Time
 	writeSets      []*state.WriteSet // per-phase writes, applied by the builder in order
 	blockRules     *chain.Rules
@@ -150,7 +150,10 @@ func (ba *BlockAssembler) WriteSets() []*state.WriteSet {
 func (ba *BlockAssembler) recordPhase(ts *state.TransactionState, writes *state.WriteSet) {
 	ba.writeSets = append(ba.writeSets, writes)
 	if ba.balBuilder != nil {
-		ba.balBuilder.Add(ts.TxnIndex(), ts.Reads(), writes)
+		// The builder attributes each change by the write's own version, so phases
+		// are sequenced contiguously via Next() — a skipped pre-block init (some
+		// test paths) or rejected tx advances no index.
+		ba.balBuilder.Add(ba.balBuilder.Next(), *ts.Reads(), writes)
 	}
 	// Keep the version map current even when finalization updates an account
 	// that an earlier transaction already wrote.
@@ -389,7 +392,7 @@ func (ba *BlockAssembler) AddTransactions(
 			state.ReleaseExec(cur)
 			return coalescedLogs, true, err
 		}
-		if reservedItems != 0 && !ba.balBuilder.CanAdd(cur.Reads(), writes, maxItems) {
+		if reservedItems != 0 && !ba.balBuilder.CanAdd(*cur.Reads(), writes, maxItems) {
 			// Bound the work spent on BAL rejections across batches without charging the block.
 			ba.balRejectedGas += gasAfterTxn.BlockExecution - ba.gasUsed.BlockExecution
 			logger.Debug(

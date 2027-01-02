@@ -23,9 +23,10 @@ func TestSelfdestruct_RevertPreservesPriorBalanceWrite(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x5DBA1"))
 	reader := newAccountStateReader()
 	vm := NewVersionMap(nil)
-	ts := NewWithVersionMap(reader, vm)
+	ts := New(reader)
 	ts.WithTxContext(0, 0)
 	ts.SetVersion(0)
+	ts.setVersionMap(vm)
 
 	// Balance written BEFORE the snapshot; no prior SelfDestructPath write, so the
 	// revert takes the wasCommited branch that previously deleted the balance cell.
@@ -57,9 +58,10 @@ func TestEIP8246_Selfdestruct_PreservesBumpedNonce(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0x8246F"))
 	reader := newAccountStateReader()
 	vm := NewVersionMap(nil)
-	ts := NewWithVersionMap(reader, vm)
+	ts := New(reader)
 	ts.WithTxContext(0, 0)
 	ts.SetVersion(0)
+	ts.setVersionMap(vm)
 
 	require.NoError(t, ts.CreateAccount(addr, true))
 	require.NoError(t, ts.SetCode(addr, []byte("twenty-two-byte-code!!"), tracing.CodeChangeUnspecified))
@@ -80,7 +82,7 @@ func TestEIP8246_Selfdestruct_PreservesBumpedNonce(t *testing.T) {
 }
 
 // An account bumps its nonce and SELFDESTRUCTs; a later frame bumps the nonce
-// again (e.g. a CREATE) and reverts. On a versioned IBS the revert must restore
+// again (e.g. a CREATE) and reverts. On a versioned TransactionState the revert must restore
 // the nonce from before the frame.
 func TestSelfdestruct_RevertedNonceBumpAfterDestruct(t *testing.T) {
 	t.Parallel()

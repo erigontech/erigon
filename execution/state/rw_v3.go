@@ -86,8 +86,9 @@ type addrState struct {
 	incarnation    g.Option[uint64]
 	codeHash       g.Option[accounts.CodeHash]
 	code           []byte
+	balanceDeleted bool
 	codeWritten    bool
-	resetAccount   bool
+	selfDestruct   bool
 	createContract bool
 	storage        []foldedSlot
 }
@@ -140,8 +141,7 @@ func (group *applyGroup) reset() {
 // ApplyWrites writes a finalized write-set directly to the shared
 // domains — the single write-set commit path shared by the parallel executor and
 // block production. Writes carry complete account state, so no domain reads are
-// needed to reconstruct the serialised account. domains keeps the code bytes of
-// writes without a copy, so callers must not change them after the call.
+// needed to reconstruct the serialised account.
 func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.TemporalTx, blockNum, txNum uint64, trace bool) error {
 	if writes != nil && !writes.IsEmpty() {
 		// One buffer for every storage key this call writes: consumers copy what they keep.
@@ -155,11 +155,8 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 		if writes.hasPath(BalancePath) {
 			for a, vw := range writes.Balances() {
 				d := group.ensure(a)
-				if vw.Deletes() {
-					d.resetAccount = true
-				} else {
-					d.balance = g.Some(vw.Val)
-				}
+				d.balance = g.Some(vw.Val)
+				d.balanceDeleted = vw.Deletes()
 			}
 		}
 		if writes.hasPath(NoncePath) {
@@ -167,9 +164,19 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				group.ensure(a).nonce = g.Some(vw.Val)
 			}
 		}
-		if writes.hasPath(IncarnationPath) {
-			for a, vw := range writes.Incarnations() {
-				group.ensure(a).incarnation = g.Some(vw.Val)
+		// Incarnation, self-destruct and create-contract are folded into the
+		// accountValues cell, so all three share its presence check.
+		if writes.hasPath(ValuesPath) {
+			for a, vw := range writes.AccountValues() {
+				if !vw.Val.IsNil() {
+					group.ensure(a).incarnation = g.Some(vw.Val.incarnation)
+				}
+			}
+			for a, vw := range writes.SelfDestructs() {
+				group.ensure(a).selfDestruct = vw.Val
+			}
+			for a, vw := range writes.CreateContracts() {
+				group.ensure(a).createContract = vw.Val
 			}
 		}
 		// CodeHashes before Codes: an explicit CodeHashPath write wins; a code
@@ -184,17 +191,6 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				d := group.ensure(a)
 				d.code = vw.Val.Bytes
 				d.codeWritten = true
-			}
-		}
-		if writes.hasPath(SelfDestructPath) {
-			for a, vw := range writes.SelfDestructs() {
-				d := group.ensure(a)
-				d.resetAccount = d.resetAccount || vw.Val
-			}
-		}
-		if writes.hasPath(CreateContractPath) {
-			for a, vw := range writes.CreateContracts() {
-				group.ensure(a).createContract = vw.Val
 			}
 		}
 		if writes.hasPath(StoragePath) {
@@ -223,7 +219,10 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			// writes so it reaches the pure-delete branch below (a raw versionMap view
 			// still carries them). A self-destruct that preserves a non-zero balance
 			// (EIP-8246) is not balance-deleted and survives as an EOA.
-			if d.resetAccount {
+			if d.balanceDeleted {
+				d.balance.SetNone()
+			}
+			if d.selfDestruct || d.balanceDeleted {
 				d.nonce.SetNone()
 				d.incarnation.SetNone()
 				d.codeHash.SetNone()
@@ -268,7 +267,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			}
 
 			// Contract creation: clear stale storage before writing new account.
-			if d.createContract && !d.resetAccount {
+			if d.createContract && !d.selfDestruct {
 				committed, err := committedAccount(domains, roTx, address[:])
 				if err != nil {
 					return err
@@ -289,7 +288,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				// its base stays empty so cleared fields cannot be resurrected.
 				acc := accounts.NewAccount()
 				var prev []byte
-				if !d.resetAccount {
+				if !d.selfDestruct {
 					v, _, err := domains.GetLatest(kv.AccountsDomain, roTx, address[:])
 					if err != nil {
 						return err
@@ -562,13 +561,11 @@ func (c *versionedWriteCollector) UpdateAccountData(address accounts.Address, or
 		}
 		c.rs.accountsMutex.RUnlock()
 	}
-	if needsCleanup {
-		c.writes.SetSelfDestruct(address, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: address, Path: SelfDestructPath}, Val: true})
-	}
-
 	c.writes.SetBalance(address, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: address, Path: BalancePath}, Val: accountCopy.Balance})
 	c.writes.SetNonce(address, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: address, Path: NoncePath}, Val: accountCopy.Nonce})
-	c.writes.SetIncarnation(address, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: address, Path: IncarnationPath}, Val: accountCopy.Incarnation})
+	avVW := &VersionedWrite[accountValues]{WriteHeader: WriteHeader{Address: address, Path: ValuesPath}, Val: accountValues{selfDestruct: needsCleanup}}
+	avVW.Val.setAccount(address, &accountCopy)
+	c.writes.SetAccountValues(address, avVW)
 	c.writes.SetCodeHash(address, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: address, Path: CodeHashPath}, Val: accountCopy.CodeHash})
 
 	c.rs.accountsMutex.Lock()
@@ -601,8 +598,8 @@ func (c *versionedWriteCollector) UpdateAccountCode(address accounts.Address, in
 }
 
 func (c *versionedWriteCollector) DeleteAccount(address accounts.Address, original *accounts.Account) error {
-	// IBS records any accompanying incarnation change separately.
-	c.writes.SetSelfDestruct(address, &VersionedWrite[bool]{WriteHeader: WriteHeader{Address: address, Path: SelfDestructPath}, Val: true})
+	// TransactionState records any accompanying incarnation change separately.
+	c.writes.accountValuesVW(address, Version{}).Val.selfDestruct = true
 
 	c.rs.accountsMutex.Lock()
 	obj, ok := c.rs.accounts[address]

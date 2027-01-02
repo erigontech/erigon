@@ -859,7 +859,7 @@ func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
 	account.Nonce = 1
 	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
 	v0 := state.Version{TxIndex: 0}
-	vm.WriteAddress(callee, v0, &account, true)
+	vm.WriteAccountValues(callee, v0, &account, true)
 	vm.WriteNonce(callee, v0, 1, true)
 	vm.WriteBalance(callee, v0, uint256.Int{}, true)
 	vm.WriteCodeHash(callee, v0, account.CodeHash, true)
@@ -1106,7 +1106,7 @@ func TestStaticCallTouch(t *testing.T) {
 	})
 	t.Run("absent AuRa system account is kept", func(t *testing.T) {
 		_, writes := run(t, params.SystemAddress, true)
-		_, ok := writes.GetAddress(params.SystemAddress)
+		_, ok := writes.GetAccountValues(params.SystemAddress)
 		require.True(t, ok)
 	})
 }

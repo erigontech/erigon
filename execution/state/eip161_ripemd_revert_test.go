@@ -98,3 +98,53 @@ func TestEIP161RipemdTouchSurvivesRevertOnVersionedPath(t *testing.T) {
 			"a reverted touch must not remove an ordinary empty account")
 	})
 }
+
+// TestRevertResetsRipemdEmptinessSoReTouchIsRecorded pins the journal-revert reset of the
+// ripemd emptiness memo. A credit makes ripemd non-empty and memoizes that; reverting the credit
+// restores the empty account but does not pass through recordWriteBalance, so without dropping the
+// memo a later touch reads the stale "not empty" verdict, skips the touch, and the empty account
+// is never swept under EIP-161.
+func TestRevertResetsRipemdEmptinessSoReTouchIsRecorded(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(ripemd.Value())
+	empty := accounts.NewAccount()
+	reader := &emptyAccountReader{addr: addr, acc: &empty}
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+	ts.SetVersion(0)
+
+	snap := ts.PushSnapshot()
+	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(100), 0))
+	require.NoError(t, ts.TouchAccount(addr))
+	require.Equal(t, int8(ripemdEmptinessNotEmpty), ts.ripemdEmptiness, "the credited account memoizes as not-empty")
+
+	ts.RevertToSnapshot(snap, nil)
+	require.NoError(t, ts.TouchAccount(addr))
+
+	writes := finalizedWrites(t, ts, &chain.Rules{IsSpuriousDragon: true})
+	bal, ok := writes.GetBalance(addr)
+	require.True(t, ok && bal.Deletes(),
+		"the re-touch after the revert must sweep the now-empty ripemd account")
+}
+
+// TestWithTxContextResetsRipemdEmptiness pins that reusing one state across transactions
+// (BlockGen / SimulatedBackend drive many txs through a single TransactionState via
+// WithTxContext, without a full Reset) drops the per-tx ripemd emptiness memo, so a later
+// transaction re-evaluates ripemd instead of acting on the previous transaction's stale verdict.
+func TestWithTxContextResetsRipemdEmptiness(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(ripemd.Value())
+	empty := accounts.NewAccount()
+	reader := &emptyAccountReader{addr: addr, acc: &empty}
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	defer ts.Close()
+
+	ts.WithTxContext(1, 0)
+	ts.SetVersion(0)
+	require.NoError(t, ts.TouchAccount(addr))
+	require.NotEqual(t, int8(ripemdEmptinessUnknown), ts.ripemdEmptiness, "the touch memoizes ripemd's emptiness")
+
+	ts.WithTxContext(2, 0)
+	require.Equal(t, int8(ripemdEmptinessUnknown), ts.ripemdEmptiness, "a new tx context drops the stale ripemd memo")
+}

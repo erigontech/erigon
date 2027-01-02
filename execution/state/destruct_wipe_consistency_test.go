@@ -31,9 +31,9 @@ func TestDestructWipe_WipedStorageReadRecorded(t *testing.T) {
 	read, ok := reads.GetStorage(addr, key)
 	require.True(t, ok, "wiped storage read must be recorded")
 	require.True(t, read.Val.IsZero())
-	io := NewVersionedIO(2)
-	io.RecordReads(Version{TxIndex: 1}, reads)
-	bal := io.AsBlockAccessList()
+	b := NewBlockAccessListBuilder()
+	b.AddAt(1, *reads, nil)
+	bal := b.Build()
 	require.Len(t, bal, 1)
 	require.Equal(t, []common.Hash{key.Value()}, bal[0].StorageReads, "slot must appear in BAL storage_reads")
 }
@@ -48,9 +48,8 @@ func TestDestructWipe_ReaderRangeScansHiddenDestruct(t *testing.T) {
 	vm := NewVersionMap(nil)
 	vm.WriteStorage(addr, key, Version{TxIndex: 0}, *uint256.NewInt(5), true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 1}, 1, true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 2}, false, true) // revival hides the destruct from latest-only
-	vm.WriteAddress(addr, Version{TxIndex: 2}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 2}, &accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}, true)
 	vr := NewVersionedStateReader(3, ReadSet{}, vm, &emptyReader{})
 	val, _, err := vr.ReadAccountStorage(addr, key)
 	require.NoError(t, err)
@@ -65,7 +64,6 @@ func TestDestructWipe_ReaderKeepsPostDestructWrite(t *testing.T) {
 	vm := NewVersionMap(nil)
 	vm.WriteStorage(addr, key, Version{TxIndex: 0}, *uint256.NewInt(5), true)
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true)
-	vm.WriteIncarnation(addr, Version{TxIndex: 1}, 1, true)
 	vm.WriteStorage(addr, key, Version{TxIndex: 2}, *uint256.NewInt(9), true) // revival-era write
 	vr := NewVersionedStateReader(3, ReadSet{}, vm, &emptyReader{})
 	val, _, err := vr.ReadAccountStorage(addr, key)

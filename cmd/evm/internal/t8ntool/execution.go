@@ -86,6 +86,11 @@ func MakePreState(chainRules *chain.Rules, tx kv.TemporalRwTx, sd *execctx.Share
 	statedb := state.New(stateReader)
 	for address, account := range alloc {
 		addr := accounts.InternAddress(address)
+		if len(account.Code) > 0 || len(account.Storage) > 0 {
+			if err := statedb.CreateAccount(addr, true); err != nil {
+				panic(err)
+			}
+		}
 		if err := statedb.SetCode(addr, account.Code, tracing.CodeChangeGenesis); err != nil {
 			panic(err)
 		}
@@ -101,12 +106,6 @@ func MakePreState(chainRules *chain.Rules, tx kv.TemporalRwTx, sd *execctx.Share
 			key := accounts.InternKey(k)
 			val := uint256.NewInt(0).SetBytes(v[:])
 			if err := statedb.SetState(addr, key, *val); err != nil {
-				panic(err)
-			}
-		}
-
-		if len(account.Code) > 0 || len(account.Storage) > 0 {
-			if err := statedb.SetIncarnation(addr, state.FirstContractIncarnation); err != nil {
 				panic(err)
 			}
 		}

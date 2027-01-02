@@ -233,7 +233,6 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			return nil, err
 		}
 		cur := state.AcquireExec(stateReader, bs, blockNum, idx)
-		cur.SetNoConflictDetection()
 		txCtx = protocol.NewEVMTxContext(msg)
 		evm = vm.NewEVM(blockCtx, txCtx, cur, chainConfig, vm.Config{})
 		storeEVM(evm)
@@ -262,7 +261,6 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 	// The overrides apply after the replay: in the version map they win over the replayed writes.
 	if stateOverride != nil && len(*stateOverride) > 0 {
 		ov := state.AcquireExec(stateReader, bs, blockNum, txIndex)
-		ov.SetNoConflictDetection()
 		err := stateOverride.Override(ov, vm.ActivePrecompiledContracts(rules), rules)
 		state.ReleasePooled(ov)
 		if err != nil {
@@ -288,7 +286,6 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			txIndex++
 			jsonResult, rerr := func() (map[string]any, error) {
 				defer state.ReleasePooled(cur)
-				cur.SetNoConflictDetection()
 				if gasBudget == 0 {
 					return nil, clientLimitExceededError(budgetUsedUp)
 				}

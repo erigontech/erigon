@@ -26,7 +26,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-// A serial IBS (no versionMap) reports a usable stamp, so the vm
+// A serial TransactionState (no versionMap) reports a usable stamp, so the vm
 // frame slot cache is on; read tracing disables it, since tracing must observe
 // every read.
 // Not parallel: it toggles the global dbg.TraceTransactionIO, which other tests
@@ -36,7 +36,7 @@ func TestReadStamp_Gating(t *testing.T) {
 	defer ts.Close()
 
 	_, ok := ts.ReadStamp()
-	require.True(t, ok, "serial IBS must report a usable stamp")
+	require.True(t, ok, "serial TransactionState must report a usable stamp")
 
 	prev := dbg.TraceTransactionIO
 	dbg.TraceTransactionIO = true
@@ -89,7 +89,7 @@ func TestReusesCallee(t *testing.T) {
 			if tc.addr == (accounts.Address{}) {
 				tc.addr = callee
 			}
-			ts, vm := newNoMaterializeIBS(tc.reader)
+			ts, vm := newNoMaterializeTS(tc.reader)
 			defer ts.Close()
 			startNoMaterializeTx(ts, vm, 0)
 			if tc.write != nil {

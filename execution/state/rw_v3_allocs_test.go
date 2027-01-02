@@ -328,7 +328,6 @@ func TestApplyWritesAccountFieldsDoNotAllocatePerField(t *testing.T) {
 			writes.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(uint64(i + 1))})
 			if allFields {
 				writes.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: uint64(i + 1)})
-				writes.SetIncarnation(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: IncarnationPath}, Val: 1})
 				writes.SetCodeHash(addr, &VersionedWrite[accounts.CodeHash]{WriteHeader: WriteHeader{Address: addr, Path: CodeHashPath}, Val: codeHash})
 			}
 		}
@@ -340,24 +339,6 @@ func TestApplyWritesAccountFieldsDoNotAllocatePerField(t *testing.T) {
 	perAccount := (applyAllocs(true) - applyAllocs(false)) / n
 	require.Less(t, perAccount, 1.5,
 		"three more account fields cost %v allocations per account; holding them by value costs none", perAccount)
-}
-
-// The fold applies every tx's view, and a transfer writes two of its eight categories, so
-// the categories the tx did not write must cost no allocation.
-func TestApplyWritesSkipsCategoriesTheTxDidNotWrite(t *testing.T) {
-	_, tx, domains := NewTestRwTx(t)
-	addr := accounts.InternAddress(common.HexToAddress("0x01"))
-	ws := &WriteSet{}
-	ws.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(5)})
-	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
-	view := NewVersionMapWriteView(ws, NewVersionMap(nil), 0)
-	txNum := uint64(1)
-	allocs := testing.AllocsPerRun(20, func() {
-		txNum++
-		require.NoError(t, ApplyWrites(view, domains, tx, 1, txNum, false))
-	})
-	// Measured 60 when every category is ranged and 15 when only the written ones are.
-	require.Less(t, allocs, 30.0, "a balance and nonce write costs %v allocations", allocs)
 }
 
 // latestReads counts the reads of one domain ApplyWrites sends to the database.
@@ -645,6 +626,24 @@ func TestApplyWritesFoldPrevAfterCreationInUncommittedPriorBlock(t *testing.T) {
 	}
 }
 
+// A tx that writes only some categories must not pay the range-over-func allocation
+// of the ones it left empty. Incarnation/self-destruct/create-contract are folded
+// into the accountValues cell, so a balance+nonce-only write skips every other range.
+func TestApplyWritesSkipsCategoriesTheTxDidNotWrite(t *testing.T) {
+	_, tx, domains := NewTestRwTx(t)
+	addr := accounts.InternAddress(common.HexToAddress("0x01"))
+	ws := &WriteSet{}
+	ws.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: WriteHeader{Address: addr, Path: BalancePath}, Val: *uint256.NewInt(5)})
+	ws.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: WriteHeader{Address: addr, Path: NoncePath}, Val: 1})
+	view := NewVersionMapWriteView(ws, NewVersionMap(nil), 0)
+	txNum := uint64(1)
+	allocs := testing.AllocsPerRun(20, func() {
+		txNum++
+		require.NoError(t, ApplyWrites(view, domains, tx, 1, txNum, false))
+	})
+	require.Less(t, allocs, 30.0, "a balance and nonce write costs %v allocations", allocs)
+}
+
 func TestApplyGroupReset(t *testing.T) {
 	group := applyGroups.Get().(*applyGroup)
 	for _, n := range []int{2, 2 * vwMaxCells, 1} {
@@ -654,7 +653,7 @@ func TestApplyGroupReset(t *testing.T) {
 			require.Equal(t, addrState{addr: addr}, *entry)
 			entry.code = []byte{1}
 			entry.storage = []foldedSlot{{prev: []byte{2}}}
-			entry.resetAccount = true
+			entry.selfDestruct = true
 		}
 		require.Len(t, group.byAddr, n)
 		for _, entry := range group.entries[:n] {

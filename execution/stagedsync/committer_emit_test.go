@@ -173,9 +173,9 @@ func TestEmitTouched_BatchKeepsEarlierBlockDestruct(t *testing.T) {
 	const T = txIdx + 1
 	ver := state.Version{TxIndex: txIdx}
 	addr := accounts.InternAddress([20]byte{0xd5})
-	slot := accounts.InternKey([32]byte{0x7})
+	av := addr.Value()
 
-	wsA := newWS().stor(addr, slot, ver, *uint256.NewInt(42)).selfDestruct(addr, ver, true).bal(addr, ver, uint256.Int{}).build()
+	wsA := newWS().selfDestruct(addr, ver, true).bal(addr, ver, uint256.Int{}).build()
 	vmA := state.NewVersionMap(nil)
 	vmA.FlushWrites(wsA, true)
 
@@ -183,12 +183,8 @@ func TestEmitTouched_BatchKeepsEarlierBlockDestruct(t *testing.T) {
 	vmB := state.NewVersionMap(nil)
 	vmB.FlushWrites(wsB, true)
 
-	base := newMapStateReader()
-	base.storage[addr] = map[accounts.StorageKey]uint256.Int{slot: *uint256.NewInt(17)}
-	updates := emitTouchedUpdates(t, vmB, T, vmA.View(T, base),
-		state.NewVersionMapWriteView(wsA, vmA, txIdx), state.NewVersionMapWriteView(wsB, vmB, txIdx))
-	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, updates[storPlainKey(addr, slot)])
-	got := updates[acctPlainKey(addr)]
+	got := emitTouchedUpdates(t, vmB, T, newMapStateReader(),
+		state.NewVersionMapWriteView(wsA, vmA, txIdx), state.NewVersionMapWriteView(wsB, vmB, txIdx))[string(av[:])]
 	require.Equal(t, *uint256.NewInt(7), got.Balance)
 	require.True(t, got.DeleteStorageSubtree, "a destruct in an earlier batch block must reset the storage subtree")
 }
@@ -425,47 +421,4 @@ func TestMemoAccountReader_DoesNotCacheAFailedRead(t *testing.T) {
 	got, err := r.ReadAccountData(addr)
 	require.NoError(t, err)
 	require.Equal(t, acc, got)
-}
-
-func TestEmitTouched_UnionOrder(t *testing.T) {
-	a := accounts.InternAddress([20]byte{1})
-	k := accounts.InternKey([32]byte{2})
-	left := accounts.InternKey([32]byte{3})
-	right := accounts.InternKey([32]byte{4})
-	vm := state.NewVersionMap(nil)
-	v0, v1 := state.Version{TxIndex: 0}, state.Version{TxIndex: 1}
-	ws0 := newWS().createContract(a, v0, true).bal(a, v0, uint256.Int{5}).
-		stor(a, k, v0, uint256.Int{1}).stor(a, left, v0, uint256.Int{2}).build()
-	ws1 := newWS().bal(a, v1, uint256.Int{9}).
-		stor(a, k, v1, uint256.Int{7}).stor(a, right, v1, uint256.Int{3}).build()
-	vm.FlushWrites(ws0, true)
-	vm.FlushWrites(ws1, true)
-	first := state.NewVersionMapWriteView(ws0, vm, 0)
-	second := state.NewVersionMapWriteView(ws1, vm, 1)
-	want := emitAndCheckFeed(t, vm, 2, first, second)
-	require.Len(t, want, 4)
-	require.Equal(t, uint256.Int{9}, want[acctPlainKey(a)].Balance)
-	require.True(t, want[acctPlainKey(a)].DeleteStorageSubtree)
-	require.Equal(t, storVal(7), want[storPlainKey(a, k)])
-	require.Equal(t, storVal(2), want[storPlainKey(a, left)])
-	require.Equal(t, storVal(3), want[storPlainKey(a, right)])
-	require.Equal(t, want, emitAndCheckFeed(t, vm, 2, second, first))
-	require.Equal(t, want, emitAndCheckFeed(t, vm, 2, second, first, second, first))
-
-	vm.DropWrite(a, state.BalancePath, accounts.NilKey, state.Version{TxIndex: 1, Incarnation: 1})
-	after := emitAndCheckFeed(t, vm, 2, second, first)
-	require.Equal(t, uint256.Int{5}, after[acctPlainKey(a)].Balance)
-	require.Equal(t, storVal(7), after[storPlainKey(a, k)])
-
-	v2 := state.Version{TxIndex: 2}
-	reset := newWS().createContract(a, v2, true).stor(a, k, v2, uint256.Int{11}).build()
-	vm.FlushWrites(reset, true)
-	third := state.NewVersionMapWriteView(reset, vm, 2)
-	require.True(t, emitAndCheckFeed(t, vm, 3, third)[acctPlainKey(a)].DeleteStorageSubtree)
-	wiped := emitAndCheckFeed(t, vm, 3, first, second, third)
-	require.True(t, wiped[acctPlainKey(a)].DeleteStorageSubtree)
-	require.Equal(t, storVal(11), wiped[storPlainKey(a, k)])
-	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, wiped[storPlainKey(a, left)])
-	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, wiped[storPlainKey(a, right)])
-	require.Equal(t, wiped, emitAndCheckFeed(t, vm, 3, third, second, first, third))
 }

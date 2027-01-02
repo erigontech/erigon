@@ -57,7 +57,8 @@ type BlockGen struct {
 	stateReader state.StateReader
 	ts          *state.TransactionState
 	versionMap  *state.VersionMap
-	blockIO     *state.VersionedIO
+	writeSets   []*state.WriteSet
+	balBuilder  *state.BlockAccessListBuilder
 	gasPool     *protocol.GasPool
 	gasUsed     *protocol.GasUsed // EIP-8037: cumulative per-dimension gas across txns
 	txs         []types.Transaction
@@ -150,8 +151,7 @@ func (b *BlockGen) AddTxWithChain(getHeader func(hash common.Hash, number uint64
 	if err != nil {
 		panic(err)
 	}
-	b.blockIO.RecordReads(txVersion, b.ts.Reads())
-	b.blockIO.RecordWrites(txVersion, writes)
+	b.recordPhaseIO(*b.ts.Reads(), writes)
 	b.versionMap.FlushWrites(writes, true)
 	b.ts.ResetIO()
 
@@ -164,6 +164,18 @@ func (b *BlockGen) blockRules() *chain.Rules {
 		b.header, protocol.GetHashFn(b.header, nil), b.engine, accounts.NilAddress, b.config,
 	)
 	return blockContext.Rules(b.config)
+}
+
+// recordPhaseIO keeps a finished phase's writes for in-order application and, for
+// a block with an access list, folds its reads and writes into the builder. The
+// builder attributes each change by the write's own version, so phases recorded
+// contiguously via Next() reproduce the access list across skipped indices
+// (unchecked or invalid txs, which record no I/O).
+func (b *BlockGen) recordPhaseIO(reads state.ReadSet, writes *state.WriteSet) {
+	b.writeSets = append(b.writeSets, writes)
+	if b.balBuilder != nil {
+		b.balBuilder.Add(b.balBuilder.Next(), reads, writes)
+	}
 }
 
 func (b *BlockGen) AddFailedTxWithChain(getHeader func(hash common.Hash, number uint64) (*types.Header, error), engine rules.Engine, txn types.Transaction) {
@@ -190,8 +202,7 @@ func (b *BlockGen) AddFailedTxWithChain(getHeader func(hash common.Hash, number 
 		if err != nil {
 			panic(err)
 		}
-		b.blockIO.RecordReads(txVersion, b.ts.Reads())
-		b.blockIO.RecordWrites(txVersion, writes)
+		b.recordPhaseIO(*b.ts.Reads(), writes)
 		b.versionMap.FlushWrites(writes, true)
 		b.ts.ResetIO()
 	}
@@ -474,9 +485,13 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 			b.withdrawals = []*types.Withdrawal{}
 		}
 		b.header = makeHeader(chainreader, parent.HeaderNoCopy(), b.engine, timestamp)
-		// blockIO carries the per-phase write-sets: it feeds both the Amsterdam
-		// BAL and the versioned write-set commit.
-		b.blockIO = &state.VersionedIO{}
+		// writeSets carries the per-phase write-sets for the versioned write-set
+		// commit; balBuilder (Amsterdam only) accumulates the block access list.
+		b.writeSets = nil
+		b.balBuilder = nil
+		if config.IsEIPEnabled(7928, b.header.Time) {
+			b.balBuilder = state.NewBlockAccessListBuilder()
+		}
 		// Mutate the state and block according to any hard-fork specs
 		if daoBlock := config.DAOForkBlock; daoBlock != nil {
 			if b.header.Number.Uint64() >= *daoBlock && b.header.Number.Uint64() < *daoBlock+misc.DAOForkExtraRange {
@@ -499,14 +514,12 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 			if err != nil {
 				return nil, nil, fmt.Errorf("call to InitializeBlockExecution: %w", err)
 			}
-			// Record system call I/O into blockIO for BAL computation
-			initVersion := state.Version{BlockNum: b.header.Number.Uint64(), TxIndex: -1}
+			// Record system call I/O for the access list and in-order write application.
 			writes, err := ts.FinalizedWrites(b.blockRules())
 			if err != nil {
 				return nil, nil, err
 			}
-			b.blockIO.RecordReads(initVersion, ts.Reads())
-			b.blockIO.RecordWrites(initVersion, writes)
+			b.recordPhaseIO(*ts.Reads(), writes)
 			b.versionMap.FlushWrites(writes, true)
 			ts.ResetIO()
 		}
@@ -522,7 +535,7 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 			b.ts.WithTxContext(b.header.Number.Uint64(), len(b.txs))
 			// Reset versioned I/O before finalize to capture system call I/O cleanly
 			ts.ResetIO()
-			ts.StartAccessRecording()
+			ts.StartAccessRecording(config.IsAmsterdam(b.header.Time))
 			// Finalize and seal the block
 			syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
 				return protocol.SysCallContract(contract, data, config, ts, b.header, b.engine, false /* constCall */, vm.Config{}, protocol.GetHashFnFromChain(b.header, chainreader))
@@ -531,21 +544,19 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 			if err != nil {
 				return nil, nil, fmt.Errorf("call to FinaliseAndAssemble: %w", err)
 			}
-			// Record finalize system call I/O into blockIO for BAL computation
-			finalizeVersion := state.Version{BlockNum: b.header.Number.Uint64(), TxIndex: len(b.txs)}
+			// Record finalize system call I/O for the access list and in-order write application.
 			writes, err := ts.FinalizedWrites(b.blockRules())
 			if err != nil {
 				return nil, nil, err
 			}
-			b.blockIO.RecordReads(finalizeVersion, ts.Reads())
-			b.blockIO.RecordWrites(finalizeVersion, writes)
+			b.recordPhaseIO(*ts.Reads(), writes)
 			b.versionMap.FlushWrites(writes, true)
 			ts.ResetIO()
 
 			// Apply initialization, transaction, and finalization writes to the overlay
 			// in execution order so the state root matches the one computed at import.
 			blockNum := b.header.Number.Uint64()
-			for _, ws := range b.blockIO.Outputs() {
+			for _, ws := range b.writeSets {
 				if ws == nil || ws.IsEmpty() {
 					continue
 				}
@@ -560,7 +571,7 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 
 			var bal types.BlockAccessList
 			if config.IsEIPEnabled(7928, b.header.Time) {
-				bal = b.blockIO.AsBlockAccessList()
+				bal = b.balBuilder.Build()
 				balHash := bal.Hash()
 				b.header.BlockAccessListHash = &balHash
 			}

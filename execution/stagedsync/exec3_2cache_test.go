@@ -116,16 +116,16 @@ func TestCrossBlockTimingRace(t *testing.T) {
 	// The base reader points at domains, which still have zero balance.
 	baseReader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	bufferedRdr := state.NewBufferedReader(rs, baseReader)
-	ibsN1 := state.New(bufferedRdr)
-	defer ibsN1.Close()
+	tsN1 := state.New(bufferedRdr)
+	defer tsN1.Close()
 
 	// Must read block N's value from rs.accounts, not stale domains.
-	gotBal, err := ibsN1.GetBalance(addr)
+	gotBal, err := tsN1.GetBalance(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(500), gotBal.Uint64(),
 		"block N+1 worker must read block N's balance from rs.accounts before domain apply")
 
-	gotNonce, err := ibsN1.GetNonce(addr)
+	gotNonce, err := tsN1.GetNonce(addr)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), gotNonce,
 		"block N+1 worker must read block N's nonce from rs.accounts before domain apply")
@@ -166,7 +166,7 @@ func TestCrossBlockTimingRace(t *testing.T) {
 //
 // This is a regression guard: the accumulator must receive state-diff
 // notifications for the txpool regardless of which finalize path produced
-// the writes (legacy IBS path or direct finalizeTx path).
+// the writes (legacy TransactionState path or direct finalizeTx path).
 func TestNotifyAccumulatorFromVersionedWrites(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires mdbx")
@@ -251,6 +251,20 @@ func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, see
 	return accumulator
 }
 
+// TestNotifyAccumulatorReportsAbsentAccount pins that a balance deletion alone (no self-destruct
+// write) still reports the account as removed: the removal verdict comes from the final account
+// lookup, not from a self-destruct entry in the write set.
+func TestNotifyAccumulatorReportsAbsentAccount(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xacc0"))
+	removal := newWS().emptyRemoval(addr, state.Version{}).build()
+	balanceDeletion := removal.Filter(func(w state.WriteHeader) bool { return w.Path == state.BalancePath })
+	seed := accounts.Account{Balance: *uint256.NewInt(1)}
+	accumulator := notifyAccumulatorFromAppliedWrites(t, addr, seed, balanceDeletion)
+	require.Equal(t, []notifications.AccountChange{
+		{Address: addr.Value(), Action: notifications.ActionRemove},
+	}, accumulator.Changes()[0].Changes)
+}
+
 func TestNotifyAccumulatorUsesFinalAccount(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xacc0"))
 	codeHash := accounts.NewCode([]byte{0x60, 0x01}).Hash
@@ -278,19 +292,6 @@ func TestNotifyAccumulatorUsesFinalAccount(t *testing.T) {
 	require.Equal(t, uint64(200), got.Balance.Uint64())
 	require.Equal(t, codeHash, got.CodeHash)
 	require.Equal(t, uint64(1), got.Incarnation)
-}
-
-func TestNotifyAccumulatorReportsAbsentAccount(t *testing.T) {
-	addr := accounts.InternAddress(common.HexToAddress("0xacc0"))
-	// A deleted balance is sufficient to remove the account from the domain.
-	// Without a self-destruct entry, the notification must come from the final account lookup.
-	removal := newWS().emptyRemoval(addr, state.Version{}).build()
-	balanceDeletion := removal.Filter(func(w state.WriteHeader) bool { return w.Path == state.BalancePath })
-	seed := accounts.Account{Balance: *uint256.NewInt(1)}
-	accumulator := notifyAccumulatorFromAppliedWrites(t, addr, seed, balanceDeletion)
-	require.Equal(t, []notifications.AccountChange{
-		{Address: addr.Value(), Action: notifications.ActionRemove},
-	}, accumulator.Changes()[0].Changes)
 }
 
 func TestNotifyAccumulatorMergesBalanceAndStorageAtFinalIncarnation(t *testing.T) {

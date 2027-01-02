@@ -45,6 +45,14 @@ func NewBlockState(changes types.BlockAccessList) *BlockState {
 	return &BlockState{VersionMap: NewVersionMap(changes)}
 }
 
+// NewPooledBlockState is NewBlockState with a version map whose lifecycle the IO coordinator
+// manages: it drops its reference once the block is applied and committed, and GC reclaims the
+// map after the last prev-block reader drops. The map itself is not pooled — AcquireVersionMap
+// allocates a fresh one (a later block's prev-block reader can still be reading this one at commit).
+func NewPooledBlockState(changes types.BlockAccessList) *BlockState {
+	return &BlockState{VersionMap: AcquireVersionMap(changes)}
+}
+
 // Receipts returns the block-wide receipt/log accumulator.
 func (bs *BlockState) Receipts() *ReceiptState { return &bs.receipts }
 
@@ -68,9 +76,18 @@ func (r *ReceiptState) CommitLogs(txLogs types.Logs) uint32 {
 	first := uint32(r.logs.indexInBlock)
 	for _, src := range txLogs {
 		dst := r.logs.alloc(src.Address, int(src.TxIndex), len(src.Topics), len(src.Data))
-		index := dst.Index
-		src.CopyTo(dst)
-		dst.Index = index
+		copy(dst.Topics, src.Topics)
+		copy(dst.Data, src.Data)
+		dst.Removed = src.Removed
+		dst.TxHash, dst.BlockHash, dst.BlockNumber = src.TxHash, src.BlockHash, src.BlockNumber
+		// BlockTimestamp is a pointer; copy the value so a later mutation of the source
+		// log does not reach into this committed copy. A pooled dst may hold a stale one.
+		if src.BlockTimestamp != nil {
+			at := *src.BlockTimestamp
+			dst.BlockTimestamp = &at
+		} else {
+			dst.BlockTimestamp = nil
+		}
 	}
 	return first
 }
@@ -110,20 +127,6 @@ func (r *ReceiptState) Reset() {
 // replays a transaction in isolation and hands in the count the earlier, un-replayed
 // transactions left — so this block context numbers logs as if they had run.
 func (r *ReceiptState) ResumeLogIndexAt(idx uint32) { r.logs.indexInBlock = uint(idx) }
-
-// Validate reports whether the transaction at txIdx is still valid against the current
-// store: every value it read matches the version that now holds that cell. It is a pure
-// predicate — it stamps nothing — so a caller may use it both to gate a mark and to
-// re-check an already-committed tx without side effects.
-func (bs *BlockState) Validate(txIdx int, io *VersionedIO) bool {
-	return bs.ValidateVersion(txIdx, io,
-		func(rv, wv Version) VersionValidity {
-			if rv != wv {
-				return VersionInvalid
-			}
-			return VersionValid
-		}, false, "") == VersionValid
-}
 
 // Seal promotes the transaction's writes to Done and advances the seal frontier to
 // txIdx in one in-order step. The caller guarantees txIdx is a regular (non

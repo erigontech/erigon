@@ -52,7 +52,6 @@ func newNestedFrameEnv(tb testing.TB, depth uint16, held int, body ...vm.OpCode)
 	cfg := new(Config)
 	setDefaults(cfg)
 	cfg.State = state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-	cfg.State.SetNoConflictDetection()
 	tb.Cleanup(cfg.State.Close)
 	cfg.GasLimit = 1 << 24
 	leaf := accounts.InternAddress(common.HexToAddress("0x1eaf"))
@@ -231,7 +230,6 @@ func TestHookPanicInCalleeLeavesEVMUsable(t *testing.T) {
 			cfg := &Config{EVMConfig: vm.Config{Tracer: tracer}, GasLimit: 5_000_000}
 			setDefaults(cfg)
 			cfg.State = state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-			cfg.State.SetNoConflictDetection()
 			t.Cleanup(cfg.State.Close)
 			addr := func(i int) accounts.Address {
 				return accounts.InternAddress(common.BigToAddress(big.NewInt(int64(0xc000 + i))))
@@ -311,7 +309,6 @@ func TestPanicInExitHookTracesNoFault(t *testing.T) {
 	cfg := &Config{EVMConfig: vm.Config{Tracer: hooks}, GasLimit: 1_000_000}
 	setDefaults(cfg)
 	cfg.State = state.NewWithVersionMap(state.NewNoopReader(), state.NewVersionMap(nil))
-	cfg.State.SetNoConflictDetection()
 	t.Cleanup(cfg.State.Close)
 	callee := accounts.InternAddress(common.HexToAddress("0xc001"))
 	caller := accounts.InternAddress(common.HexToAddress("0xc000"))

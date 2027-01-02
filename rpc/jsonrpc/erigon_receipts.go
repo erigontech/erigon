@@ -372,6 +372,8 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		} else {
 			filtered = blockLogs.FilterWith(filter, 0)
 		}
+		// Descending scan: the boundary (oldest) block that overflows the count keeps its
+		// newest logs, so the result is the latest N — not the first N of that block.
 		if left := logOptions.LogCount - uint64(len(rpcLogs)); logOptions.LogCount != 0 && uint64(len(filtered)) > left {
 			filtered = filtered[uint64(len(filtered))-left:]
 		}

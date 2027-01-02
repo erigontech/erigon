@@ -88,6 +88,50 @@ func TestMemoryCopy(t *testing.T) {
 	}
 }
 
+// TestMemoryCopyLarge exercises copyChunked for copies >= memmoveThreshold (1 MiB):
+// an overlapping copy to a higher address hits the backward-chunk branch, and a
+// copy to a lower address hits the forward chunk loop.
+func TestMemoryCopyLarge(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		dst, src, len uint64
+	}{
+		{"overlap higher dst (backward chunks)", 1024, 0, 2 * memmoveThreshold},
+		{"overlap lower dst (forward chunks)", 0, 1024, 2 * memmoveThreshold},
+		{"non-overlapping (forward chunks)", 3 * memmoveThreshold, 0, 2 * memmoveThreshold},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			size := max(tc.dst, tc.src) + tc.len
+
+			data := make([]byte, size)
+			for i := range data {
+				// A no-op Copy is only caught if the source and destination regions differ
+				// before the copy. byte(i*7+3) alone repeats every 256 bytes and the i/256
+				// term only every 64 KiB — both divide the 3 MiB non-overlap offset, so that
+				// case would pass even if Copy did nothing. The i/65536 term shifts by 48 at
+				// a 3 MiB offset (and i/256 by 4 at the 1 KiB offsets), so every region pair
+				// here differs.
+				data[i] = byte(i*7 + 3 + i/256 + i/65536)
+			}
+
+			m := NewMemory()
+			m.Resize(size)
+			m.Set(0, size, data)
+
+			want := make([]byte, size)
+			copy(want, data)
+			copy(want[tc.dst:], want[tc.src:tc.src+tc.len])
+
+			m.Copy(tc.dst, tc.src, tc.len)
+
+			if !bytes.Equal(want, m.store) {
+				t.Errorf("%s: copy mismatch", tc.name)
+			}
+		})
+	}
+}
+
 // TestMemoryResizeZeroesReusedBuffer pins the fast path Resize takes once the
 // buffer is warm: a frame must not see the previous frame's bytes.
 func TestMemoryResizeZeroesReusedBuffer(t *testing.T) {

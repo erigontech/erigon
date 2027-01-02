@@ -163,6 +163,9 @@ func (r rederiveChainReader) GetHeader(hash common.Hash, number uint64) *types.H
 	return nil
 }
 
+// TestRederiveSystemCallBlockHash pins that both system-call phases record the
+// BLOCKHASH header source through RederiveBlockAccessList, via the getHeader
+// callback and via a ChainReader.
 func TestRederiveSystemCallBlockHash(t *testing.T) {
 	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP)}
 	acc := accounts.NewAccount()
@@ -198,7 +201,7 @@ func TestRederiveSystemCallBlockHash(t *testing.T) {
 				vio, err := RederiveBlockAccessList(t.Context(), chain.TestChainOsakaConfig, merge.New(ethash.NewFaker()), chainReader, getHeader, header, nil, nil, nil, ts, log.New())
 				require.NoError(t, err)
 				var got *uint256.Int
-				for _, account := range vio.AsBlockAccessList() {
+				for _, account := range vio.Build() {
 					if account.Address == contract.Value() {
 						for _, slot := range account.StorageChanges {
 							if slot.Slot == accounts.ZeroKey && len(slot.Changes) > 0 {

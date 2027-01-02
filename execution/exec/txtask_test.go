@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -113,6 +112,22 @@ func TestAwaitDrainExitsOnContextCancel(t *testing.T) {
 // TestCreateReceiptTxIndex verifies the invariant that CreateReceipt assigns the local
 // block transaction index parameter directly to the receipt's TransactionIndex, preventing
 // regressions where the global TxNum is leaked into the receipt during partial block recovery.
+// Two tasks of one block compute their Rules concurrently: Rules() must not mutate
+// shared BlockContext state.
+func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {
+	bc := &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig}
+	tasks := []*TxTask{bc.NewTask(1, 0), bc.NewTask(2, 1)}
+	rules := make([]*chain.Rules, len(tasks))
+	var wg sync.WaitGroup
+	for i, task := range tasks {
+		wg.Go(func() { rules[i] = task.Rules() })
+	}
+	wg.Wait()
+	for _, r := range rules {
+		require.True(t, r.IsBerlin)
+	}
+}
+
 func TestCreateReceiptTxIndex(t *testing.T) {
 	t.Parallel()
 
@@ -295,88 +310,6 @@ func TestHistoricalBlockEndLogs(t *testing.T) {
 	}
 }
 
-// TestHistoricalBlockEndRewardSeesPreRewardState pins issue #26963: block-end
-// Finalize must open history at the block-end txNum so an AuRa-style reward
-// contract reads post-tx state, not the writes it made when the block was first
-// executed.
-func TestHistoricalBlockEndRewardSeesPreRewardState(t *testing.T) {
-	// SLOAD(0); if zero → SSTORE(0,1) + LOG0; else stop.
-	code := []byte{
-		byte(vm.PUSH1), 0, byte(vm.SLOAD),
-		byte(vm.PUSH1), 0, byte(vm.EQ),
-		byte(vm.PUSH1), 10, byte(vm.JUMPI),
-		byte(vm.STOP),
-		byte(vm.JUMPDEST), // pc 10
-		byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
-		byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.LOG0),
-		byte(vm.STOP),
-	}
-	contract := common.HexToAddress("0x00000000000000000000000000000000000c0de0")
-	const blockEndTxNum uint64 = 1
-
-	logger := log.New()
-	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
-	require.NoError(t, db.UpdateTemporal(t.Context(), func(rwTx kv.TemporalRwTx) error {
-		domains, err := execctx.NewSharedDomains(t.Context(), rwTx, logger)
-		if err != nil {
-			return err
-		}
-		defer domains.Close()
-		acc := accounts.NewAccount()
-		acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
-		putter := domains.AsPutDel(rwTx)
-		if err := putter.DomainPut(kv.CodeDomain, contract[:], code, 0, nil); err != nil {
-			return err
-		}
-		if err := putter.DomainPut(kv.AccountsDomain, contract[:], accounts.SerialiseV3(&acc), 0, nil); err != nil {
-			return err
-		}
-		// Prior execution of this block-end already wrote slot 0 = 1 at blockEndTxNum.
-		var slot common.Hash
-		slotKey := slices.Concat(contract[:], slot[:])
-		if err := putter.DomainPut(kv.StorageDomain, slotKey, []byte{1}, blockEndTxNum, nil); err != nil {
-			return err
-		}
-		return domains.Flush(t.Context(), rwTx)
-	}))
-
-	roTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer roTx.Rollback()
-
-	engine := &logEmittingFinalizeEngine{
-		Engine:   ethash.NewFaker(),
-		contract: accounts.InternAddress(contract),
-		calls:    1,
-	}
-	txTask := &TxTask{
-		BlockContext: &BlockContext{
-			Header: &types.Header{
-				Number:   *uint256.NewInt(1),
-				GasLimit: 10_000_000,
-			},
-			Config: chain.TestChainBerlinConfig,
-			Engine: engine,
-		},
-		TxNum:   blockEndTxNum,
-		TxIndex: 0,
-	}
-	result := &TxResult{TxTask: txTask}
-
-	rws := NewResultsQueue(1, 1)
-	_, err = rws.Drain(t.Context(), result)
-	require.NoError(t, err)
-
-	p := &historicalResultProcessor{}
-	cfg := &ExecArgs{ChainConfig: chain.TestChainBerlinConfig, Engine: engine}
-	consumer := TraceConsumerFunc(func(*BlockResult, *TxResult, kv.TemporalTx) error { return nil })
-
-	_, _, err = p.processResults(consumer, cfg, rws, txTask.TxNum, roTx, false, logger)
-	require.NoError(t, err)
-	require.NoError(t, result.Err)
-	require.Len(t, result.Logs, 1, "reward call must see empty pre-reward slot and emit a change log")
-}
-
 // A value call is charged at validation like a zero-value call: its run does not debit
 // the sender.
 func TestChargesSenderAtValidationIncludesValueCall(t *testing.T) {
@@ -475,7 +408,7 @@ func TestExecuteReportsFailedWriteSetAsOperational(t *testing.T) {
 
 			txn := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000}, GasPrice: *uint256.NewInt(1)}
 			txn.SetSender(sender)
-			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, BlockState: state.NewBlockState(nil)}, TxNum: 1, TxIndex: txIndex}
+			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{txn}, EvmBlockContext: blockContext, DeferFinalization: true}, TxNum: 1, TxIndex: txIndex}
 			result := task.Execute(evm, engine, nil, ts, config, nil, datadir.Dirs{})
 
 			require.ErrorIs(t, result.Err, want)
@@ -532,75 +465,6 @@ func TestCreateReceiptBlobGasUsed(t *testing.T) {
 			require.Equal(t, signedTx.GetBlobGas(), receipt.BlobGasUsed)
 			if signedTx.Type() == types.BlobTxType {
 				require.NotZero(t, receipt.BlobGasUsed)
-			}
-		})
-	}
-}
-
-func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
-	engine := ethash.NewFaker()
-	sender := accounts.InternAddress(common.HexToAddress("0xaa"))
-	value := *uint256.NewInt(1)
-
-	for _, tc := range []struct {
-		name       string
-		config     *chain.Config
-		withHooks  bool
-		noDeferral bool
-		deferred   bool
-	}{
-		{"hooks=false", chain.TestChainBerlinConfig, false, false, true},
-		{"hooks=true", chain.TestChainBerlinConfig, true, false, false},
-		{"noDeferredCredits", chain.TestChainBerlinConfig, false, true, false},
-		{"osaka", chain.TestChainOsakaConfig, false, false, true},
-		{"amsterdam", chain.AllProtocolChanges, false, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			config := tc.config
-			header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.HexToAddress("0xbb"), GasLimit: 30_000_000}
-			if config.IsLondon(header.Number.Uint64()) {
-				header.BaseFee = new(uint256.Int)
-			}
-			coinbase := accounts.InternAddress(header.Coinbase)
-			blockContext := protocol.NewEVMBlockContext(header, nil, engine, coinbase, config)
-			tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &header.Coinbase, Value: value, GasLimit: 21_000}}
-			tx.SetSender(sender)
-			ts := state.New(state.NewNoopReader())
-			defer ts.Close()
-			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
-			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{tx}, EvmBlockContext: blockContext, BlockState: ts.BlockState()}}
-			task.NoDeferredCredits = tc.noDeferral
-			var traced bool
-			if tc.withHooks {
-				task.Hooks = &tracing.Hooks{
-					OnEnterV2: func(_ int, typ byte, from, to accounts.Address, _ bool, _ []byte, _ mdgas.MdGas, amount uint256.Int, _ []byte) {
-						require.Equal(t, byte(vm.CALL), typ)
-						require.Equal(t, sender, from)
-						require.Equal(t, coinbase, to)
-						require.Equal(t, value, amount)
-						traced = true
-					},
-				}
-			}
-			require.NoError(t, task.Reset(evm, ts))
-			recipient := accounts.NewAccount()
-			recipient.Nonce = 1
-			state.SeedOrigin(ts.VersionMap(), coinbase, &recipient)
-			payer := accounts.NewAccount()
-			payer.Balance = value
-			state.SeedOrigin(ts.VersionMap(), sender, &payer)
-
-			result := task.Execute(evm, engine, nil, ts, config, nil, datadir.Dirs{})
-			require.NoError(t, result.Err)
-			require.False(t, result.ExecutionResult.Failed())
-			require.Equal(t, tc.withHooks, traced)
-			if tc.deferred {
-				require.Equal(t, map[accounts.Address]uint256.Int{coinbase: value}, result.DeferredCredits)
-			} else {
-				require.Empty(t, result.DeferredCredits)
-				write, ok := result.TxOut.GetBalance(coinbase)
-				require.True(t, ok)
-				require.Equal(t, value, write.Val)
 			}
 		})
 	}
@@ -703,11 +567,11 @@ func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
 				taskHeader.ParentHash = common.Hash{1}
 			}
 			task := &TxTask{
+				TxNum: 1, TxIndex: tc.index,
 				BlockContext: &BlockContext{
 					Header: taskHeader, Config: cfg.ChainConfig, Engine: engine,
 					EvmBlockContext: evmtypes.BlockContext{BlockNumber: 3, GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, errors.New("producer reader used") }},
 				},
-				TxNum: 1, TxIndex: tc.index,
 			}
 			if tc.nilEngine {
 				task.Engine = nil
@@ -741,41 +605,5 @@ func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, result.Err)
 		})
-	}
-}
-
-func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {
-	bc := &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig}
-	tasks := []*TxTask{bc.NewTask(1, 0), bc.NewTask(2, 1)}
-	rules := make([]*chain.Rules, len(tasks))
-	var wg sync.WaitGroup
-	for i, task := range tasks {
-		wg.Go(func() { rules[i] = task.Rules() })
-	}
-	wg.Wait()
-	for _, r := range rules {
-		require.True(t, r.IsBerlin)
-	}
-}
-
-func TestHistoricalTraceFailsOnReadError(t *testing.T) {
-	logger := log.New()
-	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
-	tx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	cfg := &ExecArgs{ChainConfig: chain.TestChainBerlinConfig, Engine: ethash.NewFaker()}
-	header := &types.Header{Number: *uint256.NewInt(3), GasLimit: 10_000_000}
-	for _, want := range []error{nil, errors.New("header read failed")} {
-		txn := types.NewContractCreation(0, uint256.NewInt(0), 100_000, uint256.NewInt(0), []byte{byte(vm.PUSH1), 1, byte(vm.BLOCKHASH), byte(vm.STOP)})
-		txn.SetSender(accounts.InternAddress(common.HexToAddress("0xaa")))
-		getHash := func(uint64) (common.Hash, error) { return common.Hash{}, want }
-		task := &TxTask{BlockContext: &BlockContext{
-			Header: header, Config: cfg.ChainConfig, Engine: cfg.Engine, Txs: types.Transactions{txn},
-			EvmBlockContext: protocol.NewEVMBlockContext(header, getHash, cfg.Engine, accounts.NilAddress, cfg.ChainConfig),
-		}, TxNum: 1, TxIndex: 0}
-		worker := NewHistoricalTraceWorker(t.Context(), nil, nil, nil, false, cfg, logger)
-		worker.ResetTx(tx)
-		require.ErrorIs(t, worker.RunTxTask(task).Err, want)
 	}
 }

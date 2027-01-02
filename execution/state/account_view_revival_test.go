@@ -26,7 +26,7 @@ func TestVersionedAccountView_RevivalDropsPreDestructNonce(t *testing.T) {
 	vm.WriteSelfDestruct(addr, Version{TxIndex: 1}, true, true) // tx1: destruct
 	// tx2: revival, as createObject records it.
 	fresh := accounts.NewAccount()
-	vm.WriteAddress(addr, Version{TxIndex: 2}, &fresh, true)
+	vm.WriteAccountValues(addr, Version{TxIndex: 2}, &fresh, true)
 	vm.WriteCodeHash(addr, Version{TxIndex: 2}, accounts.EmptyCodeHash, true)
 	vm.WriteBalance(addr, Version{TxIndex: 2}, uint256.Int{}, true)
 
@@ -40,7 +40,7 @@ func TestVersionedAccountView_RevivalDropsPreDestructNonce(t *testing.T) {
 }
 
 // x has nonce 5, committed or written by tx 0. Tx 1 destroys x and tx 2 credits it, which creates
-// a fresh account. Tx 2 itself and tx 3 read nonce 0, through the IBS, the interpreter, the
+// a fresh account. Tx 2 itself and tx 3 read nonce 0, through the TransactionState, the interpreter, the
 // account view and the versioned state reader.
 func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 	t.Parallel()
@@ -61,7 +61,7 @@ func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 			if tc.committed {
 				reader.accounts[x] = &old
 			} else {
-				vm.WriteAddress(x, Version{TxIndex: 0}, &old, true)
+				vm.WriteAccountValues(x, Version{TxIndex: 0}, &old, true)
 				vm.WriteNonce(x, Version{TxIndex: 0}, old.Nonce, true)
 			}
 			removal := &WriteSet{}
@@ -76,7 +76,7 @@ func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, ownNonce)
 			credit.EndTransaction()
-			require.Equal(t, VersionValid, vm.ValidateReadSet(2, credit.Reads(), validateEqualVersion, false, ""))
+			require.Equal(t, VersionValid, vm.ValidateReadSet(2, *credit.Reads(), validateEqualVersion, false, ""))
 			vm.FlushWrites(credit.Writes(), true)
 
 			ts := NewWithVersionMap(reader, vm)
@@ -85,7 +85,7 @@ func TestCreditAfterADestructReadsAFreshNonce(t *testing.T) {
 			nonce, err := ts.GetNonce(x)
 			require.NoError(t, err)
 			require.Zero(t, nonce)
-			require.Equal(t, VersionValid, vm.ValidateReadSet(3, ts.Reads(), validateEqualVersion, false, ""))
+			require.Equal(t, VersionValid, vm.ValidateReadSet(3, *ts.Reads(), validateEqualVersion, false, ""))
 			acc, ok, _ := vm.ViewAtTxIndex(3, reader).GetAccount(x)
 			require.True(t, ok)
 			require.Zero(t, acc.Nonce)
@@ -124,7 +124,7 @@ func TestCreationWritesDoNotDependOnANonceCellBelow(t *testing.T) {
 				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{}}
 				vm := NewVersionMap(nil)
 				created := accounts.NewAccount()
-				vm.WriteAddress(x, Version{TxIndex: 0}, &created, true)
+				vm.WriteAccountValues(x, Version{TxIndex: 0}, &created, true)
 				if nonceCell {
 					vm.WriteNonce(x, Version{TxIndex: 0}, 1, true)
 				}

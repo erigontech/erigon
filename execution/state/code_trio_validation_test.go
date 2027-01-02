@@ -48,24 +48,18 @@ func TestCodeTrio_UniformVersionValidation(t *testing.T) {
 	// tx3's reads were served from storage (cold) and now collide with the flush.
 	readStorage := ReadHeader{Source: StorageRead, Version: Version{TxIndex: 3}}
 
-	ioHash := NewVersionedIO(4)
 	rsHash := ReadSet{}
 	rsHash.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{ReadHeader: readStorage, Val: code.Hash})
-	ioHash.RecordReads(Version{TxIndex: 3}, rsHash)
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(3, ioHash, validateEqualVersion, false, ""),
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, rsHash, validateEqualVersion, false, ""),
 		"CodeHash: a version-mismatched read invalidates even under a net-zero (ValueUnchanged) shadow")
 
-	ioCode := NewVersionedIO(4)
 	rsCode := ReadSet{}
 	rsCode.SetCode(addr, VersionedRead[accounts.Code]{ReadHeader: readStorage, Val: code})
-	ioCode.RecordReads(Version{TxIndex: 3}, rsCode)
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(3, ioCode, validateEqualVersion, false, ""),
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, rsCode, validateEqualVersion, false, ""),
 		"CodePath noValue: the storage/flush collision invalidates (conservative)")
 
-	ioSize := NewVersionedIO(4)
 	rsSize := ReadSet{}
 	rsSize.SetCodeSize(addr, VersionedRead[int]{ReadHeader: readStorage, Val: code.Len()})
-	ioSize.RecordReads(Version{TxIndex: 3}, rsSize)
-	require.Equal(t, VersionInvalid, vm.ValidateVersion(3, ioSize, validateEqualVersion, false, ""),
+	require.Equal(t, VersionInvalid, vm.ValidateReadSet(3, rsSize, validateEqualVersion, false, ""),
 		"CodeSizePath noValue: same collision verdict as Code")
 }

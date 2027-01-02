@@ -159,6 +159,7 @@ runs:
         #   execution/vm/vmgen/*.go - generator sources TestRunIsGenerated reads
         #   execution/vm/vm_run_gen.go - generated loop the execution/vm tests read
         #   cmd/tools/jsongen/internal/shared/*.go - fixture and golden TestGenerateShared reads
+        #   execution/state/*_test.go - cell_store_spec_coverage_test parses sibling test files at runtime
         #   Extensions: .json .js .txt .ssz .ssz_snappy .yaml .csv
         time git restore-mtime --no-directories -- \
           '**/testdata/**' \
@@ -169,7 +170,8 @@ runs:
           'execution/state/genesiswrite/*.json' \
           'execution/vm/vmgen/*.go' \
           'execution/vm/vm_run_gen.go' \
-          'cmd/tools/jsongen/internal/shared/*.go'
+          'cmd/tools/jsongen/internal/shared/*.go' \
+          'execution/state/*_test.go'
 
         # Normalize directory mtimes to a fixed epoch.
         find . -type d -not -path '*/.git/*' -print0 | TZ=UTC xargs -0 touch -t 200902132331.30
