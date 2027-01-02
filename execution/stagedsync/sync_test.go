@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -225,6 +226,27 @@ func TestPruneCopyDoesNotMoveTheRunningStage(t *testing.T) {
 	_, err := state.Run(nil, tx, false, false)
 	require.NoError(t, err)
 	require.Equal(t, []stages.SyncStage{stages.Headers, stages.Bodies, stages.Senders}, flow)
+}
+
+// Grafana shows only the prune time that holds up execution.
+func TestPruneCopyReportsNoPruneTime(t *testing.T) {
+	id := stages.SyncStage("PruneCopyReportsNoPruneTime")
+	prune := func(context.Context, *PruneState, kv.RwTx, time.Duration, log.Logger) error {
+		time.Sleep(10 * time.Millisecond)
+		return nil
+	}
+	state := New(ethconfig.Defaults.Sync, []*Stage{{ID: id, Prune: prune}}, nil, PruneOrder{id}, log.New(), stages.ModeApplyingBlocks)
+	_, tx := temporaltest.NewTestTx(t)
+	pruneTime := func() float64 {
+		var m dto.Metric
+		require.NoError(t, state.metricsCache.stagePruneDurationSummary(id).Write(&m))
+		return m.GetSummary().GetSampleSum()
+	}
+
+	require.NoError(t, state.PruneCopy().RunPrune(t.Context(), tx, false, 0, 0))
+	require.Zero(t, pruneTime(), "a prune copy runs beside execution")
+	require.NoError(t, state.RunPrune(t.Context(), tx, false, 0, 0))
+	require.Positive(t, pruneTime())
 }
 
 // Rolling back the transaction restores stage progress in the database. The caller

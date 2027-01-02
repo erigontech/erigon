@@ -330,7 +330,8 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			if roTx != nil {
 				return nil
 			}
-			return prune(ctx, rwtx)
+			_, err := pe.pruneStages(ctx, rwtx, initialCycle, 0)
+			return err
 		},
 		CommitCycle: func(ctx context.Context, hasMore bool, sd *execctx.SharedDomains) (kv.TemporalRwTx, *execctx.SharedDomains, error) {
 			// The boundary is read after the flush: the batch's own changesets keep their blocks out of the files.
@@ -381,7 +382,16 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 			}
 			buffered, commitment := make(chan kv.BufferedWrites, 1), make(chan kv.BufferedWrites, 1)
 			newSD.SetBufferedOut(buffered, commitment, startupFlushEvery)
-			writer = startWriter(ctx, pe.db, prune, handOffs{buffered: buffered, commitment: commitment})
+			newSD.SetReopenOverlayTx(func() {
+				newRoTx, err := pe.db.BeginTemporalRo(ctx) //nolint:gocritic
+				if err != nil {
+					return
+				}
+				newSD.BlockOverlay().UpdateTxn(newRoTx)
+				roTx.Rollback()
+				roTx = newRoTx
+			})
+			writer = startWriter(ctx, pe.db, prune, newSD.ReopenReadTxs, handOffs{buffered: buffered, commitment: commitment})
 			tx = newSD.BlockOverlay()
 			hook.NotifySyncState(roTx)
 			return tx, newSD, nil

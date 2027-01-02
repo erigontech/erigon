@@ -337,6 +337,7 @@ type txExecutor struct {
 	isForkValidation bool
 	isApplyingBlocks bool
 	applyTx          kv.TemporalTx
+	applyTxGen       uint64
 	logger           log.Logger
 	logPrefix        string
 	progress         *Progress
@@ -563,22 +564,23 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 
 		// Open a thread-local roTx for block metadata and StepsInFiles.
 		// Must NOT use the stageloop's rwTx — it's thread-bound.
+		execRoTxGen := te.doms.ReadTxGen()
 		execRoTx, err := te.cfg.db.BeginTemporalRo(ctx)
 		if err != nil {
 			return fmt.Errorf("executeBlocks: open roTx: %w", err)
 		}
-		defer execRoTx.Rollback()
+		defer func() { execRoTx.Rollback() }()
 
-		var blockTx kv.Tx
-		if overlay := te.doms.BlockOverlay(); overlay != nil {
-			blockTx = overlay.NewReadView(execRoTx)
-		} else {
-			blockTx = execRoTx
+		blockTx := func(tx kv.TemporalTx) kv.Tx {
+			if overlay := te.doms.BlockOverlay(); overlay != nil {
+				return overlay.NewReadView(tx)
+			}
+			return tx
 		}
-
+		dbSrc := &dbBlockSource{cfg: &te.cfg, blockTx: blockTx(execRoTx), cur: startBlockNum, max: maxBlockNum}
 		src := te.blockSrc
 		if src == nil {
-			src = &dbBlockSource{cfg: &te.cfg, blockTx: blockTx, cur: startBlockNum, max: maxBlockNum}
+			src = dbSrc
 		}
 
 		// Use the max of all state domain steps (not just commitment) to
@@ -600,6 +602,15 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 		}
 
 		for {
+			if gen := te.doms.ReadTxGen(); gen != execRoTxGen {
+				tx, err := te.cfg.db.BeginTemporalRo(ctx) //nolint:gocritic // the deferred rollback closes the last execRoTx
+				if err != nil {
+					return fmt.Errorf("executeBlocks: reopen roTx: %w", err)
+				}
+				execRoTx.Rollback()
+				execRoTx, execRoTxGen = tx, gen
+				dbSrc.blockTx = blockTx(tx)
+			}
 			var b *types.Block
 			var dbBAL types.BlockAccessList
 			var blockNum uint64
