@@ -531,7 +531,12 @@ func TestStartErrorReleasesDatadir(t *testing.T) {
 		tweak  func(*ethconfig.Config)
 		errMsg string
 	}{
-		{"New", func(c *ethconfig.Config) { c.TxPool.PendingSubPoolLimit = -1 }, "must not be negative"},
+		{"New", func(c *ethconfig.Config) {
+			c.TxPool.Disable = false
+			c.TxPool.DBDir = c.Dirs.TxPool
+			c.TxPool.MdbxDBSizeLimit = datasize.GB
+			c.TxPool.PendingSubPoolLimit = -1
+		}, "must not be negative"},
 		{"Init", func(c *ethconfig.Config) { c.Ethstats = "invalid" }, "netstats"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
