@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -373,16 +374,18 @@ func TestRunAheadHintsAddressesInCalldata(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db, bra, _ := newRunAheadDB(t, []runAheadContract{{addr: mempoolWarmupTo, code: []byte{byte(vm.STOP)}}})
 			header, body := runAheadPayload(t, 10_000_000, tc.data...)
-			hints := make(chan runAheadKey, runAheadHints)
+			queue, hints := make(chan runAheadKey, 2*runAheadHints), make(chan runAheadKey, runAheadHints)
 			require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-				rounds, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], nil, hints)
-				require.Equal(t, 1, rounds, "the run must not wait for a hint")
+				rounds, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue, hints)
+				require.Equal(t, 1, rounds)
 				return err
 			}))
+			require.Empty(t, queue, "the run must not ask for a hinted address")
 			close(hints)
 			var hinted []common.Address
 			for k := range hints {
 				require.Equal(t, kv.AccountsDomain, k.domain)
+				require.Nil(t, k.loads, "no round may wait for a hint")
 				hinted = append(hinted, common.Address(k.key))
 			}
 			require.Equal(t, tc.want, hinted)
@@ -403,6 +406,7 @@ func TestRunAheadLoadsAnAddressBeforeTheRunReadsIt(t *testing.T) {
 		select {
 		case <-loading:
 		case <-time.After(5 * time.Second):
+			t.Error("the run reads its accounts before a loader takes the hint")
 		}
 	}}
 	warmPayload(t, gated, bra, 10_000_000, common.LeftPadBytes(hinted.addr[:], 32)...)
@@ -430,9 +434,10 @@ func TestRunAheadLoadsHintsOnlyWhenIdle(t *testing.T) {
 	queue = make(chan runAheadKey)
 	loaderErr := make(chan error, 1)
 	go func() { loaderErr <- bra.loadRunAheadKeys(t.Context(), db, queue, hints, &loaded) }()
-	require.Eventually(t, func() bool { return loaded.Load() == 2*runAheadItems }, 20*time.Second, time.Millisecond)
+	idle := assert.Eventually(t, func() bool { return loaded.Load() == 2*runAheadItems }, 20*time.Second, time.Millisecond)
 	close(queue)
 	require.NoError(t, <-loaderErr)
+	require.True(t, idle, "an idle loader takes every hint")
 	for _, contract := range contracts[1:] {
 		code, ok := stateCache.View(nil).GetCodeByAddressHash(contract.addr[:])
 		require.True(t, ok, "code of %x", contract.addr)
