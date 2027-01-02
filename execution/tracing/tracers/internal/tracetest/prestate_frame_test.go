@@ -46,10 +46,10 @@ import (
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
-func traceDelegatedTransaction(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address) prestateTrace {
+func tracePrestateWith(t *testing.T, tracerName string, ts *state.TransactionState, tx types.Transaction, sender accounts.Address) prestateTrace {
 	t.Helper()
 	var pre prestateTrace
-	require.NoError(t, json.Unmarshal(tracePrestate(t, ts, tx, sender, "{}", false), &pre))
+	require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, tracerName, "{}"), false), &pre))
 	return pre
 }
 
@@ -69,6 +69,11 @@ func traceTransaction(t *testing.T, ts *state.TransactionState, tx types.Transac
 	t.Helper()
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
+	return traceTransactionOn(t, config, ts, tx, sender, tracer, frameFails)
+}
+
+func traceTransactionOn(t *testing.T, config *chain.Config, ts *state.TransactionState, tx types.Transaction, sender accounts.Address, tracer *tracers.Tracer, frameFails bool) json.RawMessage {
+	t.Helper()
 	block := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000}
 	msg, err := tx.AsMessage(*types.MakeSigner(config, block.BlockNumber, block.Time), &block.BaseFee, block.Rules(config))
 	require.NoError(t, err)
@@ -85,6 +90,12 @@ func traceTransaction(t *testing.T, ts *state.TransactionState, tx types.Transac
 }
 
 func TestPrestateTracerListsDelegateChosenByEarlierFrame(t *testing.T) {
+	for _, tracerName := range []string{"prestateTracer", "prestateTracerLegacy"} {
+		t.Run(tracerName, func(t *testing.T) { testDelegateChosenByEarlierFrame(t, tracerName) })
+	}
+}
+
+func testDelegateChosenByEarlierFrame(t *testing.T, tracerName string) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
 	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
@@ -107,7 +118,7 @@ func TestPrestateTracerListsDelegateChosenByEarlierFrame(t *testing.T) {
 		{Mode: types.FrameSender, Target: &authority, Limits: budget},
 		{Mode: types.FrameSender, Target: &authority, Limits: budget},
 	}}
-	pre := traceDelegatedTransaction(t, ts, tx, sender)
+	pre := tracePrestateWith(t, tracerName, ts, tx, sender)
 	stored, err := ts.GetState(accounts.InternAddress(authority), accounts.InternKey(common.Hash{}))
 	require.NoError(t, err)
 	require.Equal(t, uint64(42), stored.Uint64(), "the second frame ran the new delegate's code")
@@ -129,7 +140,7 @@ func TestPrestateTracerListsDelegateOfECDSADisabledCallee(t *testing.T) {
 	require.NoError(t, ts.SetCode(delegate, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 	tx := types.NewTransaction(0, caller.Value(), nil, 200_000, uint256.NewInt(2), nil)
 	tx.SetSender(sender)
-	pre := traceDelegatedTransaction(t, ts, tx, sender)
+	pre := tracePrestateWith(t, "prestateTracer", ts, tx, sender)
 	require.Contains(t, pre, authority)
 	require.Contains(t, pre, delegate)
 }
@@ -167,7 +178,7 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 
 	t.Run("read by a VERIFY frame", func(t *testing.T) {
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: frames}
-		pre := traceDelegatedTransaction(t, keyedState(t), tx, sender)
+		pre := tracePrestateWith(t, "prestateTracer", keyedState(t), tx, sender)
 		require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
 	})
 
@@ -221,8 +232,7 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		} {
 			t.Run(name, func(t *testing.T) {
 				tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), tc.body...)}
-				var pre prestateTrace
-				require.NoError(t, json.Unmarshal(traceTransaction(t, keyedState(t), tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), false), &pre))
+				pre := tracePrestateWith(t, "prestateTracerLegacy", keyedState(t), tx, sender)
 				require.Equal(t, tc.want, pre[sender].Storage)
 				require.Equal(t, "0x5f5e100", pre[sender].Balance, "the sender's balance before the transaction")
 				require.Zero(t, pre[sender].Nonce)
@@ -243,8 +253,7 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 			}
 			require.NoError(t, ts.SetState(accounts.InternAddress(withStorage), slot, *uint256.NewInt(7)))
 			tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: body}
-			var pre prestateTrace
-			require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), false), &pre))
+			pre := tracePrestateWith(t, "prestateTracerLegacy", ts, tx, sender)
 			require.Equal(t, storage(oldVerifier, oldKey), pre[sender].Storage)
 			require.Equal(t, map[common.Hash]common.Hash{slot.Value(): common.BigToHash(big.NewInt(7))}, pre[accounts.InternAddress(withStorage)].Storage)
 			for addr, code := range codes {
@@ -373,7 +382,7 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), toEntryPoint)}
 		ts := keyedState(t)
 		require.NoError(t, ts.SetBalance(vm.FrameEntryPoint, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
-		pre := traceDelegatedTransaction(t, ts, tx, sender)
+		pre := tracePrestateWith(t, "prestateTracer", ts, tx, sender)
 		require.Contains(t, pre, vm.FrameEntryPoint)
 		require.Empty(t, pre[vm.FrameEntryPoint].Storage)
 	})
@@ -399,7 +408,7 @@ func TestPrestateTracerListsKeyOfKeyedAccount(t *testing.T) {
 		require.NoError(t, ts.SetState(sender, third, *new(uint256.Int).SetBytes32(stale[:])))
 		maps.Copy(want, storage(oldVerifier, oldKey))
 		tx := &types.FrameTransaction{ChainID: *chain.AllProtocolChanges.ChainID, SenderAddress: sender.Value(), Frames: append(slices.Clone(frames), setKey)}
-		require.Equal(t, want, traceDelegatedTransaction(t, ts, tx, sender)[sender].Storage)
+		require.Equal(t, want, tracePrestateWith(t, "prestateTracer", ts, tx, sender)[sender].Storage)
 	})
 }
 
@@ -408,7 +417,7 @@ func TestPrestateTracerKeyedAccountThatNoFrameAuthenticates(t *testing.T) {
 	keyed := accounts.InternAddress(common.HexToAddress("0x2000"))
 	caller := accounts.InternAddress(common.HexToAddress("0x3000"))
 	defaultAccount := accounts.InternAddress(types.FrameDefaultAccount)
-	trace := func(t *testing.T, target accounts.Address) prestateTrace {
+	trace := func(t *testing.T, tracerName string, target accounts.Address) prestateTrace {
 		ts := state.New(state.NewNoopReader())
 		t.Cleanup(ts.Close)
 		require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
@@ -428,22 +437,24 @@ func TestPrestateTracerKeyedAccountThatNoFrameAuthenticates(t *testing.T) {
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &to, Limits: mdgas.MdGas{Execution: 50_000}},
 		}}
-		return traceDelegatedTransaction(t, ts, tx, sender)
+		return tracePrestateWith(t, tracerName, ts, tx, sender)
 	}
 
-	t.Run("target of a SENDER frame", func(t *testing.T) {
-		pre := trace(t, keyed)
-		require.Contains(t, pre, keyed)
-		require.Empty(t, pre[keyed].Storage)
-		require.NotContains(t, pre, defaultAccount)
-	})
+	for _, name := range []string{"prestateTracer", "prestateTracerLegacy"} {
+		t.Run(name+"/target of a SENDER frame", func(t *testing.T) {
+			pre := trace(t, name, keyed)
+			require.Contains(t, pre, keyed)
+			require.Empty(t, pre[keyed].Storage)
+			require.NotContains(t, pre, defaultAccount)
+		})
 
-	t.Run("called by a contract", func(t *testing.T) {
-		pre := trace(t, caller)
-		require.Contains(t, pre, keyed)
-		require.Empty(t, pre[keyed].Storage)
-		require.Contains(t, pre, defaultAccount)
-	})
+		t.Run(name+"/called by a contract", func(t *testing.T) {
+			pre := trace(t, name, caller)
+			require.Contains(t, pre, keyed)
+			require.Empty(t, pre[keyed].Storage)
+			require.Contains(t, pre, defaultAccount)
+		})
+	}
 }
 
 // Default code changes the sender's code without executing an opcode, so the
@@ -470,8 +481,7 @@ func TestPrestateTracerLegacyKeepsSenderCodeChangedByDefaultCode(t *testing.T) {
 	}
 	trace := func(t *testing.T, ts *state.TransactionState, tx *types.FrameTransaction, sender accounts.Address, wantPre, wantPost []byte) {
 		t.Helper()
-		var pre prestateTrace
-		require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), false), &pre))
+		pre := tracePrestateWith(t, "prestateTracerLegacy", ts, tx, sender)
 		code, err := ts.GetCode(sender)
 		require.NoError(t, err)
 		require.Equal(t, wantPost, code)
@@ -543,8 +553,7 @@ func TestPrestateTracerLegacySenderSignsItsOwnAuthorization(t *testing.T) {
 			}, Authorizations: tt.auths(t)}
 			tx.SetSender(sender)
 
-			var pre prestateTrace
-			require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), false), &pre))
+			pre := tracePrestateWith(t, "prestateTracerLegacy", ts, tx, sender)
 			code, err := ts.GetCode(sender)
 			require.NoError(t, err)
 			require.Equal(t, types.AddressToDelegation(accounts.InternAddress(delegate)), code)

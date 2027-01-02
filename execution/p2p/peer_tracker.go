@@ -25,11 +25,10 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/event"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
-func NewPeerTracker(logger log.Logger, peerEventRegistrar peerEventRegistrar, opts ...PeerTrackerOption) *PeerTracker {
+func NewPeerTracker(logger log.Logger, listener *MessageListener, opts ...PeerTrackerOption) *PeerTracker {
 	previous, err := simplelru.NewLRU[PeerId, *peerSyncProgress](1024, nil)
 	if err != nil {
 		panic(err)
@@ -44,7 +43,7 @@ func NewPeerTracker(logger log.Logger, peerEventRegistrar peerEventRegistrar, op
 		withdrawnIdle:           idle,
 		previousProgress:        previous,
 		logger:                  logger,
-		peerEventRegistrar:      peerEventRegistrar,
+		listener:                listener,
 		peerSyncProgresses:      map[PeerId]*peerSyncProgress{},
 		peerKnownBlockAnnounces: map[PeerId]simplelru.LRUCache[common.Hash, struct{}]{},
 		peerShuffle:             RandPeerShuffle,
@@ -59,7 +58,7 @@ func NewPeerTracker(logger log.Logger, peerEventRegistrar peerEventRegistrar, op
 
 type PeerTracker struct {
 	logger                  log.Logger
-	peerEventRegistrar      peerEventRegistrar
+	listener                *MessageListener
 	mu                      sync.Mutex
 	peerSyncProgresses      map[PeerId]*peerSyncProgress
 	withdrawnIdle           *simplelru.LRU[PeerId, struct{}]
@@ -71,15 +70,13 @@ type PeerTracker struct {
 func (pt *PeerTracker) Run(ctx context.Context) error {
 	pt.logger.Info(peerTrackerLogPrefix("running peer tracker component"))
 
-	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(
-		newPeerEventObserver(pt), replayConnected(ctx, pt.resetPeers, true),
-	)
+	peerEventUnreg := pt.listener.RegisterPeerTracker(ctx, pt)
 	defer peerEventUnreg()
 
-	hashAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
+	hashAnnouncesUnreg := pt.listener.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
 	defer hashAnnouncesUnreg()
 
-	blockAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockObserver(newBlockAnnouncesObserver(pt))
+	blockAnnouncesUnreg := pt.listener.RegisterNewBlockObserver(newBlockAnnouncesObserver(pt))
 	defer blockAnnouncesUnreg()
 
 	<-ctx.Done()
@@ -167,11 +164,9 @@ func (pt *PeerTracker) BlockHashPresent(peerId *PeerId, blockHash common.Hash) {
 	announcesLru.Add(blockHash, struct{}{})
 }
 
-// Only withdraw peers absent from every other sentry. Late responses can
+// With pt.mu held, withdraw peers absent from every other sentry. Late responses can
 // update their saved ranges without making them eligible for new requests.
 func (pt *PeerTracker) resetPeers(remaining map[PeerId]int) {
-	pt.mu.Lock()
-	defer pt.mu.Unlock()
 	for id, progress := range pt.peerSyncProgresses {
 		if remaining[id] == 0 {
 			pt.saveWithdrawn(id, progress)
@@ -199,11 +194,8 @@ func (pt *PeerTracker) progress(id PeerId) *peerSyncProgress {
 	return p
 }
 
-func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
+func (pt *PeerTracker) peerDisconnected(peerId *PeerId) {
 	pt.logger.Trace(peerTrackerLogPrefix("peer disconnected"), "peerId", peerId.String())
-
-	pt.mu.Lock()
-	defer pt.mu.Unlock()
 
 	delete(pt.peerSyncProgresses, *peerId)
 	delete(pt.peerKnownBlockAnnounces, *peerId)
@@ -257,18 +249,6 @@ func (pt *PeerTracker) updatePeerSyncProgress(peerId *PeerId, update func(psp *p
 	}
 	update(p)
 	pt.saveWithdrawn(*peerId, p)
-}
-
-func newPeerEventObserver(pt *PeerTracker) event.Observer[*sentryproto.PeerEvent] {
-	return func(message *sentryproto.PeerEvent) {
-		peerId := PeerIdFromH512(message.PeerId)
-		switch message.EventId {
-		case sentryproto.PeerEvent_Connect:
-			pt.PeerConnected(peerId)
-		case sentryproto.PeerEvent_Disconnect:
-			pt.PeerDisconnected(peerId)
-		}
-	}
 }
 
 func newBlockHashAnnouncesObserver(pt *PeerTracker) event.Observer[*DecodedInboundMessage[*eth.NewBlockHashesPacket]] {

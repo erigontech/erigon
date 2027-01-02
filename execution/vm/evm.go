@@ -66,7 +66,8 @@ func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, e
 }
 
 func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
-	if !evm.chainRules.IsBogota {
+	tracer := evm.config.Tracer
+	if !evm.chainRules.IsBogota && (!evm.chainRules.IsPrague || tracer == nil || tracer.OnDelegateRead == nil) {
 		return evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
 	}
 	if evm.IsProtocolVerifier(addr) {
@@ -76,7 +77,7 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if err != nil {
 		return accounts.Code{}, err
 	}
-	target, delegated := types.ParseDelegationForExecution(code.Bytes, true)
+	target, delegated := types.ParseDelegationForExecution(code.Bytes, evm.chainRules.IsBogota)
 	if !delegated {
 		return code, nil
 	}
@@ -89,7 +90,11 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 		evm.intraBlockState.MarkAddressAccess(target, false)
 		return accounts.EmptyCode, nil
 	}
-	return evm.intraBlockState.ResolveCode(target, false)
+	code, err = evm.intraBlockState.ResolveCode(target, false)
+	if err == nil && tracer != nil && tracer.OnDelegateRead != nil {
+		tracer.OnDelegateRead(target)
+	}
+	return code, err
 }
 
 // runPrecompile puts the output of a precompile that can append it into the buffer a RETURN of the

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -237,10 +238,13 @@ func (s *Antiquary) Loop() error {
 
 	s.logger.Info("[Antiquary] Restarting Caplin")
 
+	var states sync.WaitGroup
 	if s.states {
-		go s.loopStates(s.ctx)
+		states.Go(func() { s.loopStates(s.ctx) })
 	}
-	return s.retirementLoop()
+	err = s.retirementLoop()
+	states.Wait()
+	return err
 }
 
 func (s *Antiquary) retirementLoop() error {
