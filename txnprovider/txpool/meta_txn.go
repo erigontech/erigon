@@ -56,6 +56,7 @@ type metaTxn struct {
 	minTip                    uint64
 	minExpiry                 uint64 // nearest frame deadline up to this txn in its sender's nonce chain; MaxUint64 if none
 	followsRemote             bool   // a lower-nonce txn of the same sender is remote
+	precedesLocal             bool
 	bestIndex                 int
 	worstIndex                int
 	timestamp                 uint64 // when it was added to pool
@@ -175,6 +176,12 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int, expiryHorizo
 	}
 	if than.minFeeCap.Cmp(&pendingBaseFee) >= 0 {
 		thanSubPool |= EnoughFeeCapBlock
+	}
+	if mt.precedesLocal {
+		subPool |= IsLocal
+	}
+	if than.precedesLocal {
+		thanSubPool |= IsLocal
 	}
 	if subPool != thanSubPool {
 		return subPool < thanSubPool

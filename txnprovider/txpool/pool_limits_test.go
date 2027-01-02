@@ -177,6 +177,64 @@ func TestBaseFeeOverflowOnNonceChain(t *testing.T) {
 	}
 }
 
+func TestOverflowKeepsTxnsBeforeLocal(t *testing.T) {
+	type submission struct {
+		sender byte
+		nonce  uint64
+		feeCap uint64
+		local  bool
+	}
+	remoteHead, localNext := submission{1, 0, 10, false}, submission{1, 1, 10, true}
+	paying, alsoPaying := submission{2, 0, 90, false}, submission{3, 0, 90, false}
+	for _, tc := range []struct {
+		name  string
+		limit int
+		txns  []submission
+		kept  []int
+	}{
+		{name: "remote head of a local transaction", limit: 2, txns: []submission{remoteHead, localNext, paying}, kept: []int{0, 1}},
+		{name: "remote transaction between local ones", limit: 3, txns: []submission{{1, 0, 10, true}, {1, 1, 10, false}, {1, 2, 10, true}, paying}, kept: []int{0, 1, 2}},
+		{name: "no room for the local transaction", limit: 1, txns: []submission{remoteHead, localNext}, kept: []int{0}},
+		{name: "remote transaction after the local one", limit: 3, txns: []submission{remoteHead, localNext, {1, 2, 10, false}, paying}, kept: []int{0, 1, 3}},
+		{name: "local transaction replaced by a remote one", limit: 2, txns: []submission{remoteHead, localNext, {1, 1, 11, false}, paying, alsoPaying}, kept: []int{3, 4}},
+	} {
+		for _, pool := range []struct {
+			name    string
+			baseFee uint64
+			want    SubPoolType
+		}{
+			{name: "pending", baseFee: 5, want: PendingSubPool},
+			{name: "base fee", baseFee: 100, want: BaseFeeSubPool},
+		} {
+			t.Run(tc.name+"/"+pool.name, func(t *testing.T) {
+				ctx, p, _, _ := newTestPool(t)
+				p.pending.limit, p.baseFee.limit = tc.limit, tc.limit
+				for i, txn := range tc.txns {
+					sender := common.Address{txn.sender}
+					slot := newTestTxnSlot(txn.nonce, 0, 1, txn.feeCap, 21_000)
+					slot.IDHash[0] = byte(i + 1)
+					announceBaseFee(t, p, uint64(i+1), pool.baseFee, common.Address{1}, common.Address{2}, common.Address{3})
+					if !txn.local {
+						submitRemoteTxns(t, p, sender, slot)
+						continue
+					}
+					var local TxnSlots
+					local.Append(slot, sender[:], true)
+					_, err := p.AddLocalTxns(ctx, local)
+					require.NoError(t, err)
+				}
+
+				var kept []int
+				for _, mt := range p.byHash {
+					require.Equal(t, pool.want, mt.currentSubPool)
+					kept = append(kept, int(mt.TxnSlot.IDHash[0])-1)
+				}
+				require.ElementsMatch(t, tc.kept, kept)
+			})
+		}
+	}
+}
+
 func TestTotalCapacityEvictsLowestFeeCapBelowBaseFee(t *testing.T) {
 	ctx, pool, _ := framePoolEnv(t)
 	pool.ethBackend.(*frameValidationBackend).balance = common.Ether
