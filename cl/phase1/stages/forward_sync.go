@@ -117,6 +117,10 @@ func processDownloadedBlockBatches(
 			}
 			if ok {
 				if err = processDownloadedGloasEnvelope(ctx, logger, cfg.forkChoice, cfg.blockCollector, block.Block, blockRoot, env, shouldInsert, shouldValidateForwardSyncPayload(cfg, shouldInsert), false); err != nil {
+					if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+						// Keep the cursor at the start of the batch for retry.
+						return initialProgress, imported, nil
+					}
 					if errors.Is(err, eth2.ErrInvalidEnvelopeSignature) {
 						err = &network2.InvalidEnvelopeError{Root: blockRoot, Err: err}
 					}
@@ -152,12 +156,18 @@ type gloasBlockCollector interface {
 	AddGloasBlock(*cltypes.BeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) error
 }
 
-func processDownloadedGloasEnvelope(ctx context.Context, logger log.Logger, store forkchoice.ForkChoiceStorage, collector gloasBlockCollector, block *cltypes.BeaconBlock, blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, shouldInsert, validate, checkBlobData bool) error {
-	err := store.OnExecutionPayload(ctx, envelope, checkBlobData, validate)
+func processDownloadedGloasEnvelope(ctx context.Context, logger log.Logger, store forkchoice.ForkChoiceStorage, collector gloasBlockCollector, block *cltypes.BeaconBlock, blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, shouldInsert, validate, atTip bool) error {
+	// Only the tip needs a local custody check during forward sync.
+	err := store.OnExecutionPayload(ctx, envelope, atTip, validate)
+	// At the tip, fork choice has parked the envelope for retry. A batch
+	// still needs the payload before it can process the next block.
+	if atTip && errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+		return nil
+	}
 	persisted := errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeIndicesPending) ||
 		(errors.Is(err, forkchoice.ErrIgnore) && persistedEnvelopeMatches(store, blockRoot, envelope))
 	if err != nil && !persisted {
-		if !errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
+		if !errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) && !errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
 			logger.Warn("[Caplin] forward sync: failed to process GLOAS envelope", "slot", block.Slot, "err", err)
 		}
 		return err

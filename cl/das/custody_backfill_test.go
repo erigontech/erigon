@@ -68,7 +68,8 @@ func (f forkChoiceBlocks) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock
 	return block, ok
 }
 
-func (forkChoiceBlocks) Slot() uint64 { return 0 }
+func (forkChoiceBlocks) Slot() uint64                                     { return 0 }
+func (forkChoiceBlocks) IsFinalizedPayloadEmpty(common.Hash, uint64) bool { return false }
 
 // backfillFixture is an archive node at currentSlot whose canonical chain holds the given blocks.
 // complete holds the slots whose columns are already stored. held holds the blocks fork choice
@@ -192,6 +193,7 @@ func TestBackfillCustodyColumnsQueuesBlocksMissingColumns(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, f.roots[14], common.Hash(root), "the entry carries the canonical root")
 	require.Equal(t, 1, entry.block.GetBlobKzgCommitments().Len())
+	require.Same(t, f.d.blockReader.(bodyReader).blocks[14].GetBlobKzgCommitments(), entry.block.GetBlobKzgCommitments())
 	require.False(t, entry.nextAttempt.After(time.Now()), "a backfilled root is due at once")
 }
 
@@ -379,6 +381,34 @@ func TestBackfillCustodyColumnsQueuesSideBranchGloasBlocksOnlyWithAnEnvelope(t *
 	require.Equal(t, clparams.GloasVersion, entry.block.Version())
 }
 
+func TestColumnSyncSideBranchReplacementAtCap(t *testing.T) {
+	f := newBackfillFixture(t, 100, map[uint64]*cltypes.SignedBeaconBlock{12: blockWithBlobs(t, 12, true)}, nil)
+	side := blockWithBlobs(t, 12, true)
+	side.Block.ProposerIndex = 1
+	root := f.storeSideBranchBlock(t, side)
+	f.d.backfillCustodyColumns(t.Context(), 12, 12)
+	q := &f.d.blocksToCheckSync
+	old := q.entries[root].block
+	now := time.Now()
+	for i := uint64(1); i < f.d.beaconConfig.SlotsPerEpoch; i++ {
+		f.d.columnSyncRoundFailed(t.Context(), root, old, now)
+	}
+	q.startIfCurrent(root, old)
+	q.add(root, side, now)
+	require.False(t, isDue(q, root, now.Add(time.Hour)), "the old round still owns the download")
+	require.Zero(t, q.entries[root].attempts)
+	require.Equal(t, now, q.entries[root].nextAttempt)
+	f.d.columnSyncRoundFailed(t.Context(), root, old, now)
+	require.True(t, isDue(q, root, now), "the old failure must release the live request without backoff")
+	live := q.entries[root].block
+	for i := uint64(1); i < f.d.beaconConfig.SlotsPerEpoch; i++ {
+		f.d.columnSyncRoundFailed(t.Context(), root, live, now)
+	}
+	require.True(t, queued(q, root))
+	f.d.columnSyncRoundFailed(t.Context(), root, live, now)
+	require.False(t, queued(q, root))
+}
+
 // A side-branch root is queued like a canonical one: compact, and given up at the maximum backoff.
 func TestBackfillCustodyColumnsQueuesSideBranchBlocksAsBackfillRoots(t *testing.T) {
 	f := newBackfillFixture(t, 100, map[uint64]*cltypes.SignedBeaconBlock{
@@ -399,6 +429,7 @@ func TestBackfillCustodyColumnsQueuesSideBranchBlocksAsBackfillRoots(t *testing.
 	require.Equal(t, sideRoot, queuedBlock.root)
 	require.Equal(t, uint64(12), queuedBlock.GetSlot())
 	require.Equal(t, 1, queuedBlock.GetBlobKzgCommitments().Len())
+	require.NotSame(t, side.GetBlobKzgCommitments(), queuedBlock.GetBlobKzgCommitments())
 	require.True(t, f.d.blocksToCheckSync.isBackfill(sideRoot))
 	require.False(t, entry.nextAttempt.After(time.Now()), "a backfilled root is due at once")
 }
@@ -520,7 +551,8 @@ func TestBackfillCustodyColumnsSideBranchBlocksDoNotStallCanonicalBlocks(t *test
 		for _, root := range f.queuedRoots() {
 			if _, isSide := sideSlots[root]; !isSide {
 				served[root] = true
-				f.d.blocksToCheckSync.forget(root)
+				q := &f.d.blocksToCheckSync
+				require.True(t, q.forgetIfCurrent(root, q.entries[root].block))
 			}
 		}
 	}
@@ -704,15 +736,22 @@ func TestColumnSyncGivesUpBackfillRootsAtTheMaximumBackoff(t *testing.T) {
 	f.d.blocksToCheckSync.add(f.roots[12], live, time.Time{})
 	require.Equal(t, []uint64{10, 12}, f.queuedSlots())
 
+	q := &f.d.blocksToCheckSync
+	backfill := q.entries[f.roots[10]].block.(*backfillColumnBlock)
 	fail := func() {
-		f.d.columnSyncRoundFailed(t.Context(), f.roots[10], 10, time.Now())
-		f.d.columnSyncRoundFailed(t.Context(), f.roots[12], 12, time.Now())
+		f.d.columnSyncRoundFailed(t.Context(), f.roots[10], backfill, time.Now())
+		f.d.columnSyncRoundFailed(t.Context(), f.roots[12], live, time.Now())
 	}
 	for range f.d.beaconConfig.SlotsPerEpoch - 1 {
 		fail()
 	}
 	require.Equal(t, []uint64{10, 12}, f.queuedSlots(), "a backfill root is kept below the maximum backoff")
 
+	replacement := *backfill
+	q.add(f.roots[10], &replacement, time.Now())
+	fail()
+	require.Equal(t, []uint64{10, 12}, f.queuedSlots(), "the last scan used the old custody set")
+	backfill = &replacement
 	fail()
 	require.Equal(t, []uint64{12}, f.queuedSlots())
 }

@@ -624,6 +624,10 @@ func (f *ForkChoiceStorageMock) OnExecutionPayload(ctx context.Context, signedEn
 	return f.OnExecutionPayloadErr
 }
 
+func (f *ForkChoiceStorageMock) ImportConsensusEnvelope(ctx context.Context, signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {
+	return f.OnExecutionPayloadAt(ctx, signed, true, true, receivedAt)
+}
+
 func (f *ForkChoiceStorageMock) OnExecutionPayloadAt(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool, receivedAt time.Time) error {
 	if f.OnExecutionPayloadAtFn != nil {
 		return f.OnExecutionPayloadAtFn(ctx, signedEnvelope, checkBlobData, validatePayload, receivedAt)
@@ -661,7 +665,7 @@ func (f *ForkChoiceStorageMock) RecordExecutionPayloadArrival(blockRoot common.H
 	if f.ExecutionPayloadReceivedAt == nil {
 		f.ExecutionPayloadReceivedAt = make(map[common.Hash]time.Time)
 	}
-	if _, ok := f.ExecutionPayloadReceivedAt[blockRoot]; !ok {
+	if first, ok := f.ExecutionPayloadReceivedAt[blockRoot]; !ok || receivedAt.Before(first) {
 		f.ExecutionPayloadReceivedAt[blockRoot] = receivedAt
 	}
 }

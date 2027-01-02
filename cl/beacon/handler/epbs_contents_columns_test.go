@@ -87,6 +87,8 @@ type envelopeContentsFixture struct {
 	columnEvents              chan *beaconevents.EventStream
 	digestEpochs              []uint64
 	events                    []contentsEvent
+	duringInvalidationCheck   func()
+	consensusArrival          time.Time
 	duringConsensusValidation func()
 	consensusCheckBlobData    bool
 	payloadInvalidated        bool
@@ -151,7 +153,7 @@ func (d *dataAvailabilityForkchoice) ValidateExecutionPayloadEnvelopeForConsensu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	finalizedSlot := d.FinalizedCheckpointVal.Epoch * d.f.handler.beaconChainCfg.SlotsPerEpoch
+	finalizedSlot := d.FinalizedSlot()
 	if envelope.Message.Payload.SlotNumber < finalizedSlot {
 		return fmt.Errorf("envelope slot %d is before finalized slot %d", envelope.Message.Payload.SlotNumber, finalizedSlot)
 	}
@@ -161,10 +163,18 @@ func (d *dataAvailabilityForkchoice) ValidateExecutionPayloadEnvelopeForConsensu
 	return d.ForkChoiceStorageMock.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, checkBlobData)
 }
 
+func (d *dataAvailabilityForkchoice) ImportConsensusEnvelope(ctx context.Context, env *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {
+	d.f.consensusArrival = receivedAt
+	return d.ForkChoiceStorageMock.ImportConsensusEnvelope(ctx, env, receivedAt)
+}
+
 func (d *dataAvailabilityForkchoice) ExecutionPayloadInvalidated(blockRoot, executionBlockHash common.Hash) bool {
+	if d.f.duringInvalidationCheck != nil {
+		d.f.duringInvalidationCheck()
+	}
 	d.f.invalidatedBlockRoot = blockRoot
 	d.f.invalidatedExecutionHash = executionBlockHash
-	return d.f.payloadInvalidated
+	return d.f.payloadInvalidated && blockRoot == d.f.root && executionBlockHash == d.f.signedEnvelope.Message.Payload.BlockHash
 }
 
 func (d *dataAvailabilityForkchoice) ClaimExecutionPayloadEnvelopeForGossip(ctx context.Context, root common.Hash, builderIndex uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
@@ -272,6 +282,13 @@ func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envel
 	store := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), cfg, columnEmitter)
 	handler.columnStorage = &loggingColumnStorage{DataColumnStorage: store, f: f}
 	handler.peerDas = (&publishedColumnsFixture{handler: handler, columns: &hookedColumnStorage{DataColumnStorage: store}}).newPeerDas(t, clparams.CaplinConfig{})
+	f.forkchoice.IsBlobDataAvailableFn = func(root common.Hash) bool {
+		if blobCount == 0 {
+			return true
+		}
+		available, err := handler.peerDas.IsDataAvailable(slot, root)
+		return err == nil && available
+	}
 	custody, err := handler.peerDas.StateReader().GetMyCustodyColumns()
 	require.NoError(t, err)
 	require.Len(t, custody, 8, "the custody must be smaller than the column set, or storing only custody could not be told from storing all")

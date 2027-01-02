@@ -171,8 +171,6 @@ func (currentStateGossipValidationForkGraph) ReplayState(common.Hash) (*state2.C
 type concurrentPayloadValidationForkGraph struct {
 	dataAvailabilityForkGraph
 	stateReads  atomic.Int32
-	bothRead    chan struct{}
-	readOnce    sync.Once
 	hasEnvelope atomic.Bool
 	envelope    *cltypes.SignedExecutionPayloadEnvelope
 	accepted    atomic.Bool
@@ -180,9 +178,7 @@ type concurrentPayloadValidationForkGraph struct {
 }
 
 func (g *concurrentPayloadValidationForkGraph) ReplayState(common.Hash) (*state2.CachingBeaconState, error) {
-	if g.stateReads.Add(1) == 2 {
-		g.readOnce.Do(func() { close(g.bothRead) })
-	}
+	g.stateReads.Add(1)
 	return g.state.Copy()
 }
 
@@ -765,7 +761,7 @@ func TestApplyPendingEnvelopeDoesNotIndexConcurrentWinner(t *testing.T) {
 		pendingEnvelopes: pending,
 	}
 
-	appliedEnvelope, _, _ := f.applyPendingEnvelope(context.Background(), blockRoot, false)
+	appliedEnvelope, _, _, _ := f.applyPendingEnvelope(context.Background(), blockRoot, false)
 	require.Nil(t, appliedEnvelope)
 	require.False(t, pending.Contains(blockRoot))
 }
@@ -784,7 +780,7 @@ func TestApplyPendingEnvelopeDropsHardFailure(t *testing.T) {
 		pendingLocalSelfBuildEnvelopes: local,
 	}
 
-	appliedEnvelope, _, _ := f.applyPendingEnvelope(context.Background(), blockRoot, false)
+	appliedEnvelope, _, _, _ := f.applyPendingEnvelope(context.Background(), blockRoot, false)
 	require.Nil(t, appliedEnvelope)
 	require.False(t, pending.Contains(blockRoot))
 }
@@ -800,7 +796,8 @@ func TestPendingExecutionPayloadRejectsInvalidCommitmentsBeforePersistence(t *te
 	graph := &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: blockState, block: block}}
 	f := &ForkChoiceStore{beaconCfg: cfg, forkGraph: graph, pendingEnvelopes: pending}
 
-	f.applyPendingEnvelope(t.Context(), root, false)
+	_, _, _, err = f.applyPendingEnvelope(t.Context(), root, false)
+	require.NoError(t, err)
 	require.False(t, pending.Contains(root))
 	require.False(t, graph.HasEnvelope(root))
 }
@@ -818,6 +815,14 @@ func TestPendingEnvelopeErrorClassification(t *testing.T) {
 	require.False(t, f.retryPendingEnvelopeError(fmt.Errorf("%w: %w", ErrPayloadValidationInterrupted, context.Canceled), stale))
 	require.True(t, f.retryPendingEnvelopeError(ErrEIP7594ColumnDataNotAvailable, recent))
 	require.False(t, f.retryPendingEnvelopeError(ErrEIP7594ColumnDataNotAvailable, stale))
+
+	stale.Message.BeaconBlockRoot = common.Hash{1}
+	f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: stale.Message.BeaconBlockRoot})
+	require.True(t, f.retryPendingEnvelopeError(ErrPayloadValidationInterrupted, stale))
+	require.False(t, f.retryPendingEnvelopeError(ErrIgnore, stale))
+	require.False(t, f.retryPendingEnvelopeError(ErrInvalidExecutionPayloadEnvelope, stale))
+	f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 3, Root: common.Hash{2}})
+	require.False(t, f.retryPendingEnvelopeError(ErrPayloadValidationInterrupted, stale))
 	require.False(t, f.retryPendingEnvelopeError(fmt.Errorf("%w: bad signature", ErrInvalidExecutionPayloadEnvelope), nil))
 }
 
@@ -879,6 +884,7 @@ func TestOnExecutionPayloadRecordsFirstValidatedArrivalBeforeColumnAvailability(
 		pendingEnvelopes:               pending,
 		pendingLocalSelfBuildEnvelopes: local,
 	}
+	f.finalizedCheckpoint.Store(solid.Checkpoint{})
 	firstArrival := time.Unix(1_700_000_000, 250_000_000)
 
 	require.ErrorIs(t, f.OnExecutionPayloadAt(t.Context(), envelope, true, true, firstArrival), ErrEIP7594ColumnDataNotAvailable)
@@ -1074,6 +1080,7 @@ func TestRecordExecutionPayloadArrivalKeepsFirstArrival(t *testing.T) {
 	root := common.Hash{1}
 	first := time.Unix(1_700_000_000, 0)
 
+	f.RecordExecutionPayloadArrival(root, 10, first.Add(2*time.Second))
 	f.RecordExecutionPayloadArrival(root, 10, first)
 	f.RecordExecutionPayloadArrival(root, 10, first.Add(time.Second))
 
@@ -1129,6 +1136,7 @@ func TestOnExecutionPayloadDoesNotRecordInvalidEarlyEnvelope(t *testing.T) {
 		pendingEnvelopes:               pending,
 		pendingLocalSelfBuildEnvelopes: local,
 	}
+	f.finalizedCheckpoint.Store(solid.Checkpoint{})
 	early := time.Unix(1_700_000_000, 250_000_000)
 	deadline := early.Add(time.Second)
 	validSignature := envelope.Signature
@@ -3621,7 +3629,7 @@ func TestValidatePayloadWithEL_NoEngine(t *testing.T) {
 		},
 	}
 
-	_, err := f.validatePayloadWithEL(context.TODO(), envelope, block, common.Hash{})
+	_, err := f.validatePayloadWithEL(context.TODO(), envelope, block, common.Hash{}, nil)
 	require.NoError(t, err)
 }
 
@@ -3692,7 +3700,7 @@ func TestValidatePayloadWithELDoesNotRelockForkChoiceMu(t *testing.T) {
 			go func() {
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, blockRoot)
+				status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, blockRoot, nil)
 				done <- f.applyPayloadValidationResultLocked(status, validationErr, envelope)
 			}()
 
@@ -3760,7 +3768,7 @@ func TestValidatePayloadWithELReleasesForkChoiceMuDuringNewPayload(t *testing.T)
 	go func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, envelope.BeaconBlockRoot)
+		status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, envelope.BeaconBlockRoot, nil)
 		done <- f.applyPayloadValidationResultLocked(status, validationErr, envelope)
 	}()
 	<-engineStarted
@@ -3782,63 +3790,60 @@ func TestValidatePayloadWithELReleasesForkChoiceMuDuringNewPayload(t *testing.T)
 }
 
 func TestOnExecutionPayloadMergesStrongerConcurrentValidationResult(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
-		blockRoot := envelope.Message.BeaconBlockRoot
-		ctrl := gomock.NewController(t)
-		engine := execution_client.NewMockExecutionEngine(ctrl)
-		firstStarted := make(chan struct{})
-		releaseFirst := make(chan struct{})
-		secondStarted := make(chan struct{})
-		releaseSecond := make(chan struct{})
-		var calls atomic.Int32
-		engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(2).
-			DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
-				if calls.Add(1) == 1 {
-					close(firstStarted)
-					<-releaseFirst
-					return execution_client.PayloadStatusNotValidated, nil
+	for _, parked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parked=%t", parked), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+				root := envelope.Message.BeaconBlockRoot
+				engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+				started, release := make(chan struct{}), make(chan struct{})
+				engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(1).
+					DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
+						close(started)
+						<-release
+						return execution_client.PayloadStatusNotValidated, nil
+					})
+				graph := &concurrentPayloadValidationForkGraph{
+					dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: blockState, block: block},
 				}
-				close(secondStarted)
-				<-releaseSecond
-				return execution_client.PayloadStatusValidated, nil
+				f := newPayloadVoteTestStore(t, root, false, false)
+				f.beaconCfg, f.engine, f.forkGraph = cfg, engine, graph
+				f.executionPayloadGasLimit, _ = lru.New[common.Hash, uint64](16)
+				pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+				require.NoError(t, err)
+				f.pendingEnvelopes = pending
+				first, second := make(chan error, 1), make(chan error, 1)
+				go func() { first <- f.OnExecutionPayload(t.Context(), envelope, false, true) }()
+				<-started
+				var waiter <-chan struct{}
+				if parked {
+					pending.Add(root, envelope)
+					waiter = applyWaitingAtTheGate(t, f, root)
+				} else {
+					go func() { second <- f.OnExecutionPayload(t.Context(), envelope, false, true) }()
+				}
+				synctest.Wait()
+				reads := graph.stateReads.Load()
+
+				// A sync verdict can arrive while the first caller has dropped the lock for NewPayload.
+				_, recorded := f.RecordGloasPayloadResult(root, envelope.Message.Payload, execution_client.PayloadStatusValidated, nil)
+				close(release)
+				require.True(t, recorded)
+				require.NoError(t, <-first)
+				if parked {
+					awaitSignal(t, waiter, "the parked copy")
+					require.False(t, pending.Contains(root))
+				} else {
+					require.ErrorIs(t, <-second, ErrIgnore)
+				}
+				require.EqualValues(t, 1, reads, "the second copy must wait before replay")
+				status, ok := f.GetRecentExecutionPayloadStatusByRoot(root)
+				require.True(t, ok)
+				require.Equal(t, execution_client.PayloadStatus(execution_client.PayloadStatusValidated), status)
+				require.True(t, f.IsPayloadVerified(root))
 			})
-		graph := &concurrentPayloadValidationForkGraph{
-			dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: blockState, block: block},
-			bothRead:                  make(chan struct{}),
-		}
-		f := newPayloadVoteTestStore(t, blockRoot, false, false)
-		f.beaconCfg = cfg
-		f.engine = engine
-		f.forkGraph = graph
-		f.executionPayloadGasLimit, _ = lru.New[common.Hash, uint64](16)
-		firstDone := make(chan error, 1)
-		secondDone := make(chan error, 1)
-
-		go func() { firstDone <- f.OnExecutionPayload(t.Context(), envelope, false, true) }()
-		<-firstStarted
-		go func() { secondDone <- f.OnExecutionPayload(t.Context(), envelope, false, true) }()
-		<-graph.bothRead
-		// The second call must wait for admission before the fork-choice lock is taken here: earlier it can still need
-		// the lock back, and would block on it while this goroutine waits for it to start validating.
-		synctest.Wait()
-		f.envelopeAppliesMu.Lock()
-		applies := f.envelopeApplies[blockRoot]
-		f.envelopeAppliesMu.Unlock()
-		require.Equal(t, 2, applies)
-		f.mu.Lock()
-		close(releaseFirst)
-		<-secondStarted
-		f.mu.Unlock()
-		require.NoError(t, <-firstDone)
-		close(releaseSecond)
-		require.ErrorIs(t, <-secondDone, ErrIgnore)
-
-		status, ok := f.GetRecentExecutionPayloadStatusByRoot(blockRoot)
-		require.True(t, ok)
-		require.Equal(t, execution_client.PayloadStatus(execution_client.PayloadStatusValidated), status)
-		require.True(t, f.IsPayloadVerified(blockRoot))
-	})
+		})
+	}
 }
 
 func TestRefreshEnvelopeBlockDoesNotReplayState(t *testing.T) {
@@ -4038,7 +4043,7 @@ func TestValidatePayloadWithELDoesNotWaitForUnrelatedForkChoiceWriter(t *testing
 		defer f.mu.Unlock()
 		close(validationLocked)
 		<-startValidation
-		_, _ = f.validatePayloadWithEL(context.Background(), envelope, block, common.HexToHash("0x1234"))
+		_, _ = f.validatePayloadWithEL(context.Background(), envelope, block, common.HexToHash("0x1234"), nil)
 		close(done)
 	}()
 	<-validationLocked
@@ -4080,7 +4085,7 @@ func TestValidatePayloadWithELReportsAdmissionCancellation(t *testing.T) {
 	cancel()
 
 	f.mu.Lock()
-	status, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, nil, nil, nil, nil)
+	status, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, nil, nil, nil, nil, nil)
 	f.mu.Unlock()
 
 	require.EqualValues(t, execution_client.PayloadStatusNone, status)
@@ -4106,7 +4111,7 @@ func TestExecutionPayloadAdmissionCancellationTransfersPendingOwnership(t *testi
 			}
 			f.payloadValidationOnce.Do(func() {})
 			f.payloadValidationAdmission <- struct{}{}
-			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 9})
+			f.finalizedCheckpoint.Store(solid.Checkpoint{})
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 
@@ -4127,6 +4132,7 @@ func TestExecutionPayloadAdmissionCancellationTransfersPendingOwnership(t *testi
 			require.True(t, ok)
 			require.Same(t, envelope, queued)
 
+			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 9})
 			f.RetryPendingExecutionPayloadEnvelopes(ctx, 1)
 			require.False(t, origin.Contains(envelope.Message.BeaconBlockRoot))
 		})
@@ -4246,7 +4252,7 @@ func TestExecutionPayloadInterruptedInsideTheELCallStaysPending(t *testing.T) {
 	require.NoError(t, err)
 	f.eth2Roots, err = lru.New[common.Hash, common.Hash](queueCacheSize)
 	require.NoError(t, err)
-	f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 9})
+	f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 9, Root: envelope.Message.BeaconBlockRoot})
 	root := envelope.Message.BeaconBlockRoot
 
 	err = f.OnExecutionPayload(ctx, envelope, false, true)
@@ -5856,6 +5862,7 @@ func TestExecutionPayloadAdmissionCancellationReconcilesConcurrentOwner(t *testi
 					pendingLocalSelfBuildEnvelopes: pendingLocal,
 					payloadValidationAdmission:     make(chan struct{}, 1),
 				}
+				f.finalizedCheckpoint.Store(solid.Checkpoint{})
 				f.payloadValidationOnce.Do(func() {})
 				f.payloadValidationAdmission <- struct{}{}
 				ctx, cancel := context.WithCancel(context.Background())
@@ -5915,6 +5922,15 @@ func TestValidateExecutionPayloadEnvelopeForConsensusTakesBlobDataInHand(t *test
 	store.finalizedCheckpoint.Store(solid.Checkpoint{})
 
 	require.ErrorIs(t, store.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, true), ErrEIP7594ColumnDataNotAvailable)
+
+	readErr := errors.New("custody read failed")
+	peer := das_mock.NewMockPeerDas(gomock.NewController(t))
+	peer.EXPECT().IsDataAvailable(block.Block.Slot, envelope.Message.BeaconBlockRoot).Return(false, readErr)
+	store.peerDas = peer
+	err := store.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, true)
+	require.ErrorIs(t, err, readErr)
+	require.ErrorIs(t, err, ErrEIP7594ColumnDataNotAvailable)
+
 	require.NoError(t, store.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false))
 }
 
@@ -5982,6 +5998,7 @@ func TestValidateExecutionPayloadEnvelopeForConsensusRequiresELValidation(t *tes
 			}
 			store.finalizedCheckpoint.Store(solid.Checkpoint{})
 			err := store.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, true)
+			require.Equal(t, tc.status == execution_client.PayloadStatusNotValidated, errors.Is(err, ErrExecutionPayloadValidationPending))
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -6066,8 +6083,16 @@ func TestValidateExecutionPayloadEnvelopeForConsensusAdmissionCancellation(t *te
 	store.payloadValidationOnce.Do(func() { store.payloadValidationAdmission = make(chan struct{}, 1) })
 	store.payloadValidationAdmission <- struct{}{}
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The root is idle. Only the occupied NewPayload admission waits on Done.
+	waiter := &gateWaitSignal{Context: ctx, waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- store.ValidateExecutionPayloadEnvelopeForConsensus(waiter, envelope, true) }()
+	awaitSignal(t, waiter.waiting, "waiting for NewPayload admission")
 	cancel()
-	require.ErrorIs(t, store.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, true), context.Canceled)
+	err := <-done
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, ErrPayloadValidationInterrupted)
 	require.True(t, store.mu.TryLock())
 	store.mu.Unlock()
 	require.Len(t, store.payloadValidationAdmission, 1)
@@ -6400,4 +6425,47 @@ func TestHeadV2ReorgBackAfterPayloadArrival(t *testing.T) {
 		roots = append(roots, (<-events).Data.(*beaconevents.HeadV2Data).Data.Block)
 	}
 	require.Equal(t, []common.Hash{oldRoot, root, oldRoot}, roots, "head_v2 must announce a return to the old head after payload integration announced another head")
+}
+
+func TestCheckpointEnvelopeSurvivesStateReplayFailure(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, stateErr := range []error{nil, errors.New("state read failed")} {
+			t.Run(fmt.Sprintf("local=%t/err=%v", local, stateErr), func(t *testing.T) {
+				cfg, _, block, env := validBlobEnvelopeFixture(t)
+				root := env.Message.BeaconBlockRoot
+				f, pending := newRetryPendingStore(t, das_mock.NewMockPeerDas(gomock.NewController(t)))
+				f.beaconCfg = cfg
+				var calls atomic.Int32
+				f.forkGraph = dataAvailabilityForkGraph{block: block, stateErr: &stateErr, replayCalls: &calls}
+				if local {
+					pending = f.pendingLocalSelfBuildEnvelopes
+				}
+				pending.Add(root, env)
+				epoch := block.Block.Slot/cfg.SlotsPerEpoch + 1
+				f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: epoch, Root: root})
+				_, _, applied, err := f.applyPendingEnvelope(t.Context(), root, true)
+				require.NoError(t, err)
+				require.False(t, applied)
+				require.Positive(t, calls.Load())
+				require.True(t, pending.Contains(root))
+				f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: epoch + 1, Root: common.Hash{1}})
+				_, _, applied, err = f.applyPendingEnvelope(t.Context(), root, true)
+				require.NoError(t, err)
+				require.False(t, applied)
+				require.False(t, pending.Contains(root))
+			})
+		}
+	}
+}
+
+func TestEnvelopeColumnReadError(t *testing.T) {
+	cfg, _, block, env := validBlobEnvelopeFixture(t)
+	root := env.Message.BeaconBlockRoot
+	das := das_mock.NewMockPeerDas(gomock.NewController(t))
+	readErr := errors.New("column read failed")
+	das.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(false, readErr)
+	f := &ForkChoiceStore{beaconCfg: cfg, peerDas: das}
+	err := f.checkDataAvailability(block, root)
+	require.ErrorIs(t, err, readErr)
+	require.ErrorIs(t, err, ErrExecutionPayloadColumnRead)
 }

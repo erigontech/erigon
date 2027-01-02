@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/stretchr/testify/require"
@@ -96,6 +97,7 @@ func TestAuthenticatedEnvelopeImportCancelsPayloadPreparation(t *testing.T) {
 		},
 		pendingEnvelopes: pending,
 	}
+	f.finalizedCheckpoint.Store(solid.Checkpoint{})
 	ctx, finish, ok := f.TryBeginPayloadPreparation(t.Context(), block.Block.Slot, block.Block.Slot+1)
 	require.True(t, ok)
 	defer finish()
@@ -352,6 +354,7 @@ func TestPersistenceFailureParksSelectedHeadWithoutHoldingPreparation(t *testing
 				pendingEnvelopes:               pending,
 				pendingLocalSelfBuildEnvelopes: pendingLocal,
 			}
+			f.finalizedCheckpoint.Store(solid.Checkpoint{})
 			parked := pending
 
 			if local {

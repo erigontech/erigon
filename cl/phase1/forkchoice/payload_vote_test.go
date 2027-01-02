@@ -1155,6 +1155,7 @@ func newPayloadVoteTestStore(t testing.TB, root common.Hash, hasEnvelope, verifi
 		payloadStatusByRoot:      payloadStatusByRoot,
 		optimisticStore:          optimistic.NewOptimisticStore(),
 	}
+	f.finalizedCheckpoint.Store(solid.Checkpoint{})
 	f.proposerBoostRoot.Store(common.Hash{})
 
 	majority := int(f.beaconCfg.PtcSize/2) + 1

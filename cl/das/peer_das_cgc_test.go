@@ -226,7 +226,8 @@ type cgcTestForkChoice struct{ slot uint64 }
 
 func (cgcTestForkChoice) GetBlock(common.Hash) (*cltypes.SignedBeaconBlock, bool) { return nil, false }
 
-func (f cgcTestForkChoice) Slot() uint64 { return f.slot }
+func (f cgcTestForkChoice) Slot() uint64                                   { return f.slot }
+func (cgcTestForkChoice) IsFinalizedPayloadEmpty(common.Hash, uint64) bool { return false }
 
 type updateProbeDB struct {
 	kv.RwDB

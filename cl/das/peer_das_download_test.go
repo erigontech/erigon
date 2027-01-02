@@ -1721,6 +1721,9 @@ func TestRunDownloadPublishesColumnsFetchedByRoot(t *testing.T) {
 				store := newPublishTestStore(&cfg)
 				r := newByRootRound(t, &cfg, test.slot, store, []fetchedBlock{block}, block.columns[0], block.columns[1])
 
+				if block.gloas != nil {
+					r.d.blocksToCheckSync.add(block.root, &columnSyncBlock{version: clparams.GloasVersion, slot: block.slot, root: block.root}, time.Time{})
+				}
 				published := r.run(t)
 
 				require.Equal(t, map[common.Hash][]uint64{block.root: {0, 1}}, r.byRoot(t, published))
@@ -1880,13 +1883,75 @@ func TestRunDownloadDoesNotPublishOnAnArchiveNode(t *testing.T) {
 	})
 }
 
+func TestRunDownloadPublishesLiveRootWithBackfill(t *testing.T) {
+	for _, order := range []string{"backfill first", "live first", "before envelope"} {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := publishTestConfig()
+			block := fuluFetchedBlock(t, &cfg, 40)
+			r := newByRootRound(t, &cfg, 40, newPublishTestStore(&cfg), []fetchedBlock{block}, block.columns[0], block.columns[1])
+			live := &columnSyncBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}
+			q := &r.d.blocksToCheckSync
+			switch order {
+			case "live first":
+				q.add(block.root, live, time.Time{})
+			case "before envelope":
+				q.addUntil(block.root, live, time.Time{}, time.Now().Add(time.Second))
+			}
+			q.add(block.root, &backfillColumnBlock{*live}, time.Time{})
+			if order == "backfill first" {
+				q.add(block.root, live, time.Time{})
+			}
+			published := r.run(t)
+			require.Equal(t, map[common.Hash][]uint64{block.root: {0, 1}}, r.byRoot(t, published))
+		})
+	}
+}
+
+func TestRunDownloadLiveRequestJoinsFuluBackfill(t *testing.T) {
+	for _, match := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := publishTestConfig()
+			signed, root, _, columns := recoverableFuluDataAtSlot(t, &cfg, 40)
+			block := fetchedBlock{slot: 40, root: root, columns: columns}
+			r := newByRootRound(t, &cfg, 40, newPublishTestStore(&cfg), []fetchedBlock{block}, columns[:2]...)
+			backfill := &backfillColumnBlock{newColumnSyncBlock(signed, root)}
+			q := &r.d.blocksToCheckSync
+			q.add(root, backfill, time.Time{})
+			roots, blocks := q.due(time.Now(), 0)
+			q.startIfCurrent(roots[0], blocks[0])
+			req, err := initializeDownloadRequest(blocks, &cfg, r.store, map[cltypes.CustodyIndex]bool{0: true, 1: true})
+			require.NoError(t, err)
+			r.req = req
+
+			live := backfill.columnSyncBlock
+			if !match {
+				live.signature[0] ^= 1
+			}
+			r.sentinel.columnRequested = make(chan struct{})
+			r.sentinel.releaseColumn = make(chan struct{})
+			go func() {
+				<-r.sentinel.columnRequested
+				q.add(root, &live, time.Time{})
+				close(r.sentinel.releaseColumn)
+			}()
+			published := r.run(t)
+			r.requireStored(t, block, 0, 1)
+			if match {
+				require.Equal(t, map[common.Hash][]uint64{root: {0, 1}}, r.byRoot(t, published))
+			} else {
+				require.Empty(t, published)
+			}
+		})
+	}
+}
+
 func TestRunDownloadDoesNotPublishABackfilledRoot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := publishTestConfig()
 		block := fuluFetchedBlock(t, &cfg, 40)
 		store := newPublishTestStore(&cfg)
 		r := newByRootRound(t, &cfg, 40, store, []fetchedBlock{block}, block.columns[0], block.columns[1])
-		r.d.blocksToCheckSync.add(block.root, &backfillColumnBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}, time.Time{})
+		r.d.blocksToCheckSync.add(block.root, &backfillColumnBlock{columnSyncBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}}, time.Time{})
 
 		published := r.run(t)
 
@@ -1936,7 +2001,7 @@ func TestRunDownloadSchedulesRecoveryOfAPublishedRoot(t *testing.T) {
 				block := fuluFetchedBlock(t, &cfg, test.slot)
 				r := halfStoredRecoveryRound(t, &cfg, currentSlot, block, test.supernode)
 				if test.backfill {
-					r.d.blocksToCheckSync.add(block.root, &backfillColumnBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}, time.Time{})
+					r.d.blocksToCheckSync.add(block.root, &backfillColumnBlock{columnSyncBlock{version: clparams.FuluVersion, slot: block.slot, root: block.root}}, time.Time{})
 				}
 
 				r.run(t)

@@ -985,11 +985,13 @@ func TestPersistedEnvelopeMatchesExactIdentity(t *testing.T) {
 type envelopeReadTestStore struct {
 	forkchoice.ForkChoiceStorage
 	onErr     error
+	calls     int
 	persisted *cltypes.SignedExecutionPayloadEnvelope
 	readErr   error
 }
 
 func (s *envelopeReadTestStore) OnExecutionPayload(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
+	s.calls++
 	return s.onErr
 }
 
@@ -1043,6 +1045,20 @@ func TestProcessDownloadedGloasEnvelopeCollectorReconciliation(t *testing.T) {
 	envelope.Message.BeaconBlockRoot = root
 	block := &cltypes.BeaconBlock{Slot: 64}
 
+	t.Run("busy admission gives the batch back to sync", func(t *testing.T) {
+		store := &envelopeReadTestStore{onErr: fmt.Errorf("apply: %w", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)}
+		collector := &gloasCollectorTest{}
+		err := processDownloadedGloasEnvelope(t.Context(), log.Root(), store, collector, block, root, envelope, false, true, false)
+		require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
+		require.Equal(t, 1, store.calls)
+		require.Zero(t, collector.calls)
+	})
+	t.Run("busy tip is already queued for retry", func(t *testing.T) {
+		store := &envelopeReadTestStore{onErr: fmt.Errorf("apply: %w", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)}
+		collector := &gloasCollectorTest{}
+		require.NoError(t, processDownloadedGloasEnvelope(t.Context(), log.Root(), store, collector, block, root, envelope, false, true, true))
+		require.Zero(t, collector.calls)
+	})
 	t.Run("exact persisted duplicate", func(t *testing.T) {
 		store := &envelopeReadTestStore{onErr: forkchoice.ErrIgnore, persisted: envelope}
 		collector := &gloasCollectorTest{}

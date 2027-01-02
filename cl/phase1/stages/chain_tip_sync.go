@@ -635,8 +635,8 @@ func recoverForkParentEnvelope(partCtx, ctx context.Context, cfg *Cfg, fork *clt
 		}
 	}
 	if forkParentEnvelopeMissing(cfg, fork) {
-		// A local import can fail without leaving a queued copy. In particular,
-		// a retry drops envelopes older than the finalized epoch start.
+		// A failed import may leave no queued copy. A waiting checkpoint can
+		// keep its envelope even before the finalized epoch start.
 		if received {
 			return errForkParentEnvelopePending
 		}
@@ -900,7 +900,7 @@ func processChainTipBatch(importCtx, fetchCtx context.Context, cfg *Cfg, args Ar
 					banEnvelopePeerForBadSignature(context.WithoutCancel(importCtx), ban, servedBy, parentRoot, envErr)
 				}
 				parentBlock := parentBlockByRoot(parentRoot)
-				if parentBlock != nil {
+				if parentBlock != nil && cfg.forkChoice.HasEnvelope(parentRoot) {
 					imported.add(parentBlock.Block.Slot)
 				}
 				if wasStored && parentEnvelopeRequired(block, parentBlock) {
