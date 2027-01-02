@@ -329,6 +329,7 @@ func TestRunAheadGoesOnWhileCalldataAddressesLoad(t *testing.T) {
 		data = append(data, common.LeftPadBytes(contract.addr[:], 32)...)
 	}
 	header, body := runAheadPayload(t, 10_000_000, data...)
+	header.Coinbase = mempoolWarmupTo
 	queue := make(chan runAheadKey, runAheadQueue)
 	loaderErr := make(chan error, 1)
 	go func() {
