@@ -281,12 +281,6 @@ func TestGetBlockByNumberWithLatestTag_WithHeadHashInDb(t *testing.T) {
 	defer tx.Rollback()
 
 	latestBlockHash := common.HexToHash("0x6804117de2f3e6ee32953e78ced1db7b20214e0d8c745a03b8fecf7cc8ee76ef")
-	latestBlock, err := m.BlockReader.BlockByHash(ctx, tx, latestBlockHash)
-	if err != nil {
-		tx.Rollback()
-		t.Errorf("couldn't retrieve latest block")
-	}
-	require.NoError(t, rawdb.WriteHeaderNumber(tx, latestBlockHash, latestBlock.NumberU64()))
 	rawdb.WriteForkchoiceHead(tx, latestBlockHash)
 	if safedHeadBlock := rawdb.ReadForkchoiceHead(tx); safedHeadBlock == (common.Hash{}) {
 		tx.Rollback()
@@ -337,25 +331,22 @@ func TestGetBlockByNumberWithPendingTag(t *testing.T) {
 // and the methods that report an unknown block as an error keep code -39001.
 func TestGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
 	forkchoices := []struct {
-		name   string
-		hash   common.Hash
-		stored bool
+		name string
+		hash func(orphaned *types.Block) common.Hash
 	}{
-		{"no block named", common.Hash{}, false},
-		{"block not stored", common.HexToHash("0xdead"), false},
-		{"block not canonical", common.HexToHash("0xbeef"), true},
+		{"no block named", func(*types.Block) common.Hash { return common.Hash{} }},
+		{"block not stored", func(*types.Block) common.Hash { return common.HexToHash("0xdead") }},
+		{"block not canonical", (*types.Block).Hash},
 	}
 	for _, fc := range forkchoices {
-		m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+		m, _, orphanedChain := rpcdaemontest.CreateTestExecModule(t)
+		hash := fc.hash(orphanedChain[0].Blocks[0])
 		ctx := context.Background()
 		tx, err := m.DB.BeginRw(ctx)
 		require.NoError(t, err)
 		t.Cleanup(tx.Rollback)
-		if fc.stored {
-			require.NoError(t, rawdb.WriteHeaderNumber(tx, fc.hash, 1))
-		}
-		rawdb.WriteForkchoiceSafe(tx, fc.hash)
-		rawdb.WriteForkchoiceFinalized(tx, fc.hash)
+		rawdb.WriteForkchoiceSafe(tx, hash)
+		rawdb.WriteForkchoiceFinalized(tx, hash)
 		require.NoError(t, tx.Commit())
 
 		base := newBaseApiForTest(m)
@@ -444,12 +435,6 @@ func TestGetBlockByNumber_WithFinalizedTag_WithFinalizedBlockInDb(t *testing.T) 
 	defer tx.Rollback()
 
 	latestBlockHash := common.HexToHash("0x6804117de2f3e6ee32953e78ced1db7b20214e0d8c745a03b8fecf7cc8ee76ef")
-	latestBlock, err := m.BlockReader.BlockByHash(ctx, tx, latestBlockHash)
-	if err != nil {
-		tx.Rollback()
-		t.Errorf("couldn't retrieve latest block")
-	}
-	require.NoError(t, rawdb.WriteHeaderNumber(tx, latestBlockHash, latestBlock.NumberU64()))
 	rawdb.WriteForkchoiceFinalized(tx, latestBlockHash)
 	if safedFinalizedBlock := rawdb.ReadForkchoiceFinalized(tx); safedFinalizedBlock == (common.Hash{}) {
 		tx.Rollback()
@@ -473,12 +458,6 @@ func TestGetBlockByNumber_WithSafeTag_WithSafeBlockInDb(t *testing.T) {
 	defer tx.Rollback()
 
 	latestBlockHash := common.HexToHash("0x6804117de2f3e6ee32953e78ced1db7b20214e0d8c745a03b8fecf7cc8ee76ef")
-	latestBlock, err := m.BlockReader.BlockByHash(ctx, tx, latestBlockHash)
-	if err != nil {
-		tx.Rollback()
-		t.Errorf("couldn't retrieve latest block")
-	}
-	require.NoError(t, rawdb.WriteHeaderNumber(tx, latestBlockHash, latestBlock.NumberU64()))
 	rawdb.WriteForkchoiceSafe(tx, latestBlockHash)
 	if safedSafeBlock := rawdb.ReadForkchoiceSafe(tx); safedSafeBlock == (common.Hash{}) {
 		tx.Rollback()

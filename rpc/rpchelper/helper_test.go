@@ -216,7 +216,6 @@ func TestForkchoiceTagsOffTheCanonicalChain(t *testing.T) {
 	}
 }
 
-// canonicalReadErrorTx fails the read of the canonical hash at one block number.
 type canonicalReadErrorTx struct {
 	kv.TemporalTx
 	number uint64
@@ -246,10 +245,13 @@ func TestForkchoiceTagsKeepReadError(t *testing.T) {
 		_, err := get(failing)
 		require.ErrorIs(t, err, readErr)
 	}
+
+	// An unset safe tag names the latest block in its error, so that read has to work too.
+	rawdb.WriteForkchoiceSafe(tx, common.Hash{})
+	_, err := GetSafeBlockNumber(failing)
+	require.ErrorIs(t, err, readErr)
 }
 
-// TestForkchoiceTagsReadCanonicalHashOnce fails if a tag that names a canonical forkchoice block asks the block reader
-// for the hash again.
 func TestForkchoiceTagsReadCanonicalHashOnce(t *testing.T) {
 	tx := newExecutedChainTx(t)
 	rawdb.WriteForkchoiceHead(tx, hashOf(3))

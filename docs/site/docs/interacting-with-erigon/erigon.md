@@ -58,7 +58,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"erigon_forks","params":[],"id":"1"}' 
 
 ## **erigon\_blockNumber**
 
-Returns the latest executed block number. Unlike `eth_blockNumber`, this method can accept a specific block number parameter and returns the latest executed block rather than the fork choice head after the merge.
+Returns the latest executed block number. Unlike `eth_blockNumber`, this method can accept a specific block number parameter and returns the latest executed block rather than the fork choice head after the merge. `eth_blockNumber` also returns the latest executed block when no canonical fork choice head is recorded.
 
 **Parameters**
 

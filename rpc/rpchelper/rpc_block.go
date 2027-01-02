@@ -82,7 +82,10 @@ func taggedForkchoiceBlock(tx kv.Tx, tag string, saved common.Hash) (uint64, com
 	if err != nil || hash != (common.Hash{}) {
 		return number, hash, err
 	}
-	latest, _ := GetLatestBlockNumber(tx)
+	latest, err := GetLatestBlockNumber(tx)
+	if err != nil {
+		return 0, common.Hash{}, err
+	}
 	return 0, common.Hash{}, &unknownBlockError{requested: tag, latestBlock: latest}
 }
 
