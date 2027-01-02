@@ -44,7 +44,9 @@ func TestNewErrorUnmapsBlockSnapshots(t *testing.T) {
 	busy, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer busy.Close()
-	dirs := datadir.New(t.TempDir())
+	realDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	dirs := datadir.New(realDir)
 	logger := log.New()
 
 	segment := filepath.Join(dirs.Snap, snaptype.SegmentFileName(version.V1_1, 0, 1000, snaptype2.Headers.Enum()))

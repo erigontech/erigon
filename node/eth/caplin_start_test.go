@@ -525,22 +525,33 @@ func requireServeEndsCleanly(t *testing.T, cancel context.CancelFunc, stopped <-
 	}
 }
 
-func TestInitErrorReleasesDatadir(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	stopped := serveWithEmbeddedCaplin(t, t.Context(), dirs, log.New(), func(c *ethconfig.Config) {
-		c.InternalCL = false
-		c.Ethstats = "invalid"
-	}, nil)
-	select {
-	case err := <-stopped:
-		require.ErrorContains(t, err, "netstats")
-	case <-time.After(time.Minute):
-		t.Fatal("node setup did not return")
+func TestStartErrorReleasesDatadir(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tweak  func(*ethconfig.Config)
+		errMsg string
+	}{
+		{"New", func(c *ethconfig.Config) { c.TxPool.PendingSubPoolLimit = -1 }, "must not be negative"},
+		{"Init", func(c *ethconfig.Config) { c.Ethstats = "invalid" }, "netstats"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			stopped := serveWithEmbeddedCaplin(t, t.Context(), dirs, log.New(), func(c *ethconfig.Config) {
+				c.InternalCL = false
+				tc.tweak(c)
+			}, nil)
+			select {
+			case err := <-stopped:
+				require.ErrorContains(t, err, tc.errMsg)
+			case <-time.After(time.Minute):
+				t.Fatal("node setup did not return")
+			}
+			unlock, err := dirs.TryFlock()
+			require.NoError(t, err)
+			unlock()
+			db, err := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).Accede(true).Open(t.Context())
+			require.NoError(t, err)
+			db.Close()
+		})
 	}
-	unlock, err := dirs.TryFlock()
-	require.NoError(t, err)
-	unlock()
-	db, err := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).Accede(true).Open(t.Context())
-	require.NoError(t, err)
-	db.Close()
 }
