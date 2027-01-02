@@ -173,8 +173,7 @@ func (t *prestateTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasU
 	}
 	for addr, account := range t.pre {
 		selfdestructed, err := t.env.TransactionState.HasSelfdestructed(addr)
-		if err != nil {
-			t.Stop(err)
+		if t.readFailed(err) {
 			return
 		}
 		account.selfdestructed = selfdestructed
@@ -192,7 +191,11 @@ func (t *prestateTracer) OnEnterV2(depth int, typ byte, _ accounts.Address, to a
 		return
 	}
 	// A frame at a keyed account loads nothing from its delegate.
-	if code, _ := t.env.TransactionState.GetCode(to); !bytes.Equal(code, types.FrameKeyedAccountCode) {
+	code, err := t.env.TransactionState.GetCode(to)
+	if t.readFailed(err) {
+		return
+	}
+	if !bytes.Equal(code, types.FrameKeyedAccountCode) {
 		t.lookupDelegate(to)
 	}
 }
@@ -227,7 +230,10 @@ func (t *prestateTracer) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, cos
 		t.lookupDelegate(addr)
 
 	case op == vm.CREATE:
-		nonce, _ := t.env.TransactionState.GetNonce(caller)
+		nonce, err := t.env.TransactionState.GetNonce(caller)
+		if t.readFailed(err) {
+			return
+		}
 		addr := accounts.InternAddress(types.CreateAddress(caller.Value(), nonce))
 		t.lookupAccount(addr)
 	case stackLen >= 4 && op == vm.CREATE2:
@@ -267,12 +273,19 @@ func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction,
 		for _, frame := range frameTx.Frames {
 			target := accounts.InternAddress(frame.ResolvedTarget(frameTx.SenderAddress))
 			t.lookupAccount(target)
-			if code, _ := env.TransactionState.GetCode(target); !bytes.Equal(code, types.FrameKeyedAccountCode) {
+			code, err := env.TransactionState.GetCode(target)
+			if t.readFailed(err) {
+				return
+			}
+			if !bytes.Equal(code, types.FrameKeyedAccountCode) {
 				t.lookupDelegate(target)
 			}
 		}
 	} else if tx.IsContractDeploy() {
-		nonce, _ := env.TransactionState.GetNonce(from)
+		nonce, err := env.TransactionState.GetNonce(from)
+		if t.readFailed(err) {
+			return
+		}
 		t.lookupAccount(accounts.InternAddress(types.CreateAddress(from.Value(), nonce)))
 	} else if tx.GetTo() != nil {
 		to := accounts.InternAddress(*tx.GetTo())
@@ -299,7 +312,7 @@ func (t *prestateTracer) OnSystemCallStartV2(env *tracing.VMContext) {
 }
 
 func (t *prestateTracer) OnTxEndV2(receipt *types.Receipt, txnGasUsage mdgas.TxnGasUsage, err error) {
-	if err != nil {
+	if err != nil || t.interrupt.Load() {
 		return
 	}
 	if t.config.DiffMode {
@@ -319,7 +332,10 @@ func (t *prestateTracer) OnTxEndV2(receipt *types.Receipt, txnGasUsage mdgas.Txn
 
 func (t *prestateTracer) processDiffState() {
 	for addr, state := range t.pre {
-		newBalance, _ := t.env.TransactionState.GetBalance(addr)
+		newBalance, err := t.env.TransactionState.GetBalance(addr)
+		if t.readFailed(err) {
+			return
+		}
 		// A deleted account belongs only in the prestate.
 		if state.selfdestructed && (!t.env.ChainConfig.IsAmsterdam(t.env.Time) || newBalance.IsZero()) {
 			continue
@@ -334,10 +350,16 @@ func (t *prestateTracer) processDiffState() {
 		var newNonce uint64
 		newCodeHash := empty.CodeHash
 		if !state.selfdestructed {
-			newNonce, _ = t.env.TransactionState.GetNonce(addr)
+			newNonce, err = t.env.TransactionState.GetNonce(addr)
+			if t.readFailed(err) {
+				return
+			}
 			// GetCode returns empty bytes for both deleted and codeless accounts;
 			// GetCodeHash distinguishes them (deleted → zero hash).
-			codeHash, _ := t.env.TransactionState.GetCodeHash(addr)
+			codeHash, err := t.env.TransactionState.GetCodeHash(addr)
+			if t.readFailed(err) {
+				return
+			}
 			newCodeHash = codeHash.Value()
 		}
 
@@ -363,7 +385,10 @@ func (t *prestateTracer) processDiffState() {
 		if !t.config.DisableCode {
 			var newCode []byte
 			if !state.selfdestructed {
-				newCode, _ = t.env.TransactionState.GetCode(addr)
+				newCode, err = t.env.TransactionState.GetCode(addr)
+				if t.readFailed(err) {
+					return
+				}
 			}
 			prevCode := common.Deref(state.Code)
 			if !bytes.Equal(newCode, prevCode) {
@@ -381,7 +406,10 @@ func (t *prestateTracer) processDiffState() {
 
 				var newVal uint256.Int
 				if !state.selfdestructed {
-					newVal, _ = t.env.TransactionState.GetState(addr, accounts.InternKey(key))
+					newVal, err = t.env.TransactionState.GetState(addr, accounts.InternKey(key))
+					if t.readFailed(err) {
+						return
+					}
 				}
 				if new(uint256.Int).SetBytes(val[:]).Eq(&newVal) {
 					// Omit unchanged slots
@@ -445,15 +473,29 @@ func (t *prestateTracer) MarshalFastJSONTo(s *jsonstream.Stream) error {
 
 // Stop terminates execution of the tracer at the first opportune moment.
 func (t *prestateTracer) Stop(err error) {
-	t.reason.Store(&err)
+	// Keep the first reason: a later read can fail too after the trace stops.
+	t.reason.CompareAndSwap(nil, &err)
 	t.interrupt.Store(true)
 }
 
+// readFailed stops the trace with a failed state read, so that a zero value is never
+// reported as the state of an account.
+func (t *prestateTracer) readFailed(err error) bool {
+	if err == nil {
+		return false
+	}
+	t.Stop(err)
+	return true
+}
+
 func (t *prestateTracer) lookupDelegate(addr accounts.Address) {
-	if !t.env.ChainConfig.IsPrague(t.env.Time) {
+	if t.interrupt.Load() || !t.env.ChainConfig.IsPrague(t.env.Time) {
 		return
 	}
-	code, _ := t.env.TransactionState.GetCode(addr)
+	code, err := t.env.TransactionState.GetCode(addr)
+	if t.readFailed(err) {
+		return
+	}
 	if delegate, ok := types.ParseDelegationForExecution(code, t.env.ChainConfig.IsBogota(t.env.Time)); ok {
 		t.lookupAccount(delegate)
 	}
@@ -462,13 +504,22 @@ func (t *prestateTracer) lookupDelegate(addr accounts.Address) {
 // lookupAccount fetches details of an account and adds it to the prestate
 // if it doesn't exist there.
 func (t *prestateTracer) lookupAccount(addr accounts.Address) {
-	if _, ok := t.pre[addr]; ok {
+	if _, ok := t.pre[addr]; ok || t.interrupt.Load() {
 		return
 	}
 
-	balance, _ := t.env.TransactionState.GetBalance(addr)
-	nonce, _ := t.env.TransactionState.GetNonce(addr)
-	code, _ := t.env.TransactionState.GetCode(addr)
+	balance, err := t.env.TransactionState.GetBalance(addr)
+	if t.readFailed(err) {
+		return
+	}
+	nonce, err := t.env.TransactionState.GetNonce(addr)
+	if t.readFailed(err) {
+		return
+	}
+	code, err := t.env.TransactionState.GetCode(addr)
+	if t.readFailed(err) {
+		return
+	}
 
 	acc := &account{
 		Balance: (*hexutil.U256)(&balance),
@@ -477,7 +528,10 @@ func (t *prestateTracer) lookupAccount(addr accounts.Address) {
 
 	if len(code) > 0 {
 		acc.Code = (*hexutil.Bytes)(&code)
-		codeHash, _ := t.env.TransactionState.GetCodeHash(addr)
+		codeHash, err := t.env.TransactionState.GetCodeHash(addr)
+		if t.readFailed(err) {
+			return
+		}
 		hash := codeHash.Value()
 		acc.CodeHash = &hash
 	}
@@ -498,13 +552,17 @@ func (t *prestateTracer) lookupAccount(addr accounts.Address) {
 // it to the prestate of the given contract. It assumes `lookupAccount`
 // has been performed on the contract before.
 func (t *prestateTracer) lookupStorage(addr accounts.Address, key common.Hash) {
-	if t.config.DisableStorage {
+	// An interrupted lookupAccount may have left addr out of the prestate.
+	if t.config.DisableStorage || t.interrupt.Load() {
 		return
 	}
 
 	if _, ok := t.pre[addr].Storage[key]; ok {
 		return
 	}
-	val, _ := t.env.TransactionState.GetState(addr, accounts.InternKey(key))
+	val, err := t.env.TransactionState.GetState(addr, accounts.InternKey(key))
+	if t.readFailed(err) {
+		return
+	}
 	t.pre[addr].Storage[key] = val.Bytes32()
 }
