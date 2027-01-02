@@ -362,6 +362,43 @@ func TestRunAheadKeepsARevertWithoutGuesses(t *testing.T) {
 	require.False(t, succeeded, "the slot read after a successful call")
 }
 
+func TestRunAheadKeepsARevertInARoundAfterGuesses(t *testing.T) {
+	callee := runAheadClone(1)
+	p, loop := program.New().Push(runAheadItems).Jumpdest()
+	p.Op(vm.DUP1, vm.SLOAD, vm.POP).Push(1).Op(vm.SWAP1, vm.SUB, vm.DUP1).Push(loop).Op(vm.JUMPI)
+	p.Call(nil, callee, 0, 0, 0, 0, 0).Push(0x100).Op(vm.ADD, vm.SLOAD, vm.STOP)
+	contract := runAheadContract{addr: mempoolWarmupTo, code: p.Bytes(), slots: slotLoopContracts()[0].slots}
+	afterFailure := mempoolWarmupSlot(0)
+	afterFailure[30] = 1
+	contract.slots = append(contract.slots, afterFailure)
+	contracts := []runAheadContract{contract, {addr: callee, code: program.New().Push0().Push0().Op(vm.REVERT).Bytes()}}
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	warmPayload(t, db, bra, 10_000_000)
+	loaded, total := loadedRunAheadSlots(stateCache, contracts)
+	require.Equal(t, total, loaded, "the last round has no guess, so it reads the slot that follows a failed call")
+}
+
+func TestRunAheadEndsAfterARoundWithoutGuesses(t *testing.T) {
+	db, bra, _ := newRunAheadDB(t, []runAheadContract{{addr: mempoolWarmupTo, code: []byte{byte(vm.STOP)}}})
+	addr := common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a12")
+	header, body := runAheadPayload(t, 10_000_000, common.LeftPadBytes(addr[:], 32)...)
+	queue := make(chan runAheadKey, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for k := range queue {
+			k.loads.Done()
+		}
+	}()
+	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		rounds, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
+		require.Equal(t, 1, rounds)
+		return err
+	}))
+	close(queue)
+	<-done
+}
+
 func TestRunAheadAsksForAddressesInCalldata(t *testing.T) {
 	word := func(tail ...byte) []byte { return common.LeftPadBytes(tail, 32) }
 	first := common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a12")
