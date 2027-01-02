@@ -261,6 +261,17 @@ func TestRegularRpcServerWebsocketOrigin(t *testing.T) {
 	require.Equal(t, http.StatusSwitchingProtocols, handshake(t, []string{"*"}, "https://evil.example"))
 }
 
+// Only WS and socket answers are spooled, so a server without them does not read the spool limit.
+func TestRegularRpcServerReadsSpoolLimitOnlyToSpool(t *testing.T) {
+	t.Setenv("RPC_SPOOL_LIMIT", "bogus")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cfg := &httpcfg.HttpCfg{Enabled: true, Dirs: datadir.Dirs{Tmp: t.TempDir()}}
+	require.NotPanics(t, func() { require.NoError(t, StartRpcServer(ctx, cfg, nil, log.New())) })
+	cfg.WebsocketEnabled = true
+	require.Panics(t, func() { _ = StartRpcServer(ctx, cfg, nil, log.New()) })
+}
+
 // TestIsWebsocket tests if an incoming websocket upgrade request is detected properly.
 func TestIsWebsocket(t *testing.T) {
 	r, _ := http.NewRequestWithContext(t.Context(), "GET", "/", nil)

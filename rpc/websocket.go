@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -52,6 +53,7 @@ const (
 	wsPingWriteTimeout = 5 * time.Second
 	wsMessageSizeLimit = MaxRequestContentLength
 	heldWriteLimit     = int(64 * datasize.KB) // held bytes past which a coalesced batch writes out early
+	wsFirstWrite       = 512                   // the largest size below which coder leaves a message uncompressed
 )
 
 // WebsocketHandler returns a handler that serves JSON-RPC to WebSocket connections.
@@ -370,6 +372,23 @@ func (c *heldConn) release(deadline time.Time) error {
 	return c.flushLocked()
 }
 
+// writeFile writes f from its start to its end after the held bytes, by sendfile where the OS has it:
+// Go gives a unix socket sendfile only for a whole file.
+func (c *heldConn) writeFile(f *os.File) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.held != nil {
+		if err := c.flushLocked(); err != nil {
+			return err
+		}
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err := f.WriteTo(c.Conn)
+	return err
+}
+
 func (c *heldConn) flushLocked() error {
 	_, err := c.Conn.Write(c.held.Bytes())
 	pool.PutBuffer(c.held)
@@ -427,6 +446,8 @@ func (a *wsConnAdapter) encode(v any) error {
 		defer jsonstream.Put(s)
 		r.writeTo(s)
 		data = s.Buffer()
+	case *spooledAnswer:
+		return a.writeSpooled(ctx, r)
 	default:
 		marshaled, err := json.Marshal(v)
 		if err != nil {
@@ -438,6 +459,26 @@ func (a *wsConnAdapter) encode(v any) error {
 	if err != nil && a.netConn != nil {
 		// A write cut off by the socket deadline can leave half a frame. coder closes the
 		// connection when a context expires; do the same.
+		_ = a.conn.CloseNow()
+	}
+	return err
+}
+
+// writeSpooled writes a spooled answer as one message in frames. The rest of a message cut by a failed
+// read or write cannot follow, so the connection is closed.
+func (a *wsConnAdapter) writeSpooled(ctx context.Context, answer *spooledAnswer) error {
+	w, err := a.conn.Writer(ctx, websocket.MessageText)
+	if err == nil {
+		// coder decides at the first write whether the message is compressed, and a spooled answer can start
+		// with a piece of a few bytes. Only the writer is passed on, so the file is still copied in large pieces.
+		head := bufio.NewWriterSize(w, wsFirstWrite)
+		if err = answer.writeTo(struct{ io.Writer }{head}); err == nil {
+			if err = head.Flush(); err == nil {
+				err = w.Close()
+			}
+		}
+	}
+	if err != nil {
 		_ = a.conn.CloseNow()
 	}
 	return err

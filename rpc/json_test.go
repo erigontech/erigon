@@ -752,7 +752,7 @@ func TestCodecCoalescedMessagesLeaveInOneWrite(t *testing.T) {
 	server, client := net.Pipe()
 	defer client.Close()
 	var writes atomic.Int64
-	codec := NewCodec(&heldConn{Conn: writeCountingConn{server, &writes}}).(*jsonCodec)
+	codec := NewCodec(&heldConn{Conn: writeCountingConn{Conn: server, writes: &writes}}).(*jsonCodec)
 	defer codec.Close()
 	read := make(chan string, 1)
 	go func() {

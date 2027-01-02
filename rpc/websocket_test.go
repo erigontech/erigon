@@ -724,10 +724,14 @@ func TestWebsocketPingDuringSlowWriteKeepsConn(t *testing.T) {
 type writeCountingConn struct {
 	net.Conn
 	writes *atomic.Int64
+	sent   *atomic.Int64 // bytes of them, if set
 }
 
 func (c writeCountingConn) Write(p []byte) (int, error) {
 	c.writes.Add(1)
+	if c.sent != nil {
+		c.sent.Add(int64(len(p)))
+	}
 	return c.Conn.Write(p)
 }
 
@@ -742,7 +746,7 @@ func TestWebsocketCoalescedMessagesLeaveInOneWrite(t *testing.T) {
 		if err != nil {
 			return
 		}
-		hw.conn.Conn = writeCountingConn{hw.conn.Conn, &writes}
+		hw.conn.Conn = writeCountingConn{Conn: hw.conn.Conn, writes: &writes}
 		wc := newWebsocketCodec(conn, hw.conn, nil, wsMessageSizeLimit, r.Host, r.Header, r.RemoteAddr)
 		defer wc.Close()
 		codecs <- wc
