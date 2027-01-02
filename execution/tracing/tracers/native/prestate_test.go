@@ -64,6 +64,54 @@ func (m *postTxIBS) Exist(accounts.Address) (bool, error)             { return f
 func (m *postTxIBS) HasSelfdestructed(accounts.Address) (bool, error) { return false, nil }
 func (m *postTxIBS) GetRefund() uint64                                { return 0 }
 
+// readErrIBS fails every balance read with balanceErr and every storage read with stateErr.
+type readErrIBS struct {
+	postTxIBS
+	balanceErr, stateErr error
+}
+
+func (m *readErrIBS) GetBalance(accounts.Address) (uint256.Int, error) {
+	return uint256.Int{}, m.balanceErr
+}
+
+func (m *readErrIBS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
+	return uint256.Int{}, m.stateErr
+}
+
+// A failed state read stops the trace with the read error instead of reporting zero values.
+func TestPrestateTracerStopsOnStateReadError(t *testing.T) {
+	t.Parallel()
+	readErr := errors.New("state read failed")
+	from := accounts.InternAddress(common.HexToAddress("0x1000"))
+	contract := accounts.InternAddress(common.HexToAddress("0x2000"))
+	for _, tc := range []struct {
+		name     string
+		config   string
+		failRead func(*readErrIBS) // runs after the storage access, before the end of the transaction
+		ibs      readErrIBS
+	}{
+		{name: "account", config: `{}`, ibs: readErrIBS{balanceErr: readErr}},
+		{name: "storage", config: `{}`, ibs: readErrIBS{stateErr: readErr}},
+		{name: "post state", config: `{"diffMode":true}`, failRead: func(m *readErrIBS) { m.balanceErr = readErr }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ibs := tc.ibs
+			tracer, err := newPrestateTracer(nil, json.RawMessage(tc.config))
+			require.NoError(t, err)
+			tx := types.NewTransaction(0, contract.Value(), new(uint256.Int), 100_000, new(uint256.Int), nil)
+			tracer.OnTxStart(&tracing.VMContext{ChainConfig: &chain.Config{}, TransactionState: &ibs}, tx, from)
+			tracer.OnStorageAccess(contract, accounts.InternKey(common.Hash{31: 1}))
+			if tc.failRead != nil {
+				tc.failRead(&ibs)
+			}
+			tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+			_, err = tracer.GetResult()
+			require.ErrorIs(t, err, readErr)
+		})
+	}
+}
+
 func newTestPrestateTracer(cfg prestateTracerConfig) *prestateTracer {
 	return &prestateTracer{
 		pre:    state{},
