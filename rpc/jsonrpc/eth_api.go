@@ -496,7 +496,7 @@ func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chain
 			if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
 				return nil, err
 			}
-			return api.getLogsV3(ctx, tx, from, to, crit, 0, 0)
+			return api.getLogsV3(ctx, nil, tx, from, to, crit, 0, 0)
 		},
 		SystemCall: func(number uint64) rules.SystemCall {
 			return func(contract accounts.Address, data []byte) ([]byte, error) {

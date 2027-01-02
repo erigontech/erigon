@@ -150,7 +150,7 @@ func (api *BaseAPI) resolveLogsBlockHash(ctx context.Context, tx kv.Tx, hash com
 // block; otherwise negative tags are resolved against the chain, defaulting to the
 // latest executed block. With checkFuture, ranges past the latest executed block are
 // rejected as they are resolved. Tags resolve on the view tx exposes, since
-// callers scan logs through that same tx.
+// callers scan the logs of that view.
 func (api *BaseAPI) resolveLogsRange(ctx context.Context, tx kv.Tx, crit filters.FilterCriteria, checkFuture bool) (begin, end, latestExecuted uint64, err error) {
 	if crit.BlockHash != nil {
 		number, err := api.resolveLogsBlockHash(ctx, tx, *crit.BlockHash)
@@ -264,7 +264,7 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (_
 	if begin == latestExecuted && end == latestExecuted {
 		return api.headLogsResult(ctx, tx, begin, crit)
 	}
-	logs, err := api.getLogsV3(ctx, tx, begin, end, crit, api.BaseAPI.blockRangeLimit, api.BaseAPI.getLogsMaxResults)
+	logs, err := api.getLogsV3(ctx, api.db, tx, begin, end, crit, api.BaseAPI.blockRangeLimit, api.BaseAPI.getLogsMaxResults)
 	if err != nil {
 		return LogsResult{}, err
 	}
@@ -286,7 +286,7 @@ func (api *APIImpl) headLogsResult(ctx context.Context, tx kv.TemporalTx, blockN
 		}
 	}
 	if head == nil || head.tooMany {
-		logs, err := api.getLogsV3(ctx, tx, blockNum, blockNum, crit, api.BaseAPI.blockRangeLimit, api.BaseAPI.getLogsMaxResults)
+		logs, err := api.getLogsV3(ctx, nil, tx, blockNum, blockNum, crit, api.BaseAPI.blockRangeLimit, api.BaseAPI.getLogsMaxResults)
 		return LogsResult{Logs: logs}, err
 	}
 	// A cached block has at most rpc.logs.maxresults logs, so its matches are within the cap.
@@ -313,7 +313,7 @@ func (api *APIImpl) loadHeadLogs(ctx context.Context, blockNum uint64, hash comm
 		if canonical, ok, err := api.viewReader().CanonicalHash(ctx, tx, blockNum); err != nil || !ok || canonical != hash {
 			return nil, err
 		}
-		logs, err := api.getLogsV3(ctx, tx, blockNum, blockNum, filters.FilterCriteria{}, 0, api.BaseAPI.getLogsMaxResults)
+		logs, err := api.getLogsV3(ctx, nil, tx, blockNum, blockNum, filters.FilterCriteria{}, 0, api.BaseAPI.getLogsMaxResults)
 		var head *headBlockLogs
 		if _, tooMany := errors.AsType[*rpc.InvalidParamsError](err); tooMany {
 			head = &headBlockLogs{hash: hash, num: blockNum, tooMany: true}
@@ -412,7 +412,9 @@ func (api *BaseAPI) logTxn(ctx context.Context, tx kv.TemporalTx, number uint64,
 	return nil, fmt.Errorf("transaction not found at block %d, index %d", number, index)
 }
 
-func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end uint64, crit filters.FilterCriteria, rangeLimit int, maxResults int) (types.Logs, error) {
+// getLogsV3 reads the logs through tx. With a non-nil db, a large result is read with helpers on their own
+// read txs, so tx must be a committed view of db.
+func (api *BaseAPI) getLogsV3(ctx context.Context, db kv.TemporalRoDB, tx kv.TemporalTx, begin, end uint64, crit filters.FilterCriteria, rangeLimit int, maxResults int) (types.Logs, error) {
 	logs := types.Logs{}
 
 	// Treat range-limit violations as invalid filter input to match eth_getLogs parameter validation.
@@ -429,11 +431,6 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 		return nil, err
 	}
 
-	var header *types.Header
-	var block *types.Block
-	var txnHashes []common.Hash
-	var cacheable bool
-
 	txNumbers, err := applyFiltersV3(api._txNumReader, tx, begin, end, crit, order.Asc)
 	if err != nil {
 		return nil, err
@@ -442,87 +439,43 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, tx kv.TemporalTx, begin, end 
 	it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNumbers, order.Asc, begin)
 	defer it.Close()
 
-	for it.HasNext() {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	scanner := &logScanner{api: api, tx: tx, chainConfig: chainConfig, filter: filter, maxResults: maxResults}
+	batch := logScanBatch
+	if api.remoteBlocks {
+		batch = 1 // a remote tx can move to a newer view, so a match is read right after the index returns it
+	}
+	var matches []logMatch
+	for {
+		var indexErr error
+		matches, indexErr = nextLogMatches(ctx, it, matches, batch)
+		if db != nil && len(matches) >= logScanMinParallel {
+			logs, err = scanner.scanParallel(ctx, db, logs, matches)
+		} else {
+			logs, err = scanner.scan(ctx, logs, matches, 0)
 		}
-		txNum, blockNum, txIndex, _, isSystemTxn, blockNumChanged, err := it.Next()
 		if err != nil {
 			return nil, err
 		}
-
-		// if block number changed, calculate all related field
-		if blockNumChanged {
-			if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
-				return nil, err
-			}
-			txnHashes = nil
-			if b, ok := api.blockTxnHashesLRU.Get(header.Hash()); ok {
-				txnHashes = b.txnHashes
-			}
-			cacheable = api.receiptsGenerator.ReceiptCacheable(ctx, tx, header)
+		if indexErr != nil {
+			return nil, indexErr
 		}
-
-		if isSystemTxn {
-			continue
-		}
-
-		if r, ok := api.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, txIndex); ok {
-			logs, err = appendRPCLogs(logs, r.Logs, filter, header.Time, maxResults)
-			if err != nil {
-				return nil, err
-			}
-			continue
-		}
-
-		var txn types.Transaction
-		var txnHash common.Hash
-		if txIndex >= 0 && txIndex < len(txnHashes) {
-			txnHash = txnHashes[txIndex]
-		} else if block != nil {
-			txn, err = api.logTxn(ctx, tx, blockNum, txIndex, block)
-			if err != nil {
-				return nil, err
-			}
-			txnHash = txn.Hash()
-		}
-		r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txnHash, cacheable)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			if txn == nil {
-				txn, err = api.logTxn(ctx, tx, blockNum, txIndex, block)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if r, err = api.receiptsGenerator.GetReceipt(ctx, chainConfig, tx, header, txn, txIndex, txNum, nil); err != nil {
-				return nil, err
-			}
-		}
-
-		logs, err = appendRPCLogs(logs, r.Logs, filter, header.Time, maxResults)
-		if err != nil {
-			return nil, err
+		if len(matches) == 0 {
+			return logs, nil
 		}
 	}
-
-	return logs, nil
 }
 
-func appendRPCLogs(logs types.Logs, receiptLogs types.Logs, filter *types.LogFilter, blockTime uint64, maxResults int) (types.Logs, error) {
+// appendRPCLogs appends the matching logs of a receipt. found more logs are not in logs, but count for maxResults.
+func appendRPCLogs(logs types.Logs, receiptLogs types.Logs, filter *types.LogFilter, blockTime uint64, found, maxResults int) (types.Logs, error) {
 	// One entry past the cap is enough to detect the overflow without converting the rest.
 	// At math.MaxInt there is no such entry, so the append stays unlimited.
 	var limit int
 	if maxResults != 0 && maxResults != math.MaxInt {
-		limit = maxResults + 1
+		limit = max(1, maxResults-found+1)
 	}
 	logs = receiptLogs.AppendFilteredLogs(logs, filter, blockTime, limit)
-	if maxResults != 0 && len(logs) > maxResults {
-		return nil, &rpc.InvalidParamsError{
-			Message: fmt.Sprintf("%s: %d", errExceedLogResults, maxResults),
-		}
+	if maxResults != 0 && found+len(logs) > maxResults {
+		return nil, errTooManyLogs(maxResults)
 	}
 	return logs, nil
 }
