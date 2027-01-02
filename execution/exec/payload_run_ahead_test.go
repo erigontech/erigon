@@ -23,6 +23,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -292,17 +293,57 @@ func TestRunAheadReplacesGuessedCode(t *testing.T) {
 	require.True(t, ok, "only the real code reads slot 1")
 }
 
-func TestRunAheadGoesOnAfterAGuessReverts(t *testing.T) {
-	contracts := cloneLoopContracts()
+func ownSlotContracts(base common.Address, plain int) []runAheadContract {
+	contracts := []runAheadContract{{addr: mempoolWarmupTo, code: countDown(func(p *program.Program) {
+		p.Push(32).Op(vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.DUP6).Push(base).Op(vm.ADD, vm.GAS, vm.CALL).AssertEq(1)
+		p.Op(vm.RETURNDATASIZE).AssertEq(32).Op(vm.PUSH0, vm.MLOAD).AssertEq(1)
+	})}}
 	for i := range runAheadItems {
-		clone := &contracts[i+1]
-		clone.code = program.New().Push(i + 1).Op(vm.SLOAD).AssertEq(uint64(i+2)<<8 | 1).Op(vm.STOP).Bytes()
-		clone.slots = [][]byte{mempoolWarmupSlot(byte(i + 1))}
+		addr := base
+		addr[19] = byte(i + 1)
+		contract := runAheadContract{addr: addr}
+		p := program.New()
+		if i < runAheadItems-plain {
+			p.Push(i + 1).Op(vm.SLOAD).AssertEq(uint64(i+2)<<8 | 1)
+			contract.slots = [][]byte{mempoolWarmupSlot(byte(i + 1))}
+		}
+		contract.code = p.Push(1).Op(vm.PUSH0, vm.MSTORE).Return(0, 32).Bytes()
+		contracts = append(contracts, contract)
 	}
+	return contracts
+}
+
+func TestRunAheadGoesOnAfterAGuessReverts(t *testing.T) {
+	contracts := ownSlotContracts(runAheadClone(0), 0)
 	db, bra, stateCache := newRunAheadDB(t, contracts)
 	warmPayload(t, db, bra, 10_000_000)
 	loaded, total := loadedRunAheadSlots(stateCache, contracts)
 	require.Equal(t, total, loaded, "a guess that reverts one call must not hide the slots of the calls after it")
+}
+
+func TestRunAheadGoesOnWhileCalldataAddressesLoad(t *testing.T) {
+	contracts := ownSlotContracts(common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a00"), 16)
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	var data []byte
+	for _, contract := range contracts[1:] {
+		data = append(data, common.LeftPadBytes(contract.addr[:], 32)...)
+	}
+	header, body := runAheadPayload(t, 10_000_000, data...)
+	queue := make(chan runAheadKey, runAheadQueue)
+	loaderErr := make(chan error, 1)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		var loaded atomic.Int64
+		loaderErr <- bra.loadRunAheadKeys(t.Context(), db, queue, &loaded)
+	}()
+	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		_, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
+		return err
+	}))
+	close(queue)
+	require.NoError(t, <-loaderErr)
+	loaded, total := loadedRunAheadSlots(stateCache, contracts)
+	require.Equal(t, total, loaded, "the slots of an account that was still loading in the first round")
 }
 
 func TestRunAheadKeepsARevertWithoutGuesses(t *testing.T) {
@@ -321,46 +362,51 @@ func TestRunAheadKeepsARevertWithoutGuesses(t *testing.T) {
 }
 
 func TestRunAheadAsksForAddressesInCalldata(t *testing.T) {
+	word := func(tail ...byte) []byte { return common.LeftPadBytes(tail, 32) }
 	first := common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a12")
 	second := common.HexToAddress("0x9008d19f58aabd9ed0d60971565aa8510560ab41")
-	word := func(tail ...byte) []byte { return common.LeftPadBytes(tail, 32) }
-	data := []byte{0x52, 0x29, 0x07, 0x3f}
-	for _, w := range [][]byte{word(first[:]...), word(), word(0x80), word(1), word(0x44)} {
-		data = append(data, w...)
+	nested := slices.Concat([]byte{0x52, 0x29, 0x07, 0x3f}, word(first[:]...), word(), word(0x80), word(1), word(0x44),
+		[]byte{0x09, 0x5e, 0xa7, 0xb3}, word(second[:]...), bytes.Repeat([]byte{0xff}, 32))
+	many := []common.Address{first}
+	repeated := bytes.Repeat(word(first[:]...), 1100)
+	for i := range 1100 {
+		addr := second
+		addr[0], addr[1] = byte(i>>8)+1, byte(i)
+		many = append(many, addr)
+		repeated = append(repeated, word(addr[:]...)...)
 	}
-	data = append(data, 0x09, 0x5e, 0xa7, 0xb3)
-	data = append(data, word(second[:]...)...)
-	data = append(data, bytes.Repeat([]byte{0xff}, 32)...)
-	db, bra, _ := newRunAheadDB(t, slotLoopContracts())
-	header, body := runAheadPayload(t, 10_000_000, data...)
-	queue := make(chan runAheadKey, runAheadQueue)
-	var asked []common.Address
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for k := range queue {
-			if k.domain == kv.AccountsDomain {
-				asked = append(asked, common.Address(k.key))
-			}
-			k.loads.Done()
-		}
-	}()
-	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-		_, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
-		return err
-	}))
-	close(queue)
-	<-done
-	require.Equal(t, []common.Address{first, second}, asked)
-}
-
-func TestRunAheadBoundsCalldataAddresses(t *testing.T) {
-	var data []byte
-	for i := range 2 * runAheadHints {
-		addr := common.Address{0: 0xaa, 8: 0xbb, 18: byte(i >> 8), 19: byte(i)}
-		data = append(data, common.LeftPadBytes(addr[:], 32)...)
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want []common.Address
+	}{
+		{"nested calls", nested, []common.Address{first, second}},
+		{"more than the bound", repeated, many[:1024]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, bra, _ := newRunAheadDB(t, slotLoopContracts())
+			header, body := runAheadPayload(t, 10_000_000, tc.data...)
+			queue := make(chan runAheadKey, runAheadQueue)
+			var asked []common.Address
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for k := range queue {
+					if k.domain == kv.AccountsDomain {
+						asked = append(asked, common.Address(k.key))
+					}
+					k.loads.Done()
+				}
+			}()
+			require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+				_, err := bra.runHeavyTxn(t.Context(), tx, header, body.Transactions[0], queue)
+				return err
+			}))
+			close(queue)
+			<-done
+			require.Equal(t, tc.want, asked)
+		})
 	}
-	require.Len(t, calldataAddresses(data), runAheadHints)
 }
 
 func TestRunAheadStopsAfterFourRounds(t *testing.T) {
