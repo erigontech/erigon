@@ -637,9 +637,9 @@ func TestPruneModeEndpointGating(t *testing.T) {
 							require.Len(t, feeHistory.GasUsedRatio, blocks)
 						} else if pruned {
 							require.ErrorIs(t, err, state.ErrPruned)
-							// The witness entry calls the resolution step, not the endpoint that
-							// sets the code; TestExecutionWitnessReportsPrunedHistoryCode covers it.
-							if strings.HasPrefix(ep.name, "eth_") || strings.HasPrefix(ep.name, "erigon_") || strings.HasPrefix(ep.name, "ots_") || strings.HasPrefix(ep.name, "overlay_") || strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
+							// GraphQL has no JSON-RPC error codes. The witness entry calls the resolution step, not
+							// the endpoint that sets the code; TestExecutionWitnessReportsPrunedHistoryCode covers it.
+							if !strings.HasPrefix(ep.name, "graphql_") && ep.name != "debug_executionWitness" {
 								requirePrunedHistoryCode(t, err)
 							}
 						} else {

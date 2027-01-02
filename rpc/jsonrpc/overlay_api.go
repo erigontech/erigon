@@ -116,7 +116,8 @@ func (api *OverlayAPIImpl) applyGasBudget(msg *types.Message) {
 	msg.SetSkipExecutionGasCap(true)
 }
 
-func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.Address, code hexutil.Bytes) (*CreationCode, error) {
+func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.Address, code hexutil.Bytes) (_ *CreationCode, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	defer func(start time.Time) { log.Trace("CallConstructor finished", "runtime", time.Since(start)) }(time.Now())
 
 	var originalCreate2InitCode *vm.Create2InitCode
