@@ -473,7 +473,7 @@ func (s *Service) reportLatency(conn *connWrapper) error {
 
 // blockStats is the information to report about individual blocks.
 type blockStats struct {
-	Number     uint256.Int    `json:"number"`
+	Number     uint64         `json:"number"`
 	Hash       common.Hash    `json:"hash"`
 	ParentHash common.Hash    `json:"parentHash"`
 	Timestamp  *big.Int       `json:"timestamp"`
@@ -554,7 +554,7 @@ func (s *Service) assembleBlockStats(block *types.Block, td *uint256.Int) *block
 	}
 
 	return &blockStats{
-		Number:     block.Header().Number,
+		Number:     block.NumberU64(),
 		Hash:       block.Hash(),
 		ParentHash: block.Header().ParentHash,
 		Timestamp:  new(big.Int).SetUint64(block.Time()),
