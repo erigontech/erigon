@@ -1372,6 +1372,11 @@ func readStateForSet(s *TransactionState, addr accounts.Address, key accounts.St
 	if vw, ok := s.writes.GetStorage(addr, key); ok {
 		return vw.Val, WriteSetRead, Version{TxIndex: s.txIndex, Incarnation: s.version}, false, nil
 	}
+	return readUnwrittenStateForSet(s, addr, key)
+}
+
+// readUnwrittenStateForSet is readStateForSet for a slot without a write in this tx.
+func readUnwrittenStateForSet(s *TransactionState, addr accounts.Address, key accounts.StorageKey) (uint256.Int, ReadSource, Version, bool, error) {
 	if tr, ok := s.reads.GetStorage(addr, key); ok && warmSource(tr.Source) {
 		return tr.Val, tr.Source, tr.Version, true, nil
 	}

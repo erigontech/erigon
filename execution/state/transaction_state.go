@@ -1839,9 +1839,15 @@ func (ts *TransactionState) SetState(addr accounts.Address, key accounts.Storage
 	if dbg.TraceTransactionIO && (ts.trace || dbg.TraceAccount(addr.Value())) {
 		fmt.Printf("%d (%d.%d) SetState %x, %x=%s\n", ts.blockNum, ts.txIndex, ts.version, addr, key, value.Hex())
 	}
-	prev, source, _, commited, err := readStateForSet(ts, addr, key)
-	if err != nil {
-		return err
+	vw, written := ts.writes.GetStorage(addr, key)
+	prev, source, commited := uint256.Int{}, WriteSetRead, false
+	if written {
+		prev = vw.Val
+	} else {
+		var err error
+		if prev, source, _, commited, err = readUnwrittenStateForSet(ts, addr, key); err != nil {
+			return err
+		}
 	}
 	// A value resolved from a cached read or the version map has no versioned
 	// write for this key this tx, so this is the first write and commited must be
@@ -1856,7 +1862,12 @@ func (ts *TransactionState) SetState(addr accounts.Address, key accounts.Storage
 		ts.tracingHooks.OnStorageChange(addr, key, prev, value)
 	}
 	// A revert needs only the slot's value at the latest snapshot, so one entry per slot per snapshot is enough.
-	if vw := ts.recordWriteStorage(addr, key, value, prev); vw.journaled == ts.journal.slotEpoch {
+	if written {
+		ts.updateWriteStorage(vw, value)
+	} else {
+		vw = ts.insertWriteStorage(addr, key, value, prev)
+	}
+	if vw.journaled == ts.journal.slotEpoch {
 		ts.journal.epoch++ // an unjournalled change still moves the frame slot cache stamp
 	} else {
 		ts.journal.storageChange(addr, key, prev, commited)
@@ -2967,14 +2978,24 @@ func storageValueStatus(prev, val uint256.Int) valueStatus {
 // intra-tx oscillation) still classifies against the origin rather than the prior step.
 // It returns the slot's write.
 func (ts *TransactionState) recordWriteStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int, prev uint256.Int) *VersionedWrite[uint256.Int] {
-	ts.MarkAddressAccess(addr, true)
 	if vw, ok := ts.writes.GetStorage(addr, key); ok {
-		vw.Version = ts.Version()
-		vw.Val = val
-		vw.valStatus = storageValueStatus(vw.orig, val)
-		traceWrite(ts, vw)
+		ts.updateWriteStorage(vw, val)
 		return vw
 	}
+	return ts.insertWriteStorage(addr, key, val, prev)
+}
+
+func (ts *TransactionState) updateWriteStorage(vw *VersionedWrite[uint256.Int], val uint256.Int) {
+	ts.MarkAddressAccess(vw.Address, true)
+	vw.Version = ts.Version()
+	vw.Val = val
+	vw.valStatus = storageValueStatus(vw.orig, val)
+	traceWrite(ts, vw)
+}
+
+// insertWriteStorage records the tx's first write of the slot; the caller knows it has none yet.
+func (ts *TransactionState) insertWriteStorage(addr accounts.Address, key accounts.StorageKey, val uint256.Int, prev uint256.Int) *VersionedWrite[uint256.Int] {
+	ts.MarkAddressAccess(addr, true)
 	vw := ts.writes.newVWStorage()
 	vw.WriteHeader = WriteHeader{Address: addr, Path: StoragePath, Key: key, Version: ts.Version(), valStatus: storageValueStatus(prev, val)}
 	vw.orig = prev
