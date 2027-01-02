@@ -183,9 +183,12 @@ func BenchmarkNewPayloadV5RLP(b *testing.B) {
 				if _, err := bal.Hash(); err != nil {
 					b.Fatal(err)
 				}
-				txs, _, status := srv.decodePayloadTransactions(payload.Transactions, benchV5GasLimit, true)
-				if status != nil {
+				if _, status := srv.decodePayloadTransactions(payload.Transactions, benchV5GasLimit, true); status != nil {
 					b.Fatal(status.ValidationError.Error())
+				}
+				txs := make([][]byte, len(payload.Transactions))
+				for i, transaction := range payload.Transactions {
+					txs[i] = transaction
 				}
 				types.DeriveSha(types.BinaryTransactions(txs))
 			}
