@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync/atomic"
 
@@ -391,6 +392,31 @@ func isSystemCall(caller accounts.Address) bool {
 
 func (evm *EVM) SetPrecompileGasCap(gas uint32) {
 	evm.precompileGasCap = gas
+}
+
+func (evm *EVM) ObserveSloads(observe func(pc uint64)) {
+	table := copyJumpTable(evm.jt)
+	execute := table[SLOAD].execute
+	table[SLOAD].execute = func(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+		observe(pc)
+		defer observe(math.MaxUint64)
+		return execute(pc, evm, scope)
+	}
+	evm.jt = table
+}
+
+func (evm *EVM) ForgiveReverts(forgive func() bool) {
+	table := copyJumpTable(evm.jt)
+	execute := table[REVERT].execute
+	table[REVERT].execute = func(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+		next, ret, err := execute(pc, evm, scope)
+		if forgive() {
+			success := [32]byte{31: 1}
+			return next, success[:], errStopToken
+		}
+		return next, ret, err
+	}
+	evm.jt = table
 }
 
 // SetPrecompiles replaces the active set for state-override RPC calls. The

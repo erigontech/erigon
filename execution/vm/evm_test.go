@@ -1126,3 +1126,45 @@ func TestDelegateReadNotReportedWhenItsCodeReadFails(t *testing.T) {
 	require.ErrorIs(t, err, readFailed)
 	require.Empty(t, reported)
 }
+
+func TestObserveSloadsLeavesOtherEVMsAlone(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	contract := accounts.InternAddress(common.HexToAddress("0x1000"))
+	require.NoError(t, ts.SetCode(contract, []byte{byte(PUSH0), byte(SLOAD), byte(PUSH1), 7, byte(SLOAD)}, tracing.CodeChangeUnspecified))
+	observed := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	other := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	var pcs []uint64
+	observed.ObserveSloads(func(pc uint64) { pcs = append(pcs, pc) })
+	for _, evm := range []*EVM{observed, other} {
+		_, _, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+	}
+	require.Equal(t, []uint64{1, math.MaxUint64, 4, math.MaxUint64}, pcs)
+}
+
+func TestForgiveRevertsLeavesOtherEVMsAlone(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller, callee := accounts.InternAddress(common.HexToAddress("0x1000")), accounts.InternAddress(common.HexToAddress("0x2000"))
+	require.NoError(t, ts.SetCode(callee, []byte{byte(PUSH0), byte(PUSH0), byte(REVERT)}, tracing.CodeChangeUnspecified))
+	code := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN),
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	forgiving := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	other := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	forgive := true
+	forgiving.ForgiveReverts(func() bool { return forgive })
+	called := func(evm *EVM) byte {
+		ret, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		require.Len(t, ret, 32)
+		return ret[31]
+	}
+	require.EqualValues(t, 1, called(forgiving))
+	require.Zero(t, called(other))
+	forgive = false
+	require.Zero(t, called(forgiving))
+}
