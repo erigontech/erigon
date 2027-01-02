@@ -38,6 +38,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/execution/rlp"
 )
@@ -527,6 +528,43 @@ func TestTransactionCoding(t *testing.T) {
 		if err = assertEqual(parsedTx, tx); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSetCodeTransactionJSON(t *testing.T) {
+	t.Parallel()
+	key, addr := defaultTestKey()
+	auth := Authorization{ChainID: u256.Num1, Address: addr, Nonce: 2, YParity: 1, R: *uint256.NewInt(3), S: *uint256.NewInt(4)}
+	for name, auths := range map[string][]Authorization{
+		"with authorization": {auth},
+		"empty list":         {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			txn := MustSignNewTx(key, *LatestSignerForChainID(&u256.Num1), &SetCodeTransaction{
+				DynamicFeeTransaction: DynamicFeeTransaction{
+					CommonTx: CommonTx{Nonce: 1, To: &addr, GasLimit: 100_000, Data: []byte("abc")},
+					ChainID:  u256.Num1,
+					TipCap:   u256.Num1,
+					FeeCap:   u256.Num2,
+				},
+				Authorizations: auths,
+			})
+			var binary bytes.Buffer
+			require.NoError(t, txn.MarshalBinary(&binary))
+
+			data, err := json.Marshal(txn)
+			require.NoError(t, err)
+			// a map because struct decoding ignores the case of keys
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(data, &fields))
+			require.Equal(t, hexutil.Uint64(SetCodeTxType).String(), fields["type"])
+			require.Equal(t, crypto.Keccak256Hash(binary.Bytes()).Hex(), fields["hash"])
+
+			parsed, err := UnmarshalTransactionFromJSON(data)
+			require.NoError(t, err)
+			require.NoError(t, assertEqual(parsed, txn))
+			require.Equal(t, auths, parsed.GetAuthorizations())
+		})
 	}
 }
 
