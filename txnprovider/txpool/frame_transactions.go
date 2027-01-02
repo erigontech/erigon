@@ -569,7 +569,7 @@ func (p *TxPool) enforceTotalCapacity(pendingBaseFee uint64) {
 			p.frameAccountsToRefresh[p.senders.senderID2Addr[worst.TxnSlot.SenderID]] = struct{}{}
 		}
 		p.discardLocked(worst, reason)
-		if worst.subPool&IsLocal != 0 {
+		if worst.subPool&IsLocal != 0 && p.parkedFrame(worst.TxnSlot.SenderID) != nil {
 			sortParked()
 		}
 		excess--
