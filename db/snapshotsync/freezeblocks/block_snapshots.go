@@ -22,8 +22,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -538,6 +540,38 @@ var BlockCompressCfg = seg.Cfg{
 	Workers:              1,
 }
 
+func compressSnapshot(sn *seg.Compressor, f snaptype.FileInfo) error {
+	return sn.CompressWithCleanup(func() error { return removeIndexesAndTorrents(f) })
+}
+
+// A restart between the segment rename and the index build must not pair
+// the new data with old offsets. Index versions are independent of segment versions.
+func removeIndexesAndTorrents(f snaptype.FileInfo) error {
+	indexes := f.Type.Indexes()
+	masks := make([]string, 1, 1+2*len(indexes))
+	masks[0] = snaptype.SegmentFileMask(f.From, f.To, f.Type.Enum()) + ".torrent"
+	for _, index := range indexes {
+		idx := snaptype.IdxFileMask(f.From, f.To, index.Name)
+		masks = append(masks, idx, idx+".torrent")
+	}
+	entries, err := os.ReadDir(f.Dir())
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		mask, err := version.ReplaceVersionWithMask(e.Name())
+		if err == nil && slices.Contains(masks, mask) {
+			if err := dir2.RemoveFile(filepath.Join(f.Dir(), e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func dumpRange(ctx context.Context, f snaptype.FileInfo, dumper dumpFunc, firstKey firstKeyGetter, chainDB kv.RoDB, chainConfig *chain.Config, tmpDir string, workers int, lvl log.Lvl, logger log.Logger, inProgress *snapshotsync.BaseRoSnapshots) (uint64, error) {
 	// Claim this (type, range) so a concurrent OpenFolder doesn't pick up the
 	// .seg before its index is built and race our BuildIndexes below.
@@ -576,7 +610,7 @@ func dumpRange(ctx context.Context, f snaptype.FileInfo, dumper dumpFunc, firstK
 	ext := filepath.Ext(f.Name())
 	logger.Log(lvl, "[snapshots] Compression start", "file", f.Name()[:len(f.Name())-len(ext)], "workers", sn.WorkersAmount())
 
-	if err := sn.Compress(); err != nil {
+	if err := compressSnapshot(sn, f); err != nil {
 		return lastKeyValue, fmt.Errorf("compress: %w", err)
 	}
 

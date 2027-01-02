@@ -25,9 +25,37 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	commonDir "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/mvcc"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
+
+func TestReclaimClosesFileBeforeRetry(t *testing.T) {
+	dir := t.TempDir()
+	typ := snaptype.BeaconBlocks
+	ver := typ.Versions().Current
+	logger := log.New()
+	createTestSegmentOnlyFile(t, 0, 2, typ.Enum(), dir, ver, logger)
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{}, dir, []snaptype.Type{typ}, typ, true, logger)
+	t.Cleanup(s.Close)
+	sn := NewDirtySegment(typ, ver, 0, 2, false)
+	f, err := sn.openFile(dir)
+	require.NoError(t, err)
+	require.NoError(t, sn.decompress(f))
+	s.dirty[typ.Enum()].Set(sn)
+	s.removeFile = func(string) error { return os.ErrPermission }
+	require.NoError(t, s.retireFiles(mvcc.RetireReasonAged, sn.FileName()))
+	_, err = f.Stat()
+	require.ErrorIs(t, err, os.ErrClosed)
+	require.FileExists(t, f.Name())
+	require.Len(t, s.visible.Load().retired, 1)
+	s.removeFile = commonDir.RemoveFile
+	require.NoError(t, s.OpenFolder())
+	require.Empty(t, s.visible.Load().retired)
+	require.NoFileExists(t, f.Name())
+}
 
 func TestDirtySegmentUsesOpenedDescriptorAfterPathReplacement(t *testing.T) {
 	dir := t.TempDir()

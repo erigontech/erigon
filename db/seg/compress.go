@@ -314,7 +314,30 @@ func (c *Compressor) AddUncompressedWord(word []byte) error {
 	return c.uncompressedFile.AppendUncompressed(word)
 }
 
+// PublicationMu protects Publish callers from snapshot cleanup between the
+// identity check and unlink. The torrent downloader renames its files separately.
+var PublicationMu sync.Mutex
+
+func Publish(tmp, path string, beforeRename func() error) error {
+	switch filepath.Ext(path) {
+	case ".seg", ".idx":
+		PublicationMu.Lock()
+		defer PublicationMu.Unlock()
+	}
+	if beforeRename != nil {
+		if err := beforeRename(); err != nil {
+			return err
+		}
+	}
+	return os.Rename(tmp, path)
+}
+
 func (c *Compressor) Compress() error {
+	return c.CompressWithCleanup(nil)
+}
+
+// CompressWithCleanup runs cleanup under the publication lock just before the rename.
+func (c *Compressor) CompressWithCleanup(cleanup func() error) error {
 	if err := c.uncompressedFile.Flush(); err != nil {
 		return err
 	}
@@ -404,7 +427,7 @@ func (c *Compressor) Compress() error {
 	if err := cf.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpFileName, c.outputFile); err != nil {
+	if err := Publish(tmpFileName, c.outputFile, cleanup); err != nil {
 		return fmt.Errorf("renaming: %w", err)
 	}
 
