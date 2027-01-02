@@ -248,10 +248,6 @@ func checkAndSetCommitmentHistoryFlag(tx kv.RwTx, dirs datadir.Dirs, cfg *ethcon
 	return nil
 }
 
-type DevnetConfigError struct{ error }
-
-func (e DevnetConfigError) Unwrap() error { return e.error }
-
 type newOptions struct {
 	stateTransitionObserver execmodule.StateTransitionObserver
 	rpcStateCacheDecorator  func(kvcache.Cache) kvcache.Cache
@@ -292,7 +288,7 @@ func New(
 		var err error
 		devnetBeacon, _, err = caplinConfig.LoadDevnetConfig()
 		if err != nil {
-			return nil, DevnetConfigError{err}
+			return nil, errors.Join(err, stack.Close())
 		}
 	}
 
@@ -310,7 +306,7 @@ func New(
 		var err error
 		blobsFromSlot, err = caplin1.ResolveCaplinRetention(ctx, stack.Config().Dirs, chain, &caplinConfig, beaconCfg, false, logger)
 		if err != nil {
-			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
+			return nil, errors.Join(fmt.Errorf("resolve Caplin retention: %w", err), stack.Close())
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
 	}

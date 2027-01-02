@@ -541,3 +541,18 @@ func TestMissingConfigReleasesDatadir(t *testing.T) {
 	require.NoError(t, err)
 	unlock()
 }
+
+func TestRetentionErrorReleasesDatadir(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), []byte("null"), 0o644))
+	stopped := serveWithEmbeddedCaplin(t, t.Context(), dirs, log.New(), func(c *ethconfig.Config) {}, nil)
+	select {
+	case err := <-stopped:
+		require.ErrorContains(t, err, "resolve Caplin retention")
+	case <-time.After(time.Minute):
+		t.Fatal("node setup did not return")
+	}
+	unlock, err := dirs.TryFlock()
+	require.NoError(t, err)
+	unlock()
+}
