@@ -68,7 +68,7 @@ const AccountRangeMaxResultsWithStorage = 256
 
 // PrivateDebugAPI Exposed RPC endpoints for debugging use
 type PrivateDebugAPI interface {
-	StorageRangeAt(ctx context.Context, blockHash common.Hash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error)
+	StorageRangeAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error)
 	TraceTransaction(ctx context.Context, hash common.Hash, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	TraceBlockByHash(ctx context.Context, hash common.Hash, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
 	TraceBlockByNumber(ctx context.Context, number rpc.BlockNumber, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
@@ -168,8 +168,11 @@ func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64) err
 }
 
 // StorageRangeAt implements debug_storageRangeAt. Returns information about a range of storage locations (if any) for the given address.
-func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockHash common.Hash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (_ StorageRangeResult, err error) {
+func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (_ StorageRangeResult, err error) {
 	defer func() { err = wrapPrunedHistory(err) }()
+	if err := rejectPendingState(blockNrOrHash); err != nil {
+		return StorageRangeResult{}, err
+	}
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return StorageRangeResult{}, err
@@ -177,7 +180,7 @@ func (api *DebugAPIImpl) StorageRangeAt(ctx context.Context, blockHash common.Ha
 	defer tx.Rollback()
 
 	return readWithStableTxView(ctx, tx, func() (StorageRangeResult, error) {
-		return api.storageRangeAt(ctx, tx, blockHash, txIndex, contractAddress, keyStart, maxResult)
+		return api.storageRangeAt(ctx, tx, blockNrOrHash, txIndex, contractAddress, keyStart, maxResult)
 	})
 }
 
@@ -205,15 +208,14 @@ func readWithStableTxView[T any](ctx context.Context, tx kv.TemporalTx, read fun
 	return zero, errors.New("database view changed repeatedly during read; retry the request")
 }
 
-func (api *DebugAPIImpl) storageRangeAt(ctx context.Context, tx kv.TemporalTx, blockHash common.Hash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error) {
+func (api *DebugAPIImpl) storageRangeAt(ctx context.Context, tx kv.TemporalTx, blockNrOrHash rpc.BlockNumberOrHash, txIndex uint64, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error) {
 	if maxResult < 0 {
 		maxResult = 0
 	}
 
-	blockNrOrHash := rpc.BlockNumberOrHashWithHash(blockHash, true)
 	blockNumber, err := api.resolveCommittedBlockNumber(ctx, tx, blockNrOrHash)
 	if err != nil {
-		if errors.As(err, &rpc.BlockNotFoundErr{}) {
+		if blockNrOrHash.BlockHash != nil && errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return StorageRangeResult{}, nil
 		}
 		return StorageRangeResult{}, err
