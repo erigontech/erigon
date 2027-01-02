@@ -1788,59 +1788,6 @@ func TestReusedReadSetDropsSlotMapsItNoLongerUses(t *testing.T) {
 	}
 }
 
-// Fresh addresses each reuse a harvested slot map rather than allocating, and the
-// free-list stays bounded so a wide block cannot pin a map for every address it touched.
-func TestReusedReadSetReusesSpareSlotMapsAcrossAddresses(t *testing.T) {
-	var rs ReadSet
-	addr := func(i int) accounts.Address {
-		return accounts.InternAddress(common.BigToAddress(big.NewInt(int64(i + 1))))
-	}
-	key := accounts.InternKey(common.HexToHash("0x01"))
-
-	// Warm the free-list: a tx touching a handful of addresses, then recycled.
-	warm := make([]accounts.Address, 8)
-	for i := range warm {
-		warm[i] = addr(i)
-		rs.SetStorage(warm[i], key, VersionedRead[uint256.Int]{})
-	}
-	rs.clearForReuse()
-	require.NotEmpty(t, rs.spareSlotMaps, "recycling harvests the slot maps")
-
-	// A later tx on entirely different addresses must not allocate: it draws the
-	// inner maps from the free-list. Addresses are precomputed so the measured
-	// closure only exercises the read-set.
-	churn := make([]accounts.Address, 8)
-	for i := range churn {
-		churn[i] = addr(100 + i)
-	}
-	allocs := testing.AllocsPerRun(10, func() {
-		for _, a := range churn {
-			rs.SetStorage(a, key, VersionedRead[uint256.Int]{})
-		}
-		rs.clearForReuse()
-	})
-	require.Zero(t, allocs, "churning addresses must reuse spare slot maps")
-
-	// A very wide tx cannot grow the free-list without bound.
-	for i := range maxSpareSlotMaps * 4 {
-		rs.SetStorage(addr(10_000+i), key, VersionedRead[uint256.Int]{})
-	}
-	rs.clearForReuse()
-	require.LessOrEqual(t, len(rs.spareSlotMaps), maxSpareSlotMaps, "free-list stays bounded")
-}
-
-// A slot map that grew past the per-map bound is dropped on reuse rather than
-// pinning its buckets in the free-list.
-func TestReusedReadSetDropsOversizedSlotMaps(t *testing.T) {
-	var rs ReadSet
-	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
-	for i := range maxReusedSlotMapSlots + 1 {
-		rs.SetStorage(addr, accounts.InternKey(common.BigToHash(big.NewInt(int64(i)))), VersionedRead[uint256.Int]{})
-	}
-	rs.clearForReuse()
-	require.Empty(t, rs.spareSlotMaps, "an oversized slot map is not kept")
-}
-
 // An arena-backed set copies ValuesPath values onto its own slab, and a
 // published snapshot keeps its own copy once the set moves on to the next tx.
 func TestArenaAddressWritesOutliveTheSlab(t *testing.T) {
