@@ -60,8 +60,8 @@ func TestPQRegistrationProofs(t *testing.T) {
 	cfg.ChainID = uint256.NewInt(uint64(vectors.ChainID))
 	cfg.HezeELTime = common.NewUint64(1)
 	// Keep the expected addresses and request types independent of the production constants.
-	validatorAddr := common.HexToAddress("0x8874C93c00294137fc7f76089058d1cdf40A8483")
-	builderAddr := common.HexToAddress("0xB02e5E352e1aBbD14eBB6968110CAc90270b8483")
+	validatorAddr := common.HexToAddress("0x8b60B223EedAaffD3d87794C0233a8cB540a8483")
+	builderAddr := common.HexToAddress("0xfdA7E1f25B9142e1E4E3e2B01cF8Be40620b8483")
 	const validatorType, builderType = 0x05, 0x06
 
 	m := execmoduletester.New(t, execmoduletester.WithChainConfig(cfg))
