@@ -165,9 +165,9 @@ func runAheadPayload(t *testing.T, gas uint64, data ...byte) (*types.Header, *ty
 	return header, &types.Body{Transactions: types.Transactions{txn}}
 }
 
-func warmPayload(t *testing.T, db kv.TemporalRoDB, bra *BlockReadAheader, gas uint64) types.Transaction {
+func warmPayload(t *testing.T, db kv.TemporalRoDB, bra *BlockReadAheader, gas uint64, data ...byte) types.Transaction {
 	t.Helper()
-	header, body := runAheadPayload(t, gas)
+	header, body := runAheadPayload(t, gas, data...)
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		bra.AddHeaderAndBody(t.Context(), db, tx, header, body)
 		return nil
@@ -388,6 +388,27 @@ func TestRunAheadHintsAddressesInCalldata(t *testing.T) {
 			require.Equal(t, tc.want, hinted)
 		})
 	}
+}
+
+func TestRunAheadLoadsAnAddressBeforeTheRunReadsIt(t *testing.T) {
+	hinted := runAheadContract{addr: common.HexToAddress("0xd52c765872067bf6bf487f5c8a559fcd38553a12"), code: []byte{byte(vm.STOP)}}
+	db, bra, stateCache := newRunAheadDB(t, append(slotLoopContracts(), hinted))
+	loading := make(chan struct{})
+	hintRead := sync.OnceFunc(func() { close(loading) })
+	gated := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.AccountsDomain, onRead: func(key []byte, _ kv.GetLatestOptions) {
+		if bytes.Equal(key, hinted.addr[:]) {
+			hintRead()
+			return
+		}
+		select {
+		case <-loading:
+		case <-time.After(5 * time.Second):
+		}
+	}}
+	warmPayload(t, gated, bra, 10_000_000, common.LeftPadBytes(hinted.addr[:], 32)...)
+	got, ok := stateCache.View(nil).Get(kv.AccountsDomain, hinted.addr[:])
+	require.True(t, ok, "no transaction reads this account, only its address is in the calldata")
+	require.Equal(t, hinted.account(), got)
 }
 
 func TestRunAheadLoadsHintsOnlyWhenIdle(t *testing.T) {
