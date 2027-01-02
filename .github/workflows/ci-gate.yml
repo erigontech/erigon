@@ -38,16 +38,13 @@ permissions:
   pull-requests: write
 
 jobs:
-  # Docs-only detection lives in changes.yml so every workflow that needs it
-  # shares one implementation. Outputs: code / docs_site / pq.
   changes:
     uses: ./.github/workflows/changes.yml
     permissions:
       contents: read
-      pull-requests: read
 
   lint:
-    if: needs.changes.outputs.code != 'false'
+    if: needs.changes.outputs.lint != 'false'
     needs: [changes]
     uses: ./.github/workflows/lint.yml
 
@@ -78,7 +75,8 @@ jobs:
     secrets: inherit
 
   hive-eest:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code != 'false'
+    needs: [changes]
     uses: ./.github/workflows/test-hive-eest.yml
     secrets: inherit
 

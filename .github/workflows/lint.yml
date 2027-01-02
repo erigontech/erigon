@@ -77,6 +77,9 @@ jobs:
       - name: Test release scan notifications
         run: python3 .github/workflows/scripts/release-branch-sec-scan.test.py
 
+      - name: Test CI change detection
+        run: python3 .github/workflows/scripts/changes.test.py
+
       # -shellcheck '' disables actionlint's built-in inline-script checking;
       # the repo's QA workflow run: blocks have many pre-existing shellcheck
       # warnings that need a separate cleanup pass (#21128).  .sh files are
