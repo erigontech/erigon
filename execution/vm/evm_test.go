@@ -1148,8 +1148,10 @@ func TestForgiveRevertsLeavesOtherEVMsAlone(t *testing.T) {
 	defer ts.Close()
 	caller, callee := accounts.InternAddress(common.HexToAddress("0x1000")), accounts.InternAddress(common.HexToAddress("0x2000"))
 	require.NoError(t, ts.SetCode(callee, []byte{byte(PUSH0), byte(PUSH0), byte(REVERT)}, tracing.CodeChangeUnspecified))
-	code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL),
-		byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}
+	code := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN),
+	}
 	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
 	forgiving := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 	other := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
