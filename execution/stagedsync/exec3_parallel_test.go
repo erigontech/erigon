@@ -1937,3 +1937,28 @@ func TestDispatchLimitBoundsEveryBlock(t *testing.T) {
 		})
 	}
 }
+
+func TestTakeHeavyPendingSkipsWindowAndLightTxs(t *testing.T) {
+	const n = 100
+	txs := make(types.Transactions, n)
+	for i := range txs {
+		gas := uint64(21_000)
+		if i == 10 || i == 60 || i == 90 {
+			gas = heavyTxGas
+		}
+		txs[i] = &types.LegacyTx{CommonTx: types.CommonTx{GasLimit: gas}}
+	}
+	be := &blockExecutor{blockState: state.NewBlockState(nil), selfLoopDispatched: map[int]bool{}}
+	bc := &exec.BlockContext{Txs: txs}
+	for i := 0; i <= n; i++ {
+		be.tasks = append(be.tasks, &exec.TxTask{BlockContext: bc, TxIndex: i})
+		be.execTasks.pushPending(i)
+	}
+	be.committedFrontier.Store(-1)
+	be.selfLoopDispatched[90] = true
+
+	require.Equal(t, dispatchWindow(4)-1, be.dispatchLimit(4))
+	require.Equal(t, []int{60}, be.takeHeavyPending(4))
+	require.Len(t, be.execTasks.pending, n)
+	require.NotContains(t, be.execTasks.pending, 60)
+}

@@ -2535,6 +2535,7 @@ type blockExecutor struct {
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
 	selfLoopDispatched map[int]bool
+	heavyDispatched    bool
 }
 
 // readyForDepOrderValidation decides whether tx may be validated out of contiguous
@@ -3642,6 +3643,32 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 	}
 
 	dispatch()
+	if !be.heavyDispatched {
+		be.heavyDispatched = true
+		for _, i := range be.takeHeavyPending(pe.workerCount) {
+			be.selfLoopDispatched[i] = true
+			pe.dispatchPoolTask(be, be.tasks[i])
+			be.cntSpecExec++
+			be.cntExec++
+		}
+	}
+}
+
+// heavyTxGas is the gas limit from which a transaction starts before the dispatch window reaches it:
+// one such transaction can take longer than the rest of the block, so a late start delays the whole block.
+const heavyTxGas = 2_000_000
+
+// takeHeavyPending marks in progress and returns the pending transactions past the dispatch window
+// whose gas limit is at least heavyTxGas.
+func (be *blockExecutor) takeHeavyPending(workers int) []int {
+	limit := be.dispatchLimit(workers)
+	return be.execTasks.takePendingWhere(func(i int) bool {
+		if i <= limit || be.selfLoopDispatched[i] {
+			return false
+		}
+		tx := be.tasks[i].Tx()
+		return tx != nil && tx.GetGasLimit() >= heavyTxGas
+	})
 }
 
 // traceAddr keeps NilAddress (no burn contract) apart from the zero address, which TRACE_ACCOUNTS may name.
