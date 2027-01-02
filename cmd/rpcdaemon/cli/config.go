@@ -372,12 +372,23 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		return nil, nil, nil, nil, nil, nil, nil, ff, fmt.Errorf("could not connect to execution service privateApi: %w", err)
 	}
 
+	opened := []func(){func() { _ = conn.Close() }}
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, closeResource := range slices.Backward(opened) {
+			closeResource()
+		}
+	}()
+
 	remoteBackendClient := remoteproto.NewETHBACKENDClient(conn)
 	remoteKvClient := remoteproto.NewKVClient(conn)
 	remoteKv, err := remotedb.NewRemote(gointerfaces.VersionFromProto(remotedbserver.KvServiceAPIVersion), logger, remoteKvClient).Open()
 	if err != nil {
 		return nil, nil, nil, nil, nil, nil, nil, ff, fmt.Errorf("could not connect to remoteKv: %w", err)
 	}
+	opened = append(opened, remoteKv.Close)
 
 	// Configure DB first
 	var allSnapshots *blocksnapshots.RoSnapshots
@@ -408,8 +419,8 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, err
 		}
+		opened = append(opened, rawDB.Close)
 		if compatErr := checkDbCompatibility(ctx, rawDB, cfg.Dirs); compatErr != nil {
-			rawDB.Close()
 			return nil, nil, nil, nil, nil, nil, nil, ff, compatErr
 		}
 
@@ -428,6 +439,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		}
 
 		allSnapshots = blocksnapshots.NewRoSnapshots(cfg.Snap, cfg.Dirs.Snap, logger)
+		opened = append(opened, allSnapshots.Close)
 		allSnapshots.DownloadComplete()
 
 		blockReader = freezeblocks.NewBlockReader(allSnapshots)
@@ -441,6 +453,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, fmt.Errorf("create aggregator: %w", err)
 		}
+		opened = append(opened, agg.Close)
 
 		// Built before the snapshot stats below and before onNewSnapshot fires: both
 		// resolve txNum to block, which needs a tx pinning a block-files view.
@@ -449,9 +462,10 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			return nil, nil, nil, nil, nil, nil, nil, nil, err
 		}
 		db = temporalDB
+		opened = append(opened, temporalDB.Close)
 
 		logSnapshotStats := func() {
-			if err := db.View(context.Background(), func(tx kv.Tx) error {
+			if err := temporalDB.View(context.Background(), func(tx kv.Tx) error {
 				aggTx := agg.BeginFilesRo()
 				defer aggTx.Close()
 				stats.LogStats(aggTx, tx, logger, func(endTxNumMinimax uint64) (uint64, error) {
@@ -478,9 +492,6 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 
 			allSnapshots.LogStat("remote")
 			if err := temporalDB.OpenStateSnapshots(ctx); errors.Is(err, version.ErrVersionIsNotSupported) {
-				temporalDB.Close()
-				allSnapshots.Close()
-				_ = conn.Close()
 				return nil, nil, nil, nil, nil, nil, nil, nil, err
 			}
 
@@ -498,7 +509,6 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 				return nil
 			})
 		}
-		onNewSnapshot()
 
 		stateCache = kvcache.NewSnapshotBatchCache()
 	}
@@ -516,14 +526,13 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		logger.Info("if you run RPCDaemon on same machine with Erigon add --datadir option")
 	}
 
-	subscribeToStateChangesLoop(ctx, remoteKvClient, stateCache)
-
 	txpoolConn := conn
 	if cfg.TxPoolApiAddr != cfg.PrivateApiAddr {
 		txpoolConn, err = grpcutil.Connect(creds, cfg.TxPoolApiAddr)
 		if err != nil {
 			return nil, nil, nil, nil, nil, nil, nil, ff, fmt.Errorf("could not connect to txpool api: %w", err)
 		}
+		opened = append(opened, func() { _ = txpoolConn.Close() })
 	}
 
 	mining = txpoolproto.NewMiningClient(txpoolConn)
@@ -548,6 +557,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			if err != nil {
 				return nil, nil, nil, nil, nil, nil, nil, ff, err
 			}
+			opened = append(opened, consensusDB.Close)
 			engine, err = aura.NewAuRa(cc.Aura, consensusDB)
 			if err != nil {
 				return nil, nil, nil, nil, nil, nil, nil, ff, err
@@ -565,6 +575,9 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		remoteCE = &remoteRulesEngine{}
 		engine = remoteCE
 	}
+
+	onNewSnapshot()
+	subscribeToStateChangesLoop(ctx, remoteKvClient, stateCache)
 
 	go func() {
 		if !remoteKv.EnsureVersionCompatibility() {

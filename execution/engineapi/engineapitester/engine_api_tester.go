@@ -375,6 +375,13 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	if err != nil {
 		return EngineApiTester{}, fmt.Errorf("eth.New: %w", err)
 	}
+	started := false
+	addCleanup(func() error {
+		if started { // ethNode.Close stops it
+			return nil
+		}
+		return ethBackend.Stop()
+	})
 	var stateAgg *state.Aggregator
 	if aggHolder, ok := ethBackend.ChainDB().(state.HasAgg); ok {
 		stateAgg, _ = aggHolder.Agg().(*state.Aggregator)
@@ -393,6 +400,7 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	if err != nil {
 		return EngineApiTester{}, fmt.Errorf("ethNode.Start: %w", err)
 	}
+	started = true
 
 	rpcDaemonHttpUrl := fmt.Sprintf("%s:%d", httpConfig.HttpListenAddress, httpConfig.HttpPort)
 	rpcApiClient := requests.NewRequestGenerator(rpcDaemonHttpUrl, logger)

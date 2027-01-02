@@ -307,7 +307,7 @@ func execWorkerCount(config *nodecfg.Config) int {
 	return cmp.Or(config.ExecWorkerCount, dbg.Exec3Workers)
 }
 
-func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, name string, readonly bool, logger log.Logger) (kv.RwDB, error) {
+func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, name string, readonly bool, logger log.Logger) (_ kv.RwDB, err error) {
 	switch label {
 	case dbcfg.ChainDB:
 		name = "chaindata"
@@ -377,11 +377,16 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 
 		return opts.Open(ctx)
 	}
-	var err error
 	db, err = openFunc(false)
 	if err != nil {
 		return nil, err
 	}
+
+	defer func() {
+		if err != nil && db != nil {
+			db.Close()
+		}
+	}()
 
 	if label == dbcfg.ChainDB {
 		migrationsDB, err := migrations.OpenMigrationsDB(config.Dirs.Migrations, logger)
