@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"sync"
@@ -80,6 +81,7 @@ type runAheadGetter struct {
 	lastAddr     common.Address
 	lastAccount  []byte
 	accountReads int
+	guessing     bool
 	guessed      map[common.Address]common.Address
 }
 
@@ -87,6 +89,7 @@ func (g *runAheadGetter) startRound() {
 	g.slots = map[uint64][]byte{}
 	g.guessed = map[common.Address]common.Address{}
 	g.accountReads = 0
+	g.guessing = false
 }
 
 func (g *runAheadGetter) guess(domain kv.Domain, key []byte) ([]byte, bool) {
@@ -120,6 +123,7 @@ func (g *runAheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLate
 	}
 	if _, _, ok := g.view.GetVisible(domain, key); !ok {
 		if value, ok := g.guess(domain, key); ok {
+			g.guessing = true
 			g.ask(domain, key)
 			return value, 0, nil
 		}
@@ -283,12 +287,16 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 	ts.WithTxContext(header.Number.Uint64(), 0)
 	evm := newWarmupEVM(ctx, tx, bra.runAhead.reader, config, bra.runAhead.engine, header, ts)
 	evm.ObserveSloads(func(pc uint64) { getter.pc = pc })
+	evm.ForgiveReverts(func() bool { return getter.guessing })
 	msg, err := txn.AsMessage(*types.MakeSigner(config, header.Number.Uint64(), header.Time), header.BaseFee, evm.ChainRules())
 	if err != nil {
 		return 0, nil
 	}
 	msg.SetCheckNonce(false)
 	gp := protocol.NewGasPool(0, 0)
+	for _, addr := range calldataAddresses(txn.GetData()) {
+		getter.ask(kv.AccountsDomain, addr)
+	}
 	for rounds < runAheadRounds {
 		rounds++
 		asked := len(getter.asked)
@@ -306,4 +314,13 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 	return rounds, nil
 }
 
-func calldataAddresses(data []byte) [][]byte { return nil }
+func calldataAddresses(data []byte) [][]byte {
+	var addrs [][]byte
+	for i := 0; i+32 <= len(data) && len(addrs) < runAheadHints; i += 4 {
+		padding, addr := data[i:i+12], data[i+12:i+32]
+		if binary.BigEndian.Uint64(padding) == 0 && binary.BigEndian.Uint32(padding[8:]) == 0 && binary.BigEndian.Uint32(addr) != 0 {
+			addrs = append(addrs, addr)
+		}
+	}
+	return addrs
+}

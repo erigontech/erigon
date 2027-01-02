@@ -405,6 +405,20 @@ func (evm *EVM) ObserveSloads(observe func(pc uint64)) {
 	evm.jt = table
 }
 
+func (evm *EVM) ForgiveReverts(forgive func() bool) {
+	table := copyJumpTable(evm.jt)
+	execute := table[REVERT].execute
+	table[REVERT].execute = func(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+		next, ret, err := execute(pc, evm, scope)
+		if evm.depth > 1 && forgive() {
+			success := [32]byte{31: 1}
+			return next, success[:], errStopToken
+		}
+		return next, ret, err
+	}
+	evm.jt = table
+}
+
 // SetPrecompiles replaces the active set for state-override RPC calls. The
 // next ResetBetweenBlocks restores the chain's own set. A nil map means the
 // chain's own set; pass an empty non-nil map to disable every precompile.
