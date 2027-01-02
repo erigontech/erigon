@@ -544,7 +544,10 @@ func (p *TxPool) enforceTotalCapacity(pendingBaseFee uint64) {
 	}
 	fee := *uint256.NewInt(pendingBaseFee)
 	horizon := p.pending.worst.expiryHorizon
-	sort.Slice(parked, func(i, j int) bool { return parked[i].worse(parked[j], fee, horizon) })
+	sortParked := func() {
+		sort.Slice(parked, func(i, j int) bool { return parked[i].worse(parked[j], fee, horizon) })
+	}
+	sortParked()
 	for excess > 0 && len(parked) > 0 {
 		worst := parked[0]
 		for _, candidate := range []*metaTxn{p.pending.Worst(), p.baseFee.Worst(), p.queued.Worst()} {
@@ -566,6 +569,9 @@ func (p *TxPool) enforceTotalCapacity(pendingBaseFee uint64) {
 			p.frameAccountsToRefresh[p.senders.senderID2Addr[worst.TxnSlot.SenderID]] = struct{}{}
 		}
 		p.discardLocked(worst, reason)
+		if worst.subPool&IsLocal != 0 && p.parkedFrame(worst.TxnSlot.SenderID) != nil {
+			sortParked()
+		}
 		excess--
 	}
 }

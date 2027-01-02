@@ -56,6 +56,7 @@ type metaTxn struct {
 	minTip                    uint64
 	minExpiry                 uint64 // nearest frame deadline up to this txn in its sender's nonce chain; MaxUint64 if none
 	followsRemote             bool   // a lower-nonce txn of the same sender is remote
+	precedesLocal             bool
 	bestIndex                 int
 	worstIndex                int
 	timestamp                 uint64 // when it was added to pool
@@ -176,6 +177,12 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int, expiryHorizo
 	if than.minFeeCap.Cmp(&pendingBaseFee) >= 0 {
 		thanSubPool |= EnoughFeeCapBlock
 	}
+	if mt.precedesLocal {
+		subPool |= IsLocal
+	}
+	if than.precedesLocal {
+		thanSubPool |= IsLocal
+	}
 	if subPool != thanSubPool {
 		return subPool < thanSubPool
 	}
@@ -184,10 +191,10 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int, expiryHorizo
 	}
 
 	switch mt.currentSubPool {
-	case 0, PendingSubPool:
+	case 0, PendingSubPool, BaseFeeSubPool:
 		// Parked frames have no sub-pool. Keep pending fee ordering while their
 		// eligibility markers qualify, even though they cannot be selected yet.
-		if mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits+EnoughFeeCapBlock {
+		if mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits {
 			mtTip := effectiveTip(&mt.minFeeCap, &pendingBaseFee, mt.minTip)
 			thanTip := effectiveTip(&than.minFeeCap, &pendingBaseFee, than.minTip)
 			if mtTip != thanTip {
@@ -197,13 +204,8 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int, expiryHorizo
 				return mt.minFeeCap.Lt(&than.minFeeCap)
 			}
 		}
-		if mt.nonceDistance != than.nonceDistance {
-			return mt.nonceDistance > than.nonceDistance
-		}
-		if mt.cumulativeBalanceDistance != than.cumulativeBalanceDistance {
-			return mt.cumulativeBalanceDistance > than.cumulativeBalanceDistance
-		}
-	case BaseFeeSubPool, QueuedSubPool:
+		fallthrough
+	case QueuedSubPool:
 		if mt.nonceDistance != than.nonceDistance {
 			return mt.nonceDistance > than.nonceDistance
 		}
