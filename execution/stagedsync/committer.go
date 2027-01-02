@@ -335,6 +335,11 @@ func newCommitmentCalculator(
 }
 
 func (cc *commitmentCalculator) Start(ctx context.Context) {
+	// No commit stream (exec-only / DISCARD_COMMITMENT): the loop receives nothing and
+	// never sends committed(N), so tell the coordinator to release applied blocks on its own.
+	if cc.in == nil {
+		cc.io.markNoCommit()
+	}
 	cc.wg.Go(func() {
 		cc.loop(ctx)
 	})

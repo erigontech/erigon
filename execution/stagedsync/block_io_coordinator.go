@@ -28,12 +28,33 @@ type blockIO struct {
 // The blockExecutor that produced a block is dropped at exec-done, so the
 // coordinator — not the executor — is the durable owner from hand-off onward.
 type ioCoordinator struct {
-	mu     sync.Mutex
-	blocks map[uint64]*blockIO
+	mu sync.Mutex
+	// noCommit: there is no commitment stream (exec-only / DISCARD_COMMITMENT), so
+	// committed(N) is never sent. A handed-off block is committed at once, and applied()
+	// alone releases it — otherwise its write sets pin until forgetAll at batch end.
+	noCommit bool
+	blocks   map[uint64]*blockIO
 }
 
 func newIOCoordinator() *ioCoordinator {
 	return &ioCoordinator{blocks: make(map[uint64]*blockIO)}
+}
+
+// markNoCommit records that no commitment stream will ever send committed(N), and
+// commits every block already handed off (freeing those already applied).
+func (c *ioCoordinator) markNoCommit() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noCommit = true
+	for blockNum, b := range c.blocks {
+		if !b.committed {
+			b.committed = true
+			c.freeIfDoneLocked(blockNum, b)
+		}
+	}
 }
 
 // handOff records a block's IO components when its exec completes and its
@@ -44,7 +65,7 @@ func (c *ioCoordinator) handOff(blockNum uint64, slots []taskSlot, vm *state.Ver
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.blocks[blockNum] = &blockIO{slots: slots, vm: vm}
+	c.blocks[blockNum] = &blockIO{slots: slots, vm: vm, committed: c.noCommit}
 }
 
 // applied recycles a block's read-sets (apply is their only consumer, and the BAL
